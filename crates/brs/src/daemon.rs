@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::callgraph::CallGraph;
-use crate::check::{CheckReport, run_direct_rustc_check};
+use crate::check::{CheckReport, run_cargo_check_with_capture, run_direct_rustc_check};
 use crate::cranelift_cache::CraneliftCache;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::hot_runner::{HotRunner, find_item_fn_in_file};
@@ -70,7 +70,9 @@ pub enum DaemonResponse {
 
 pub fn socket_path(workspace_dir: &Path) -> PathBuf {
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-    root.join(".brs").join("daemon.sock")
+    let hash = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+    let short = &hash.as_str()[..16];
+    std::env::temp_dir().join(format!("brs-{short}.sock"))
 }
 
 pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
@@ -136,17 +138,10 @@ impl ResidentWorker {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
         fs::create_dir_all(root.join(".brs")).map_err(|e| format!("create .brs: {e}"))?;
 
-        // Ensure baseline workspace is compiled once so target/debug/deps has rmeta/rlib
-        let out = Command::new("cargo")
-            .args(["check", "--workspace"])
-            .current_dir(&root)
-            .output()
-            .map_err(|e| format!("initial cargo check: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "initial cargo check failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        // Ensure baseline workspace is compiled once with RUSTC_WORKSPACE_WRAPPER capture
+        let (ok, stderr) = run_cargo_check_with_capture(&root)?;
+        if !ok {
+            return Err(format!("initial cargo check failed:\n{stderr}"));
         }
 
         let state = WorkspaceState::discover(&root)?;
@@ -262,14 +257,8 @@ impl ResidentWorker {
 
         if let Some(reason) = fallback {
             let rustc_t0 = Instant::now();
-            let out = Command::new("cargo")
-                .args(["check", "--workspace"])
-                .current_dir(&self.root)
-                .output()
-                .map_err(|e| format!("cargo check: {e}"))?;
+            let (ok, stderr) = run_cargo_check_with_capture(&self.root)?;
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
-            let ok = out.status.success();
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
             if ok {
                 self.refresh_full()?;
             }

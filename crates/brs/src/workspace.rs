@@ -2,9 +2,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{FileFingerprint, fingerprint_source};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+}
+
+pub fn read_file_stamp(p: &Path) -> Option<FileStamp> {
+    let m = fs::metadata(p).ok()?;
+    let dur = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(FileStamp {
+        mtime_secs: dur.as_secs(),
+        mtime_nanos: dur.subsec_nanos(),
+        len: m.len(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedRustc {
+    pub rustc: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrateInfo {
@@ -26,6 +52,10 @@ pub struct WorkspaceState {
     pub crates: BTreeMap<String, CrateInfo>,
     pub file_to_crate: BTreeMap<PathBuf, String>,
     pub fingerprints: BTreeMap<PathBuf, FileFingerprint>,
+    #[serde(default)]
+    pub stamps: BTreeMap<PathBuf, FileStamp>,
+    #[serde(default)]
+    pub rustc_invocations: BTreeMap<String, CapturedRustc>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +91,10 @@ struct CargoTarget {
 impl WorkspaceState {
     pub fn state_path(root: &Path) -> PathBuf {
         root.join(".brs").join("state.json")
+    }
+
+    pub fn capture_dir(root: &Path) -> PathBuf {
+        root.join(".brs").join("rustc_args")
     }
 
     pub fn load_cached(root: &Path) -> Option<Self> {
@@ -103,6 +137,7 @@ impl WorkspaceState {
 
         let mut file_to_crate = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
+        let mut stamps = BTreeMap::new();
 
         for pkg in &meta.packages {
             if !member_ids.contains(pkg.id.as_str()) {
@@ -117,7 +152,7 @@ impl WorkspaceState {
             let lib_target = pkg
                 .targets
                 .iter()
-                .find(|t| t.kind.iter().any(|k| k == "lib" || k == "rlib"));
+                .find(|t| t.kind.iter().any(|k| k == "lib" || k == "rlib" || k == "proc-macro"));
             let bin_target = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "bin"));
             let (src_root, lib_name, is_bin_only) = match (lib_target, bin_target) {
                 (Some(t), _) => (t.src_path.clone(), t.name.replace('-', "_"), false),
@@ -133,12 +168,17 @@ impl WorkspaceState {
                 .collect();
 
             let mut rs_files = Vec::new();
-            collect_rs_files(&manifest_dir.join("src"), &mut rs_files);
+            let src_dir = src_root.parent().unwrap_or(&manifest_dir);
+            collect_rs_files(src_dir, &mut rs_files);
             rs_files.sort();
+            rs_files.dedup();
 
             for f in &rs_files {
                 let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
                 file_to_crate.insert(canon.clone(), pkg.name.clone());
+                if let Some(st) = read_file_stamp(&canon) {
+                    stamps.insert(canon.clone(), st);
+                }
                 if let Ok(src) = fs::read_to_string(&canon) {
                     if let Ok(fp) = fingerprint_source(&src) {
                         fingerprints.insert(canon, fp);
@@ -175,12 +215,32 @@ impl WorkspaceState {
             }
         }
 
+        // Load any captured rustc invocations from `.brs/rustc_args/`
+        let mut rustc_invocations = BTreeMap::new();
+        let cap_dir = Self::capture_dir(&meta.workspace_root);
+        if let Ok(entries) = fs::read_dir(&cap_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if let Ok(data) = fs::read(&p) {
+                            if let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data) {
+                                rustc_invocations.insert(stem.to_string(), cap);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             root: meta.workspace_root,
             target_dir: meta.target_directory,
             crates,
             file_to_crate,
             fingerprints,
+            stamps,
+            rustc_invocations,
         })
     }
 

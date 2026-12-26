@@ -119,15 +119,13 @@ def start_daemon():
         stderr=subprocess.PIPE,
         text=True,
     )
-    sock = WS / ".brs/daemon.sock"
     deadline = time.time() + 30.0
     while time.time() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"daemon exited early: {proc.stderr.read()}")
-        if sock.exists():
-            p = subprocess.run([BRS, "status", "-w", str(WS), "--json"], capture_output=True, text=True)
-            if p.returncode == 0 and p.stdout.strip().startswith("{"):
-                return proc, json.loads(p.stdout)
+        p = subprocess.run([BRS, "status", "-w", str(WS), "--json"], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip().startswith("{"):
+            return proc, json.loads(p.stdout)
         time.sleep(0.05)
     proc.kill()
     raise RuntimeError("daemon failed to become ready within 30s")

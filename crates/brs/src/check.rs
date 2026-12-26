@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
-use crate::workspace::{CrateInfo, WorkspaceState};
+use crate::workspace::{CapturedRustc, CrateInfo, WorkspaceState, read_file_stamp};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckReport {
@@ -19,6 +21,89 @@ pub struct CheckReport {
     pub fallback_reason: Option<String>,
     pub ok: bool,
     pub stderr: String,
+}
+
+/// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `BRS_CAPTURE_DIR` is set.
+/// Records exact `rustc` args and `CARGO_*`/`OUT_DIR` env vars per crate, then runs `rustc`.
+pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
+    let capture_dir = env::var_os("BRS_CAPTURE_DIR")?;
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        return Some(ExitCode::from(2));
+    }
+    let real_rustc = &args[1];
+    let rustc_args = &args[2..];
+
+    // Record real crate builds (skip probe calls like -vV, --print, or build_script_build)
+    let is_probe = rustc_args
+        .iter()
+        .any(|a| a == "-vV" || a.starts_with("--print"));
+    if !is_probe {
+        if let Some(crate_name) = extract_flag_value(rustc_args, "--crate-name") {
+            let is_build_script = crate_name == "build_script_build";
+            let is_test = rustc_args.iter().any(|a| a == "--test");
+            if !is_build_script && !is_test {
+                let mut captured_env = BTreeMap::new();
+                for (k, v) in env::vars() {
+                    if k.starts_with("CARGO_") || k == "OUT_DIR" || k == "OPT_LEVEL" || k == "PROFILE" || k == "TARGET" || k == "HOST" {
+                        captured_env.insert(k, v);
+                    }
+                }
+                let cap = CapturedRustc {
+                    rustc: real_rustc.clone(),
+                    args: rustc_args.to_vec(),
+                    env: captured_env,
+                    cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                };
+                let cap_path = PathBuf::from(&capture_dir).join(format!("{crate_name}.json"));
+                let _ = fs::create_dir_all(&capture_dir);
+                if let Ok(bytes) = serde_json::to_vec(&cap) {
+                    let _ = fs::write(cap_path, bytes);
+                }
+            }
+        }
+    }
+
+    let status = Command::new(real_rustc)
+        .args(rustc_args)
+        .env_remove("BRS_CAPTURE_DIR")
+        .status();
+    match status {
+        Ok(s) => Some(ExitCode::from(s.code().unwrap_or(1) as u8)),
+        Err(e) => {
+            eprintln!("brs rustc wrapper failed to exec {real_rustc}: {e}");
+            Some(ExitCode::from(1))
+        }
+    }
+}
+
+fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Run `cargo check --workspace` with `RUSTC_WORKSPACE_WRAPPER=brs` so exact rustc args are captured.
+pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), String> {
+    let cap_dir = WorkspaceState::capture_dir(root);
+    fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
+    let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let out = Command::new("cargo")
+        .args(["check", "--workspace"])
+        .current_dir(root)
+        .env("RUSTC_WORKSPACE_WRAPPER", &exe)
+        .env("BRS_CAPTURE_DIR", &cap_dir)
+        .output()
+        .map_err(|e| format!("run cargo check: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
 /// Run T1 body-only interface hash gate + isolated rustc metadata check (or full fallback).
@@ -36,21 +121,40 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     let mut updated_fps = Vec::new();
 
     for (path, crate_name) in &state.file_to_crate {
+        let Some(new_stamp) = read_file_stamp(path) else {
+            return cold_full_check(
+                &root,
+                &format!("file removed or unreadable: {}", path.display()),
+                total_t0,
+            );
+        };
+        if state.stamps.get(path) == Some(&new_stamp) {
+            continue;
+        }
         let Ok(src) = fs::read_to_string(path) else {
-            return cold_full_check(&root, &format!("file removed or unreadable: {}", path.display()), total_t0);
+            return cold_full_check(
+                &root,
+                &format!("file unreadable: {}", path.display()),
+                total_t0,
+            );
         };
         let curr_fp = match fingerprint_source(&src) {
             Ok(fp) => fp,
             Err(e) => {
-                // Syntax error: run single-crate rustc or full fallback to surface exact rustc diagnostic (fail-closed!)
-                return cold_full_check(&root, &format!("parse error in {}: {e}", path.display()), total_t0);
+                return cold_full_check(
+                    &root,
+                    &format!("parse error in {}: {e}", path.display()),
+                    total_t0,
+                );
             }
         };
         let Some(prev_fp) = state.fingerprints.get(path) else {
             return cold_full_check(&root, "new file missing fingerprint", total_t0);
         };
         match evaluate_gate(prev_fp, &curr_fp) {
-            GateDecision::NoChange => {}
+            GateDecision::NoChange => {
+                updated_fps.push((path.clone(), curr_fp, new_stamp));
+            }
             GateDecision::BodyOnly { changed_fns: fns } => {
                 if !edited_crates.contains(crate_name) {
                     edited_crates.push(crate_name.clone());
@@ -58,7 +162,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 for f in fns {
                     changed_fns.push(format!("{crate_name}::{f}"));
                 }
-                updated_fps.push((path.clone(), curr_fp));
+                updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
             GateDecision::Fallback { reason } => {
                 return cold_full_check(&root, &reason, total_t0);
@@ -68,6 +172,10 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
     if edited_crates.is_empty() {
+        for (p, fp, st) in updated_fps {
+            state.fingerprints.insert(p.clone(), fp);
+            state.stamps.insert(p, st);
+        }
         return Ok(CheckReport {
             mode: "no-change".into(),
             elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
@@ -82,8 +190,6 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
         });
     }
 
-    // Body-only fast path: type-check & borrow-check ONLY the edited crate(s) via direct rustc --emit=metadata
-    // writing to a scratch .rmeta inside .brs/ so downstream crate fingerprints in target/ are NEVER invalidated.
     let rustc_t0 = Instant::now();
     let scratch_dir = state.root.join(".brs").join("scratch");
     fs::create_dir_all(&scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
@@ -100,7 +206,6 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
         }
         let (ok, stderr) = run_direct_rustc_check(&state, cinfo, &scratch_dir)?;
         if !ok {
-            // Do NOT update cached fingerprints on failed check!
             return Ok(CheckReport {
                 mode: "body-only-error".into(),
                 elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
@@ -117,9 +222,9 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     }
     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Persist updated body hashes only after rustc succeeded.
-    for (p, fp) in updated_fps {
-        state.fingerprints.insert(p, fp);
+    for (p, fp, st) in updated_fps {
+        state.fingerprints.insert(p.clone(), fp);
+        state.stamps.insert(p, st);
     }
     state.save()?;
 
@@ -142,6 +247,55 @@ pub fn run_direct_rustc_check(
     cinfo: &CrateInfo,
     scratch_dir: &Path,
 ) -> Result<(bool, String), String> {
+    if let Some(cap) = state.rustc_invocations.get(&cinfo.lib_name) {
+        let mut cmd = Command::new(&cap.rustc);
+        let mut i = 0;
+        while i < cap.args.len() {
+            let a = &cap.args[i];
+            if a == "--out-dir" || a == "-o" {
+                i += 2;
+                continue;
+            }
+            if a == "-C" {
+                if let Some(next) = cap.args.get(i + 1) {
+                    if next.starts_with("incremental=") || next.starts_with("extra-filename=") {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            if a.starts_with("--emit=")
+                || a.starts_with("--error-format=")
+                || a.starts_with("--json=")
+                || a.starts_with("-Cincremental=")
+                || a.starts_with("-Cextra-filename=")
+            {
+                i += 1;
+                continue;
+            }
+            cmd.arg(a);
+            i += 1;
+        }
+        let incr_dir = scratch_dir.join("incr").join(&cinfo.lib_name);
+        let _ = fs::create_dir_all(&incr_dir);
+        cmd.arg("--emit=metadata")
+            .arg("-C")
+            .arg(format!("incremental={}", incr_dir.display()))
+            .arg("-o")
+            .arg(scratch_dir.join(format!("lib{}.rmeta", cinfo.lib_name)))
+            .current_dir(&cap.cwd)
+            .env_remove("BRS_CAPTURE_DIR");
+        for (k, v) in &cap.env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().map_err(|e| format!("spawn captured rustc: {e}"))?;
+        return Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+
+    // Fallback simple invocation when no captured args exist
     let deps_dir = state.target_dir.join("debug").join("deps");
     let mut cmd = Command::new("rustc");
     cmd.arg("--crate-name")
@@ -159,7 +313,6 @@ pub fn run_direct_rustc_check(
         cmd.arg("-L").arg(format!("dependency={}", deps_dir.display()));
     }
 
-    // Wire workspace --extern deps from target/debug/deps/lib<dep>-*.rmeta or .rlib
     for dep_name in &cinfo.deps {
         if let Some(dep_info) = state.crates.get(dep_name) {
             if let Some(artifact) = find_dep_artifact(&deps_dir, &dep_info.lib_name) {
@@ -189,7 +342,6 @@ fn find_dep_artifact(deps_dir: &Path, lib_name: &str) -> Option<PathBuf> {
             continue;
         };
         if fname.starts_with(&prefix) && (fname.ends_with(".rmeta") || fname.ends_with(".rlib")) {
-            // Prefer .rmeta if both exist
             if fname.ends_with(".rmeta") {
                 return Some(p);
             }
@@ -205,14 +357,8 @@ fn cold_full_check(
     total_t0: Instant,
 ) -> Result<CheckReport, String> {
     let rustc_t0 = Instant::now();
-    let out = Command::new("cargo")
-        .args(["check", "--workspace"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("run cargo check: {e}"))?;
+    let (ok, stderr) = run_cargo_check_with_capture(root)?;
     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
-    let ok = out.status.success();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
 
     if ok {
         let state = WorkspaceState::discover(root)?;

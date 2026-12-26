@@ -112,44 +112,53 @@ fn has_export_or_inline_attr(attrs: &[Attribute]) -> bool {
     false
 }
 
-/// Returns `Ok(())` if `item_fn` is strictly eligible for body-only isolation,
-/// or `Err(reason)` if edits to its body must invalidate the interface hash.
-pub fn check_fn_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static str> {
-    if !matches!(item_fn.vis, Visibility::Inherited) {
+/// Returns `Ok(())` if a function/method signature + attrs + body is strictly eligible
+/// for body-only isolation, or `Err(reason)` if edits must invalidate the interface hash.
+pub fn check_sig_and_body_eligibility(
+    vis: &Visibility,
+    attrs: &[Attribute],
+    sig: &Signature,
+    block: &Block,
+) -> Result<(), &'static str> {
+    if !matches!(vis, Visibility::Inherited) {
         return Err("non-private visibility");
     }
-    if item_fn.sig.constness.is_some() {
+    if sig.constness.is_some() {
         return Err("const fn");
     }
-    if item_fn.sig.asyncness.is_some() {
+    if sig.asyncness.is_some() {
         return Err("async fn");
     }
-    if item_fn.sig.unsafety.is_some() {
+    if sig.unsafety.is_some() {
         return Err("unsafe fn");
     }
-    if item_fn.sig.abi.is_some() {
+    if sig.abi.is_some() {
         return Err("non-Rust ABI");
     }
-    if !item_fn.sig.generics.params.is_empty() || item_fn.sig.generics.where_clause.is_some() {
+    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
         return Err("generic fn");
     }
-    if has_impl_trait_in_sig(&item_fn.sig) {
+    if has_impl_trait_in_sig(sig) {
         return Err("impl Trait / RPIT in signature");
     }
-    if let ReturnType::Type(_, ty) = &item_fn.sig.output {
+    if let ReturnType::Type(_, ty) = &sig.output {
         if matches!(ty.as_ref(), Type::Infer(_)) {
             return Err("inferred return type");
         }
     }
-    if has_export_or_inline_attr(&item_fn.attrs) {
+    if has_export_or_inline_attr(attrs) {
         return Err("disallowed attribute on fn");
     }
     let mut leak = BodyLeakFinder { reason: None };
-    leak.visit_block(&item_fn.block);
+    leak.visit_block(block);
     if let Some(r) = leak.reason {
         return Err(r);
     }
     Ok(())
+}
+
+pub fn check_fn_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static str> {
+    check_sig_and_body_eligibility(&item_fn.vis, &item_fn.attrs, &item_fn.sig, &item_fn.block)
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -251,6 +260,50 @@ fn hash_items(
                     iface_hasher.update(item_mod.to_token_stream().to_string().as_bytes());
                     iface_hasher.update(b"\n");
                 }
+            }
+            Item::Impl(item_impl)
+                if item_impl.trait_.is_none()
+                    && item_impl.attrs.is_empty()
+                    && item_impl.generics.params.is_empty()
+                    && item_impl.generics.where_clause.is_none() =>
+            {
+                let self_ty_str = item_impl.self_ty.to_token_stream().to_string();
+                iface_hasher.update(b"INHERENT_IMPL:");
+                iface_hasher.update(self_ty_str.as_bytes());
+                iface_hasher.update(b"{\n");
+                for ii in &item_impl.items {
+                    match ii {
+                        syn::ImplItem::Fn(m)
+                            if check_sig_and_body_eligibility(
+                                &m.vis, &m.attrs, &m.sig, &m.block,
+                            )
+                            .is_ok() =>
+                        {
+                            let qual_name = if mod_prefix.is_empty() {
+                                format!("{self_ty_str}::{}", m.sig.ident)
+                            } else {
+                                format!("{mod_prefix}::{self_ty_str}::{}", m.sig.ident)
+                            };
+                            iface_hasher.update(b"ISOLATED_METHOD:");
+                            for attr in &m.attrs {
+                                iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                            }
+                            let sig_str = m.sig.to_token_stream().to_string();
+                            iface_hasher.update(sig_str.as_bytes());
+                            iface_hasher.update(b"\n");
+
+                            let body_h = hash_block(&m.block);
+                            private_bodies.insert(qual_name.clone(), body_h);
+                            private_sigs.insert(qual_name, sig_str);
+                        }
+                        other => {
+                            iface_hasher.update(b"IMPL_ITEM:");
+                            iface_hasher.update(other.to_token_stream().to_string().as_bytes());
+                            iface_hasher.update(b"\n");
+                        }
+                    }
+                }
+                iface_hasher.update(b"}\n");
             }
             other => {
                 // Every pub fn, const fn, async fn, RPIT fn, generic fn, struct, enum, trait,

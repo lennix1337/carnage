@@ -13,6 +13,9 @@ use std::process::ExitCode;
 use daemon::{DaemonRequest, DaemonResponse};
 
 fn main() -> ExitCode {
+    if let Some(code) = check::maybe_run_rustc_wrapper() {
+        return code;
+    }
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage: brs <check|test|daemon|status|stop> [--workspace <dir>] [--json]");
