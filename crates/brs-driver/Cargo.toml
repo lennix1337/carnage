@@ -1,0 +1,12 @@
+[package]
+name = "brs-driver"
+version = "0.1.0"
+edition = "2024"
+description = "Resident in-process rustc_driver worker for targeted body-only typeck + borrowck"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

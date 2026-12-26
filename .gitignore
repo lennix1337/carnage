@@ -1,5 +1,6 @@
 /target
 /fixtures/bench-ws/target
+/crates/brs-driver/target
 /.brs
 /fixtures/bench-ws/.brs
 *.profraw
