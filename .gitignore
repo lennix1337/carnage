@@ -1,0 +1,6 @@
+/target
+/fixtures/bench-ws/target
+/.brs
+/fixtures/bench-ws/.brs
+*.profraw
+*.profdata

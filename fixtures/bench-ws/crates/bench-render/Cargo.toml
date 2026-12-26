@@ -1,0 +1,8 @@
+[package]
+name = "bench-render"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bench-core = { path = "../bench-core" }
+bench-engine = { path = "../bench-engine" }

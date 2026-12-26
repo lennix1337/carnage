@@ -1,0 +1,11 @@
+[package]
+name = "bench-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bench-core = { path = "../bench-core" }
+bench-engine = { path = "../bench-engine" }
+bench-query = { path = "../bench-query" }
+bench-render = { path = "../bench-render" }
+bench-api = { path = "../bench-api" }
