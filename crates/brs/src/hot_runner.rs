@@ -1,0 +1,381 @@
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use quote::ToTokens;
+use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type};
+
+use crate::gate::check_fn_isolation_eligibility;
+use crate::workspace::WorkspaceState;
+
+type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
+type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+
+/// Warm resident dlopen'd test runner dylib supporting atomic in-place function patching
+/// and call-graph-scoped test execution on darwin_arm64 / Linux.
+pub struct HotRunner {
+    handle: *mut libc::c_void,
+    patch_slot: PatchSlotFn,
+    run_test: RunTestFn,
+    pub patchable_fns: BTreeSet<String>,
+    pub registered_tests: BTreeSet<String>,
+}
+
+unsafe impl Send for HotRunner {}
+
+impl Drop for HotRunner {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+        }
+    }
+}
+
+impl HotRunner {
+    /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `.brs/hot_runner/`.
+    pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
+        let shadow_root = state.root.join(".brs").join("hot_runner");
+        let crates_dir = shadow_root.join("crates");
+        fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
+
+        let mut member_paths = Vec::new();
+        let mut harness_deps = Vec::new();
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable_fns = BTreeSet::new();
+        let mut registered_tests = BTreeSet::new();
+
+        for (crate_name, cinfo) in &state.crates {
+            if cinfo.is_bin_only {
+                continue;
+            }
+            let rel_crate_dir = format!("crates/{crate_name}");
+            let dst_crate_dir = shadow_root.join(&rel_crate_dir);
+            let dst_src_dir = dst_crate_dir.join("src");
+            fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create shadow src: {e}"))?;
+
+            // Copy Cargo.toml
+            let src_toml = cinfo.manifest_dir.join("Cargo.toml");
+            let dst_toml = dst_crate_dir.join("Cargo.toml");
+            fs::copy(&src_toml, &dst_toml)
+                .map_err(|e| format!("copy {}: {e}", src_toml.display()))?;
+
+            // Copy & instrument src/lib.rs (and any sibling .rs files)
+            let lib_src = fs::read_to_string(&cinfo.src_root)
+                .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
+            let transformed = transform_crate_lib(
+                crate_name,
+                &cinfo.lib_name,
+                &lib_src,
+                &mut patch_arms,
+                &mut test_arms,
+                &mut patchable_fns,
+                &mut registered_tests,
+            )?;
+            fs::write(dst_src_dir.join("lib.rs"), transformed)
+                .map_err(|e| format!("write shadow lib.rs: {e}"))?;
+
+            // Copy any other .rs files verbatim (e.g. main.rs if present)
+            for rs in &cinfo.rs_files {
+                if rs != &cinfo.src_root {
+                    if let Some(fname) = rs.file_name() {
+                        let _ = fs::copy(rs, dst_src_dir.join(fname));
+                    }
+                }
+            }
+
+            member_paths.push(format!("    \"{rel_crate_dir}\","));
+            harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
+        }
+
+        // Write __brs_harness cdylib crate
+        let harness_dir = crates_dir.join("__brs_harness");
+        let harness_src = harness_dir.join("src");
+        fs::create_dir_all(&harness_src).map_err(|e| format!("create harness src: {e}"))?;
+        member_paths.push("    \"crates/__brs_harness\",".to_string());
+
+        let harness_toml = format!(
+            "[package]\nname = \"__brs_harness\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
+            harness_deps.join("\n")
+        );
+        fs::write(harness_dir.join("Cargo.toml"), harness_toml)
+            .map_err(|e| format!("write harness Cargo.toml: {e}"))?;
+
+        let harness_lib = format!(
+            r#"use std::sync::atomic::Ordering;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn brs_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
+    let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    match name {{
+{patch_cases}
+        _ => -1,
+    }}
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
+    let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    let res = std::panic::catch_unwind(|| {{
+        match name {{
+{test_cases}
+            _ => return -1,
+        }}
+        0
+    }});
+    match res {{
+        Ok(code) => code,
+        Err(_) => 1,
+    }}
+}}
+"#,
+            patch_cases = patch_arms.join("\n"),
+            test_cases = test_arms.join("\n"),
+        );
+        fs::write(harness_src.join("lib.rs"), harness_lib)
+            .map_err(|e| format!("write harness lib.rs: {e}"))?;
+
+        let ws_toml = format!(
+            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n",
+            member_paths.join("\n")
+        );
+        fs::write(shadow_root.join("Cargo.toml"), ws_toml)
+            .map_err(|e| format!("write shadow Cargo.toml: {e}"))?;
+
+        // Build the hot-runner cdylib
+        let out = Command::new("cargo")
+            .args(["build", "-p", "__brs_harness"])
+            .current_dir(&shadow_root)
+            .output()
+            .map_err(|e| format!("build hot_runner: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hot_runner build failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let dylib_path = shadow_root
+            .join("target")
+            .join("debug")
+            .join(format!("lib__brs_harness.{ext}"));
+        if !dylib_path.exists() {
+            return Err(format!("missing hot_runner dylib: {}", dylib_path.display()));
+        }
+
+        let cpath = CString::new(dylib_path.to_string_lossy().as_bytes())
+            .map_err(|e| format!("dylib path cstr: {e}"))?;
+        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err = unsafe {
+                let p = libc::dlerror();
+                if p.is_null() {
+                    "unknown dlopen error".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            return Err(format!("dlopen failed: {err}"));
+        }
+
+        let sym_patch = CString::new("brs_patch_slot").unwrap();
+        let sym_test = CString::new("brs_run_test").unwrap();
+        let patch_raw = unsafe { libc::dlsym(handle, sym_patch.as_ptr()) };
+        let test_raw = unsafe { libc::dlsym(handle, sym_test.as_ptr()) };
+        if patch_raw.is_null() || test_raw.is_null() {
+            unsafe { libc::dlclose(handle) };
+            return Err("dlsym failed for brs_patch_slot or brs_run_test".into());
+        }
+
+        let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
+        let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
+
+        Ok(Self {
+            handle,
+            patch_slot,
+            run_test,
+            patchable_fns,
+            registered_tests,
+        })
+    }
+
+    /// Atomically patch a function slot in-place with a Cranelift native function pointer.
+    pub fn patch(&self, qual_fn_name: &str, ptr: usize) -> Result<(), String> {
+        let code = unsafe { (self.patch_slot)(qual_fn_name.as_ptr(), qual_fn_name.len(), ptr) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!("unknown patch slot: {qual_fn_name}"))
+        }
+    }
+
+    /// Execute a single real Rust test function in-process inside the warm runner.
+    /// Returns `Ok(true)` on pass, `Ok(false)` on test failure/panic, `Err` if unknown.
+    pub fn run_test(&self, qualified_test_name: &str) -> Result<bool, String> {
+        let code = unsafe {
+            (self.run_test)(qualified_test_name.as_ptr(), qualified_test_name.len())
+        };
+        match code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(format!("unknown test in hot runner: {qualified_test_name}")),
+        }
+    }
+}
+
+fn is_i64_type(ty: &Type) -> bool {
+    if let Type::Path(tp) = ty {
+        tp.path.is_ident("i64")
+    } else {
+        false
+    }
+}
+
+fn i64_fn_params(item_fn: &ItemFn) -> Option<Vec<String>> {
+    match &item_fn.sig.output {
+        ReturnType::Type(_, ty) if is_i64_type(ty) => {}
+        _ => return None,
+    }
+    let mut names = Vec::new();
+    for input in &item_fn.sig.inputs {
+        match input {
+            FnArg::Typed(pat_ty) if is_i64_type(&pat_ty.ty) => {
+                if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
+                    names.push(pi.ident.to_string());
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+fn transform_crate_lib(
+    crate_name: &str,
+    lib_name: &str,
+    source: &str,
+    patch_arms: &mut Vec<String>,
+    test_arms: &mut Vec<String>,
+    patchable_fns: &mut BTreeSet<String>,
+    registered_tests: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let file = syn::parse_file(source).map_err(|e| format!("parse {crate_name}: {e}"))?;
+    let mut out = String::new();
+
+    for attr in &file.attrs {
+        out.push_str(&attr.to_token_stream().to_string());
+        out.push('\n');
+    }
+
+    for item in &file.items {
+        match item {
+            Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
+                if let Some(params) = i64_fn_params(item_fn) {
+                    let fn_name = item_fn.sig.ident.to_string();
+                    let slot_ident = format!("BRS_SLOT_{}__{}", lib_name, fn_name);
+                    let qual_key = format!("{crate_name}::{fn_name}");
+                    patchable_fns.insert(qual_key.clone());
+
+                    let arg_types = vec!["i64"; params.len()].join(", ");
+                    let arg_names = params.join(", ");
+
+                    out.push_str(&format!(
+                        "pub static {slot_ident}: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n"
+                    ));
+                    for attr in &item_fn.attrs {
+                        out.push_str(&attr.to_token_stream().to_string());
+                        out.push('\n');
+                    }
+                    let sig_str = item_fn.sig.to_token_stream().to_string();
+                    let body_stmts: String = item_fn
+                        .block
+                        .stmts
+                        .iter()
+                        .map(|s| s.to_token_stream().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+
+                    out.push_str(&format!(
+                        "{sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __brs_p != 0 {{\n        let __brs_f: extern \"C\" fn({arg_types}) -> i64 = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                    ));
+
+                    patch_arms.push(format!(
+                        "        \"{qual_key}\" => {{ {lib_name}::{slot_ident}.store(fn_ptr, Ordering::Relaxed); 0 }}"
+                    ));
+                    continue;
+                }
+                out.push_str(&item.to_token_stream().to_string());
+                out.push('\n');
+            }
+            Item::Mod(item_mod) if is_cfg_test_mod(item_mod) => {
+                // Expose #[cfg(test)] mod tests as pub mod __brs_tests with pub fn test_*
+                let mod_name = item_mod.ident.to_string();
+                if let Some((_, sub_items)) = &item_mod.content {
+                    out.push_str("pub mod __brs_tests {\n");
+                    for sub in sub_items {
+                        if let Item::Fn(tf) = sub {
+                            let is_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
+                            if is_test {
+                                let tname = tf.sig.ident.to_string();
+                                let qual_test = format!("{crate_name}::{mod_name}::{tname}");
+                                registered_tests.insert(qual_test.clone());
+                                test_arms.push(format!(
+                                    "            \"{qual_test}\" => {{ {lib_name}::__brs_tests::{tname}(); }}"
+                                ));
+                                let sig_str = tf.sig.to_token_stream().to_string();
+                                let blk_str = tf.block.to_token_stream().to_string();
+                                out.push_str(&format!("    pub {sig_str} {blk_str}\n"));
+                                continue;
+                            }
+                        }
+                        out.push_str("    ");
+                        out.push_str(&sub.to_token_stream().to_string());
+                        out.push('\n');
+                    }
+                    out.push_str("}\n");
+                }
+            }
+            other => {
+                out.push_str(&other.to_token_stream().to_string());
+                out.push('\n');
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
+    item_mod.attrs.iter().any(|a| {
+        if !a.path().is_ident("cfg") {
+            return false;
+        }
+        let s = a.meta.to_token_stream().to_string();
+        s.contains("test")
+    })
+}
+
+pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn, String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let bare = target_fn_name.rsplit("::").next().unwrap_or(target_fn_name);
+    for item in file.items {
+        if let Item::Fn(f) = item {
+            if f.sig.ident == bare {
+                return Ok(f);
+            }
+        }
+    }
+    Err(format!("fn {target_fn_name} not found in {}", path.display()))
+}

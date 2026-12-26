@@ -1,15 +1,21 @@
+mod callgraph;
 mod check;
+mod cranelift_cache;
+mod daemon;
 mod gate;
+mod hot_runner;
 mod workspace;
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use daemon::{DaemonRequest, DaemonResponse};
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: brs <check|status> [--workspace <dir>] [--json]");
+        eprintln!("Usage: brs <check|test|daemon|status|stop> [--workspace <dir>] [--json]");
         return ExitCode::from(2);
     }
 
@@ -41,43 +47,141 @@ fn main() -> ExitCode {
     }
 
     match cmd {
-        "check" => match check::run_check(&ws_dir) {
-            Ok(report) => {
+        "daemon" => match daemon::serve(&ws_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("brs daemon error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "stop" => match daemon::send_request(&ws_dir, &DaemonRequest::Shutdown) {
+            Ok(DaemonResponse::Ack(msg)) => {
+                if !json_out {
+                    println!("brs daemon: {msg}");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(other) => {
+                eprintln!("unexpected response: {other:?}");
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("brs stop error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "check" => {
+            // Prefer warm resident daemon if running; fall back to T1 standalone check.
+            let report_res = match daemon::send_request(&ws_dir, &DaemonRequest::Check) {
+                Ok(DaemonResponse::Check(rep)) => Ok(rep),
+                Ok(DaemonResponse::Error(e)) => Err(e),
+                _ => check::run_check(&ws_dir),
+            };
+            match report_res {
+                Ok(report) => {
+                    if json_out {
+                        println!("{}", serde_json::to_string(&report).unwrap());
+                    } else {
+                        println!(
+                            "brs check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
+                            report.mode,
+                            report.elapsed_ms,
+                            report.gate_ms,
+                            report.rustc_ms,
+                            report.ok,
+                            report.skipped_rdeps.len()
+                        );
+                        if !report.ok && !report.stderr.is_empty() {
+                            eprint!("{}", report.stderr);
+                        }
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("brs check error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "test" => match daemon::send_request(&ws_dir, &DaemonRequest::Test) {
+            Ok(DaemonResponse::Test(report)) => {
                 if json_out {
                     println!("{}", serde_json::to_string(&report).unwrap());
                 } else {
                     println!(
-                        "brs check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
+                        "brs test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
                         report.mode,
                         report.elapsed_ms,
                         report.gate_ms,
                         report.rustc_ms,
+                        report.cranelift_ms,
+                        report.patch_ms,
+                        report.run_ms,
                         report.ok,
-                        report.skipped_rdeps.len()
+                        report.tests_run.len(),
+                        report.tests_passed.len(),
+                        report.tests_failed.len(),
+                        report.tests_skipped.len(),
                     );
+                    if !report.tests_failed.is_empty() {
+                        eprintln!("FAILED tests: {:?}", report.tests_failed);
+                    }
                     if !report.ok && !report.stderr.is_empty() {
                         eprint!("{}", report.stderr);
                     }
                 }
-                if report.ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("brs check error: {e}");
+            Ok(DaemonResponse::Error(e)) => {
+                eprintln!("brs test error: {e}");
                 ExitCode::from(1)
             }
+            Err(e) => {
+                eprintln!("brs test requires running daemon (`brs daemon -w <dir>`): {e}");
+                ExitCode::from(1)
+            }
+            _ => ExitCode::from(1),
         },
         "status" => {
+            if let Ok(DaemonResponse::Status(st)) =
+                daemon::send_request(&ws_dir, &DaemonRequest::Status)
+            {
+                if json_out {
+                    println!("{}", serde_json::to_string(&st).unwrap());
+                } else {
+                    println!(
+                        "brs daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} rss={:.2} MB",
+                        st.pid,
+                        st.uptime_secs,
+                        st.edits_handled,
+                        st.clif_cache_entries,
+                        st.clif_cache_hits,
+                        st.clif_cache_misses,
+                        st.hot_runner_ready,
+                        st.rss_mb
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
             match workspace::WorkspaceState::load_cached(&ws_dir) {
                 Some(st) => {
                     println!(
-                        "brs state: {} crates, {} tracked files",
+                        "brs state: {} crates, {} tracked files (daemon stopped)",
                         st.crates.len(),
                         st.fingerprints.len()
                     );
                     ExitCode::SUCCESS
                 }
                 None => {
-                    println!("brs state: cold (run `brs check` first)");
+                    println!("brs state: cold (run `brs check` or `brs daemon` first)");
                     ExitCode::SUCCESS
                 }
             }

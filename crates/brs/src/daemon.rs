@@ -1,0 +1,661 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::callgraph::CallGraph;
+use crate::check::{CheckReport, run_direct_rustc_check};
+use crate::cranelift_cache::CraneliftCache;
+use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
+use crate::hot_runner::{HotRunner, find_item_fn_in_file};
+use crate::workspace::WorkspaceState;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum DaemonRequest {
+    Check,
+    Test,
+    Status,
+    Shutdown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TestReport {
+    pub mode: String,
+    pub elapsed_ms: f64,
+    pub gate_ms: f64,
+    pub rustc_ms: f64,
+    pub cranelift_ms: f64,
+    pub patch_ms: f64,
+    pub run_ms: f64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub edited_crates: Vec<String>,
+    pub changed_fns: Vec<String>,
+    pub tests_run: Vec<String>,
+    pub tests_passed: Vec<String>,
+    pub tests_failed: Vec<String>,
+    pub tests_skipped: Vec<String>,
+    pub fallback_reason: Option<String>,
+    pub ok: bool,
+    pub stderr: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub uptime_secs: f64,
+    pub edits_handled: u64,
+    pub clif_cache_entries: usize,
+    pub clif_cache_hits: u64,
+    pub clif_cache_misses: u64,
+    pub hot_runner_ready: bool,
+    pub rss_mb: f64,
+    pub crates: usize,
+    pub tracked_files: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum DaemonResponse {
+    Check(CheckReport),
+    Test(TestReport),
+    Status(DaemonStatus),
+    Ack(String),
+    Error(String),
+}
+
+pub fn socket_path(workspace_dir: &Path) -> PathBuf {
+    let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    root.join(".brs").join("daemon.sock")
+}
+
+pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    let sock = socket_path(workspace_dir);
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
+    let line = serde_json::to_string(req).map_err(|e| format!("encode req: {e}"))?;
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write req: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("read resp: {e}"))?;
+    serde_json::from_str(&resp_line).map_err(|e| format!("decode resp: {e}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+fn read_stamp(p: &Path) -> Option<FileStamp> {
+    let m = fs::metadata(p).ok()?;
+    Some(FileStamp {
+        mtime: m.modified().ok()?,
+        len: m.len(),
+    })
+}
+
+fn current_rss_mb() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0.0;
+    }
+    // On macOS ru_maxrss is in bytes; on Linux it's in kilobytes.
+    if cfg!(target_os = "macos") {
+        (usage.ru_maxrss as f64) / (1024.0 * 1024.0)
+    } else {
+        (usage.ru_maxrss as f64) / 1024.0
+    }
+}
+
+struct ResidentWorker {
+    root: PathBuf,
+    started_at: Instant,
+    state: WorkspaceState,
+    stamps: BTreeMap<PathBuf, FileStamp>,
+    callgraph: CallGraph,
+    clif: CraneliftCache,
+    hot_runner: Option<HotRunner>,
+    edits_handled: u64,
+}
+
+impl ResidentWorker {
+    fn new(workspace_dir: &Path) -> Result<Self, String> {
+        let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+        fs::create_dir_all(root.join(".brs")).map_err(|e| format!("create .brs: {e}"))?;
+
+        // Ensure baseline workspace is compiled once so target/debug/deps has rmeta/rlib
+        let out = Command::new("cargo")
+            .args(["check", "--workspace"])
+            .current_dir(&root)
+            .output()
+            .map_err(|e| format!("initial cargo check: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "initial cargo check failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let state = WorkspaceState::discover(&root)?;
+        state.save()?;
+        let stamps = collect_stamps(&state);
+        let callgraph = CallGraph::build(&state);
+        let clif = CraneliftCache::new()?;
+        let hot_runner = HotRunner::build_and_load(&state).ok();
+
+        Ok(Self {
+            root,
+            started_at: Instant::now(),
+            state,
+            stamps,
+            callgraph,
+            clif,
+            hot_runner,
+            edits_handled: 0,
+        })
+    }
+
+    fn refresh_full(&mut self) -> Result<(), String> {
+        let state = WorkspaceState::discover(&self.root)?;
+        state.save()?;
+        self.stamps = collect_stamps(&state);
+        self.callgraph = CallGraph::build(&state);
+        self.hot_runner = HotRunner::build_and_load(&state).ok();
+        self.state = state;
+        Ok(())
+    }
+
+    /// Scan ONLY files whose mtime/len changed since last check, then run T1 gate.
+    fn scan_changes(
+        &self,
+    ) -> Result<
+        (
+            Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
+            Vec<String>,
+            Vec<(String, PathBuf, String)>,
+            Option<String>,
+        ),
+        String,
+    > {
+        let mut updated_fps = Vec::new();
+        let mut edited_crates = Vec::new();
+        // (qual_fn_name, file_path, new_body_hash)
+        let mut changed_fn_details = Vec::new();
+
+        for (path, crate_name) in &self.state.file_to_crate {
+            let Some(new_stamp) = read_stamp(path) else {
+                return Ok((
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(format!("file missing: {}", path.display())),
+                ));
+            };
+            if self.stamps.get(path) == Some(&new_stamp) {
+                continue;
+            }
+            let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let curr_fp = match fingerprint_source(&src) {
+                Ok(fp) => fp,
+                Err(e) => {
+                    return Ok((
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(format!("parse error in {}: {e}", path.display())),
+                    ));
+                }
+            };
+            let Some(prev_fp) = self.state.fingerprints.get(path) else {
+                return Ok((
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some("missing fingerprint".into()),
+                ));
+            };
+            match evaluate_gate(prev_fp, &curr_fp) {
+                GateDecision::NoChange => {
+                    updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
+                }
+                GateDecision::BodyOnly { changed_fns } => {
+                    if !edited_crates.contains(crate_name) {
+                        edited_crates.push(crate_name.clone());
+                    }
+                    for f in changed_fns {
+                        let qual = format!("{crate_name}::{f}");
+                        let body_hash = curr_fp
+                            .private_bodies
+                            .get(&f)
+                            .cloned()
+                            .unwrap_or_default();
+                        changed_fn_details.push((qual, path.clone(), body_hash));
+                    }
+                    updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
+                }
+                GateDecision::Fallback { reason } => {
+                    return Ok((Vec::new(), Vec::new(), Vec::new(), Some(reason)));
+                }
+            }
+        }
+        Ok((updated_fps, edited_crates, changed_fn_details, None))
+    }
+
+    fn handle_check(&mut self) -> Result<CheckReport, String> {
+        let total_t0 = Instant::now();
+        let gate_t0 = Instant::now();
+        let (updated_fps, edited_crates, changed_fn_details, fallback) = self.scan_changes()?;
+        let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(reason) = fallback {
+            let rustc_t0 = Instant::now();
+            let out = Command::new("cargo")
+                .args(["check", "--workspace"])
+                .current_dir(&self.root)
+                .output()
+                .map_err(|e| format!("cargo check: {e}"))?;
+            let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+            let ok = out.status.success();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if ok {
+                self.refresh_full()?;
+            }
+            return Ok(CheckReport {
+                mode: "fallback-full".into(),
+                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                gate_ms,
+                rustc_ms,
+                edited_crates: Vec::new(),
+                skipped_rdeps: Vec::new(),
+                changed_fns: Vec::new(),
+                fallback_reason: Some(reason),
+                ok,
+                stderr,
+            });
+        }
+
+        if edited_crates.is_empty() {
+            for (p, _, fp) in updated_fps {
+                if let Some(st) = read_stamp(&p) {
+                    self.stamps.insert(p.clone(), st);
+                }
+                self.state.fingerprints.insert(p, fp);
+            }
+            return Ok(CheckReport {
+                mode: "daemon-no-change".into(),
+                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                gate_ms,
+                rustc_ms: 0.0,
+                edited_crates,
+                skipped_rdeps: Vec::new(),
+                changed_fns: Vec::new(),
+                fallback_reason: None,
+                ok: true,
+                stderr: String::new(),
+            });
+        }
+
+        let rustc_t0 = Instant::now();
+        let scratch_dir = self.root.join(".brs").join("scratch");
+        fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
+
+        let mut skipped_rdeps = Vec::new();
+        for cname in &edited_crates {
+            let cinfo = self
+                .state
+                .crates
+                .get(cname)
+                .ok_or_else(|| format!("unknown crate {cname}"))?;
+            for rdep in self.state.transitive_rdeps(cname) {
+                if !edited_crates.contains(&rdep) && !skipped_rdeps.contains(&rdep) {
+                    skipped_rdeps.push(rdep);
+                }
+            }
+            let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+            if !ok {
+                return Ok(CheckReport {
+                    mode: "daemon-body-only-error".into(),
+                    elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                    gate_ms,
+                    rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
+                    edited_crates,
+                    skipped_rdeps,
+                    changed_fns: changed_fn_details.into_iter().map(|(q, _, _)| q).collect(),
+                    fallback_reason: None,
+                    ok: false,
+                    stderr,
+                });
+            }
+        }
+        let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+
+        for (p, _, fp) in updated_fps {
+            if let Some(st) = read_stamp(&p) {
+                self.stamps.insert(p.clone(), st);
+            }
+            self.state.fingerprints.insert(p, fp);
+        }
+        self.edits_handled += 1;
+
+        Ok(CheckReport {
+            mode: "daemon-body-only".into(),
+            elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            gate_ms,
+            rustc_ms,
+            edited_crates,
+            skipped_rdeps,
+            changed_fns: changed_fn_details.into_iter().map(|(q, _, _)| q).collect(),
+            fallback_reason: None,
+            ok: true,
+            stderr: String::new(),
+        })
+    }
+
+    fn handle_test(&mut self) -> Result<TestReport, String> {
+        let total_t0 = Instant::now();
+        let gate_t0 = Instant::now();
+        let (updated_fps, edited_crates, changed_fn_details, fallback) = self.scan_changes()?;
+        let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(reason) = fallback {
+            return self.full_cargo_test(reason, total_t0, gate_ms);
+        }
+
+        if edited_crates.is_empty() {
+            return Ok(TestReport {
+                mode: "daemon-no-change".into(),
+                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                gate_ms,
+                rustc_ms: 0.0,
+                cranelift_ms: 0.0,
+                patch_ms: 0.0,
+                run_ms: 0.0,
+                cache_hits: self.clif.hits,
+                cache_misses: self.clif.misses,
+                edited_crates,
+                changed_fns: Vec::new(),
+                tests_run: Vec::new(),
+                tests_passed: Vec::new(),
+                tests_failed: Vec::new(),
+                tests_skipped: self.callgraph.tests.iter().map(|t| t.qualified.clone()).collect(),
+                fallback_reason: None,
+                ok: true,
+                stderr: String::new(),
+            });
+        }
+
+        // Step 1: Real rustc --emit=metadata type/borrow check on ONLY the edited crate(s).
+        let rustc_t0 = Instant::now();
+        let scratch_dir = self.root.join(".brs").join("scratch");
+        fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
+        let changed_fn_names: Vec<String> =
+            changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();
+
+        for cname in &edited_crates {
+            let cinfo = self
+                .state
+                .crates
+                .get(cname)
+                .ok_or_else(|| format!("unknown crate {cname}"))?;
+            let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+            if !ok {
+                return Ok(TestReport {
+                    mode: "daemon-rustc-error".into(),
+                    elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                    gate_ms,
+                    rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
+                    cranelift_ms: 0.0,
+                    patch_ms: 0.0,
+                    run_ms: 0.0,
+                    cache_hits: self.clif.hits,
+                    cache_misses: self.clif.misses,
+                    edited_crates,
+                    changed_fns: changed_fn_names,
+                    tests_run: Vec::new(),
+                    tests_passed: Vec::new(),
+                    tests_failed: Vec::new(),
+                    tests_skipped: Vec::new(),
+                    fallback_reason: None,
+                    ok: false,
+                    stderr,
+                });
+            }
+        }
+        let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Step 2: Check if all changed functions are patchable via Cranelift + HotRunner.
+        let can_hot_patch = self.hot_runner.as_ref().is_some_and(|hr| {
+            changed_fn_details
+                .iter()
+                .all(|(q, _, _)| hr.patchable_fns.contains(q))
+        });
+
+        if can_hot_patch {
+            let clif_t0 = Instant::now();
+            let mut compiled_patches = Vec::new();
+            let mut clif_ok = true;
+            for (qual, path, body_hash) in &changed_fn_details {
+                match find_item_fn_in_file(path, qual)
+                    .and_then(|item_fn| self.clif.compile_or_get(qual, body_hash, &item_fn))
+                {
+                    Ok(outcome) => compiled_patches.push((qual.clone(), outcome.entry.ptr)),
+                    Err(_) => {
+                        clif_ok = false;
+                        break;
+                    }
+                }
+            }
+            let cranelift_ms = clif_t0.elapsed().as_secs_f64() * 1000.0;
+
+            if clif_ok {
+                let patch_t0 = Instant::now();
+                let hr = self.hot_runner.as_ref().unwrap();
+                for (qual, ptr) in &compiled_patches {
+                    hr.patch(qual, *ptr)?;
+                }
+                let patch_ms = patch_t0.elapsed().as_secs_f64() * 1000.0;
+
+                // Step 3: Call-graph-scoped test execution in warm runner!
+                let run_t0 = Instant::now();
+                let plan = self.callgraph.impacted_tests(&changed_fn_names);
+                let mut tests_run = Vec::new();
+                let mut tests_passed = Vec::new();
+                let mut tests_failed = Vec::new();
+                let tests_skipped: Vec<String> = plan
+                    .skipped_tests
+                    .iter()
+                    .map(|t| t.qualified.clone())
+                    .collect();
+
+                for t in &plan.impacted_tests {
+                    if !hr.registered_tests.contains(&t.qualified) {
+                        continue;
+                    }
+                    tests_run.push(t.qualified.clone());
+                    match hr.run_test(&t.qualified)? {
+                        true => tests_passed.push(t.qualified.clone()),
+                        false => tests_failed.push(t.qualified.clone()),
+                    }
+                }
+                let run_ms = run_t0.elapsed().as_secs_f64() * 1000.0;
+                let ok = tests_failed.is_empty();
+
+                // Update stamps/fingerprints so subsequent edits diff cleanly
+                for (p, _, fp) in updated_fps {
+                    if let Some(st) = read_stamp(&p) {
+                        self.stamps.insert(p.clone(), st);
+                    }
+                    self.state.fingerprints.insert(p, fp);
+                }
+                self.edits_handled += 1;
+
+                return Ok(TestReport {
+                    mode: "daemon-hot-patch".into(),
+                    elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                    gate_ms,
+                    rustc_ms,
+                    cranelift_ms,
+                    patch_ms,
+                    run_ms,
+                    cache_hits: self.clif.hits,
+                    cache_misses: self.clif.misses,
+                    edited_crates,
+                    changed_fns: changed_fn_names,
+                    tests_run,
+                    tests_passed,
+                    tests_failed,
+                    tests_skipped,
+                    fallback_reason: None,
+                    ok,
+                    stderr: String::new(),
+                });
+            }
+        }
+
+        // Path B: Scoped cargo test --lib on impacted crates/tests only (skip doc-tests & unimpacted)
+        self.full_cargo_test(
+            "fn body outside cranelift fast-path; ran full cargo test".into(),
+            total_t0,
+            gate_ms,
+        )
+    }
+
+    fn full_cargo_test(
+        &mut self,
+        reason: String,
+        total_t0: Instant,
+        gate_ms: f64,
+    ) -> Result<TestReport, String> {
+        let rustc_t0 = Instant::now();
+        let out = Command::new("cargo")
+            .args(["test", "--workspace"])
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| format!("cargo test: {e}"))?;
+        let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+        let ok = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if ok {
+            self.refresh_full()?;
+        }
+        Ok(TestReport {
+            mode: "fallback-full-test".into(),
+            elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            gate_ms,
+            rustc_ms,
+            cranelift_ms: 0.0,
+            patch_ms: 0.0,
+            run_ms: 0.0,
+            cache_hits: self.clif.hits,
+            cache_misses: self.clif.misses,
+            edited_crates: Vec::new(),
+            changed_fns: Vec::new(),
+            tests_run: Vec::new(),
+            tests_passed: Vec::new(),
+            tests_failed: Vec::new(),
+            tests_skipped: Vec::new(),
+            fallback_reason: Some(reason),
+            ok,
+            stderr,
+        })
+    }
+
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs_f64(),
+            edits_handled: self.edits_handled,
+            clif_cache_entries: self.clif.len(),
+            clif_cache_hits: self.clif.hits,
+            clif_cache_misses: self.clif.misses,
+            hot_runner_ready: self.hot_runner.is_some(),
+            rss_mb: current_rss_mb(),
+            crates: self.state.crates.len(),
+            tracked_files: self.state.fingerprints.len(),
+        }
+    }
+}
+
+fn collect_stamps(state: &WorkspaceState) -> BTreeMap<PathBuf, FileStamp> {
+    let mut map = BTreeMap::new();
+    for p in state.file_to_crate.keys() {
+        if let Some(st) = read_stamp(p) {
+            map.insert(p.clone(), st);
+        }
+    }
+    map
+}
+
+pub fn serve(workspace_dir: &Path) -> Result<(), String> {
+    let mut worker = ResidentWorker::new(workspace_dir)?;
+    let sock = socket_path(workspace_dir);
+    if sock.exists() {
+        let _ = fs::remove_file(&sock);
+    }
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    eprintln!(
+        "brs daemon listening on {} (pid={}, hot_runner={})",
+        sock.display(),
+        std::process::id(),
+        worker.hot_runner.is_some()
+    );
+
+    for stream_res in listener.incoming() {
+        let Ok(mut stream) = stream_res else {
+            continue;
+        };
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone sock: {e}"))?);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            continue;
+        }
+        let req: DaemonRequest = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = DaemonResponse::Error(format!("bad request: {e}"));
+                let _ = writeln!(stream, "{}", serde_json::to_string(&resp).unwrap());
+                continue;
+            }
+        };
+
+        let mut should_shutdown = false;
+        let resp = match req {
+            DaemonRequest::Check => match worker.handle_check() {
+                Ok(r) => DaemonResponse::Check(r),
+                Err(e) => DaemonResponse::Error(e),
+            },
+            DaemonRequest::Test => match worker.handle_test() {
+                Ok(r) => DaemonResponse::Test(r),
+                Err(e) => DaemonResponse::Error(e),
+            },
+            DaemonRequest::Status => DaemonResponse::Status(worker.status()),
+            DaemonRequest::Shutdown => {
+                should_shutdown = true;
+                DaemonResponse::Ack("shutting down".into())
+            }
+        };
+
+        let encoded = serde_json::to_string(&resp).unwrap();
+        let _ = writeln!(stream, "{encoded}");
+        let _ = stream.flush();
+
+        if should_shutdown {
+            let _ = fs::remove_file(&sock);
+            break;
+        }
+    }
+    Ok(())
+}

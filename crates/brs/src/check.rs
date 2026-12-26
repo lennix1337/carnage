@@ -2,12 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::workspace::{CrateInfo, WorkspaceState};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CheckReport {
     pub mode: String,
     pub elapsed_ms: f64,
