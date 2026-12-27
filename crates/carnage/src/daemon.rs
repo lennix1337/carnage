@@ -126,12 +126,54 @@ struct FileStamp {
     len: u64,
 }
 
-type ScanChangesResult = (
-    Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
-    Vec<String>,
-    Vec<(String, PathBuf, String)>,
-    Option<String>,
-);
+struct ScanChanges {
+    updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
+    edited_crates: Vec<String>,
+    /// (qual_fn_name, file_path, new_body_hash)
+    changed_fn_details: Vec<(String, PathBuf, String)>,
+    /// (crate_name, libtest_path, callgraph_qualified)
+    changed_tests: Vec<(String, String, String)>,
+    fallback: Option<String>,
+}
+
+/// Compute the exact `libtest` filter path for a `#[test]` inside `path` of `cinfo`.
+fn libtest_path_for_file(
+    cinfo: Option<&crate::workspace::CrateInfo>,
+    path: &Path,
+    test_name: &str,
+) -> String {
+    let Some(cinfo) = cinfo else {
+        return test_name.to_string();
+    };
+    let Some(src_dir) = cinfo.src_root.parent() else {
+        return test_name.to_string();
+    };
+    let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let Ok(rel) = path.strip_prefix(&canon_src_dir) else {
+        return test_name.to_string();
+    };
+    if rel == Path::new("lib.rs") || rel == Path::new("main.rs") {
+        return test_name.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let s = comp.as_os_str().to_string_lossy();
+        if idx + 1 == comps.len() {
+            let stem = s.strip_suffix(".rs").unwrap_or(&s);
+            if stem != "mod" {
+                parts.push(stem.to_string());
+            }
+        } else {
+            parts.push(s.to_string());
+        }
+    }
+    if parts.is_empty() {
+        test_name.to_string()
+    } else {
+        format!("{}::{test_name}", parts.join("::"))
+    }
+}
 
 fn read_stamp(p: &Path) -> Option<FileStamp> {
     let m = fs::metadata(p).ok()?;
@@ -181,6 +223,116 @@ fn current_rss_mb() -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TestBaselineState {
+    /// No full workspace test pass has been recorded since daemon start or a full check fallback.
+    #[default]
+    Unverified,
+    /// The last test run failed; cannot return `daemon-no-change` until all failures pass.
+    Failed,
+    /// A full workspace test pass was recorded and all subsequent edits have been verified.
+    Verified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoChangeTestAction {
+    ReuseGreen,
+    ScopedPending,
+    FullWorkspace(&'static str),
+}
+
+/// Pure, fail-closed state machine tracking whether `carnage test` may skip or scope execution.
+#[derive(Debug, Clone, Default)]
+pub struct TestSession {
+    pub baseline: TestBaselineState,
+    pub failed_tests: std::collections::BTreeSet<String>,
+    pub pending_test_crates: Vec<String>,
+}
+
+impl TestSession {
+    pub fn mark_check_crates(&mut self, crates: &[String]) {
+        for c in crates {
+            if !self.pending_test_crates.contains(c) {
+                self.pending_test_crates.push(c.clone());
+            }
+        }
+    }
+
+    pub fn mark_full_check_fallback(&mut self) {
+        self.baseline = TestBaselineState::Unverified;
+        self.pending_test_crates.clear();
+    }
+
+    pub fn no_change_action(&self) -> NoChangeTestAction {
+        match self.baseline {
+            TestBaselineState::Unverified => {
+                NoChangeTestAction::FullWorkspace("initial test baseline not verified")
+            }
+            TestBaselineState::Failed => {
+                NoChangeTestAction::FullWorkspace("previous test run failed")
+            }
+            TestBaselineState::Verified => {
+                if !self.failed_tests.is_empty() {
+                    NoChangeTestAction::FullWorkspace("previous test failures still open")
+                } else if !self.pending_test_crates.is_empty() {
+                    NoChangeTestAction::ScopedPending
+                } else {
+                    NoChangeTestAction::ReuseGreen
+                }
+            }
+        }
+    }
+
+    pub fn can_hot_patch(&self) -> bool {
+        if !self.pending_test_crates.is_empty() {
+            return false;
+        }
+        match self.baseline {
+            TestBaselineState::Verified => true,
+            TestBaselineState::Failed => !self.failed_tests.is_empty(),
+            TestBaselineState::Unverified => false,
+        }
+    }
+
+    pub fn can_test_only(&self) -> bool {
+        self.baseline == TestBaselineState::Verified
+            && self.failed_tests.is_empty()
+            && self.pending_test_crates.is_empty()
+    }
+
+    pub fn record_full_test(&mut self, ok: bool, scoped_crates: &[String], failed: &[String]) {
+        if ok {
+            if scoped_crates.is_empty() {
+                self.baseline = TestBaselineState::Verified;
+                self.failed_tests.clear();
+                self.pending_test_crates.clear();
+            } else {
+                self.pending_test_crates
+                    .retain(|c| !scoped_crates.contains(c));
+            }
+        } else {
+            self.baseline = TestBaselineState::Failed;
+            for f in failed {
+                self.failed_tests.insert(f.clone());
+            }
+        }
+    }
+
+    pub fn record_hot_patch_test(&mut self, ok: bool, passed: &[String], failed: &[String]) {
+        for p in passed {
+            self.failed_tests.remove(p);
+        }
+        for f in failed {
+            self.failed_tests.insert(f.clone());
+        }
+        if !ok {
+            self.baseline = TestBaselineState::Failed;
+        } else if self.baseline == TestBaselineState::Failed && self.failed_tests.is_empty() {
+            self.baseline = TestBaselineState::Verified;
+        }
+    }
+}
+
 struct ResidentWorker {
     root: PathBuf,
     started_at: Instant,
@@ -195,10 +347,8 @@ struct ResidentWorker {
     hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
     driver: Option<DriverClient>,
     edits_handled: u64,
-    /// Tracks crates checked by `handle_check` without running/patching tests yet.
-    /// Prevents a subsequent `carnage test` from returning a false-green `daemon-no-change`
-    /// while scoping the fallback test run to only those crates + their impacted rdeps.
-    pending_test_crates: Vec<String>,
+    /// Fail-closed test baseline and failure tracker.
+    test_session: TestSession,
 }
 
 impl ResidentWorker {
@@ -234,7 +384,7 @@ impl ResidentWorker {
             hot_runner_rx: None,
             driver,
             edits_handled: 0,
-            pending_test_crates: Vec::new(),
+            test_session: TestSession::default(),
         })
     }
 
@@ -277,6 +427,30 @@ impl ResidentWorker {
         }
     }
 
+    /// Wait for an in-flight background `HotRunner` build to finish (used once after
+    /// verifying the initial test baseline so the very next edit hits the 48 ms fast path).
+    fn wait_hot_runner(&mut self) {
+        if let Some(rx) = self.hot_runner_rx.take() {
+            match rx.recv() {
+                Ok(Ok(hr)) => {
+                    eprintln!(
+                        "carnage daemon: hot_runner ready (patchable={}, tests={})",
+                        hr.patchable_fns.len(),
+                        hr.registered_tests.len()
+                    );
+                    self.hot_runner = Some(hr);
+                    self.hot_runner_error = None;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("carnage daemon: hot_runner disabled: {e}");
+                    self.hot_runner = None;
+                    self.hot_runner_error = Some(e);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     fn refresh_full(&mut self) -> Result<(), String> {
         let state = WorkspaceState::discover(&self.root)?;
         state.save()?;
@@ -291,20 +465,23 @@ impl ResidentWorker {
     }
 
     /// Scan ONLY files whose mtime/len changed since last check, then run T1 gate.
-    fn scan_changes(&self) -> Result<ScanChangesResult, String> {
+    fn scan_changes(&self) -> Result<ScanChanges, String> {
         let mut updated_fps = Vec::new();
         let mut edited_crates = Vec::new();
         // (qual_fn_name, file_path, new_body_hash)
         let mut changed_fn_details = Vec::new();
+        // (crate_name, libtest_path, callgraph_qualified)
+        let mut changed_tests = Vec::new();
 
         for (path, crate_name) in &self.state.file_to_crate {
             let Some(new_stamp) = read_stamp(path) else {
-                return Ok((
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Some(format!("file missing: {}", path.display())),
-                ));
+                return Ok(ScanChanges {
+                    updated_fps: Vec::new(),
+                    edited_crates: Vec::new(),
+                    changed_fn_details: Vec::new(),
+                    changed_tests: Vec::new(),
+                    fallback: Some(format!("file missing: {}", path.display())),
+                });
             };
             if self.stamps.get(path) == Some(&new_stamp) {
                 continue;
@@ -313,21 +490,23 @@ impl ResidentWorker {
             let curr_fp = match fingerprint_source(&src) {
                 Ok(fp) => fp,
                 Err(e) => {
-                    return Ok((
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Some(format!("parse error in {}: {e}", path.display())),
-                    ));
+                    return Ok(ScanChanges {
+                        updated_fps: Vec::new(),
+                        edited_crates: Vec::new(),
+                        changed_fn_details: Vec::new(),
+                        changed_tests: Vec::new(),
+                        fallback: Some(format!("parse error in {}: {e}", path.display())),
+                    });
                 }
             };
             let Some(prev_fp) = self.state.fingerprints.get(path) else {
-                return Ok((
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Some("missing fingerprint".into()),
-                ));
+                return Ok(ScanChanges {
+                    updated_fps: Vec::new(),
+                    edited_crates: Vec::new(),
+                    changed_fn_details: Vec::new(),
+                    changed_tests: Vec::new(),
+                    fallback: Some("missing fingerprint".into()),
+                });
             };
             match evaluate_gate(prev_fp, &curr_fp) {
                 GateDecision::NoChange => {
@@ -348,19 +527,52 @@ impl ResidentWorker {
                     }
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
+                GateDecision::TestOnly {
+                    changed_tests: tests,
+                } => {
+                    if !edited_crates.contains(crate_name) {
+                        edited_crates.push(crate_name.clone());
+                    }
+                    let cinfo = self.state.crates.get(crate_name);
+                    for t in tests {
+                        let libtest_path = libtest_path_for_file(cinfo, path, &t);
+                        let cg_qual = format!("{crate_name}::{t}");
+                        changed_tests.push((crate_name.clone(), libtest_path, cg_qual));
+                    }
+                    updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
+                }
                 GateDecision::Fallback { reason } => {
-                    return Ok((Vec::new(), Vec::new(), Vec::new(), Some(reason)));
+                    return Ok(ScanChanges {
+                        updated_fps: Vec::new(),
+                        edited_crates: Vec::new(),
+                        changed_fn_details: Vec::new(),
+                        changed_tests: Vec::new(),
+                        fallback: Some(reason),
+                    });
                 }
             }
         }
-        Ok((updated_fps, edited_crates, changed_fn_details, None))
+        Ok(ScanChanges {
+            updated_fps,
+            edited_crates,
+            changed_fn_details,
+            changed_tests,
+            fallback: None,
+        })
     }
 
     fn handle_check(&mut self) -> Result<CheckReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
-        let (updated_fps, edited_crates, changed_fn_details, fallback) = self.scan_changes()?;
+        let ScanChanges {
+            updated_fps,
+            edited_crates,
+            changed_fn_details,
+            changed_tests,
+            fallback,
+        } = self.scan_changes()?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
+        let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
 
         if let Some(reason) = fallback {
             // Salsa-style early cutoff (credit: https://salsa-rs.github.io/salsa/):
@@ -388,7 +600,7 @@ impl ResidentWorker {
                     (ok, stderr, "daemon-symbol-direct")
                 } else {
                     let mut cmd = Command::new("cargo");
-                    cmd.arg("check");
+                    cmd.args(["check", "--keep-going"]);
                     for c in &scoped {
                         cmd.args(["-p", c]);
                     }
@@ -409,11 +621,7 @@ impl ResidentWorker {
                 if ok {
                     self.symbols = new_symbols;
                     self.stamps = collect_stamps(&self.state);
-                    for c in &scoped {
-                        if !self.pending_test_crates.contains(c) {
-                            self.pending_test_crates.push(c.clone());
-                        }
-                    }
+                    self.test_session.mark_check_crates(&scoped);
                 }
                 let skipped_rdeps: Vec<String> = self
                     .state
@@ -441,6 +649,7 @@ impl ResidentWorker {
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
             if ok {
                 self.refresh_full()?;
+                self.test_session.mark_full_check_fallback();
             }
             return Ok(CheckReport {
                 mode: "fallback-full".into(),
@@ -513,8 +722,13 @@ impl ResidentWorker {
                 &mut used_driver,
             )?;
             if !ok {
+                let mut report_fns: Vec<String> =
+                    changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
+                report_fns.extend(changed_tests.into_iter().map(|(_, _, q)| q));
                 return Ok(CheckReport {
-                    mode: if used_driver {
+                    mode: if is_test_only {
+                        "daemon-test-only-error".into()
+                    } else if used_driver {
                         "daemon-driver-error".into()
                     } else {
                         "daemon-body-only-error".into()
@@ -524,7 +738,7 @@ impl ResidentWorker {
                     rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
                     edited_crates,
                     skipped_rdeps,
-                    changed_fns: changed_fn_details.into_iter().map(|(q, _, _)| q).collect(),
+                    changed_fns: report_fns,
                     fallback_reason: None,
                     ok: false,
                     stderr,
@@ -540,14 +754,16 @@ impl ResidentWorker {
             self.state.fingerprints.insert(p, fp);
         }
         self.edits_handled += 1;
-        for c in &edited_crates {
-            if !self.pending_test_crates.contains(c) {
-                self.pending_test_crates.push(c.clone());
-            }
-        }
+        self.test_session.mark_check_crates(&edited_crates);
+
+        let mut report_fns: Vec<String> =
+            changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
+        report_fns.extend(changed_tests.into_iter().map(|(_, _, q)| q));
 
         Ok(CheckReport {
-            mode: if used_driver {
+            mode: if is_test_only {
+                "daemon-test-only".into()
+            } else if used_driver {
                 "daemon-driver-targeted".into()
             } else {
                 "daemon-body-only".into()
@@ -557,7 +773,7 @@ impl ResidentWorker {
             rustc_ms,
             edited_crates,
             skipped_rdeps,
-            changed_fns: changed_fn_details.into_iter().map(|(q, _, _)| q).collect(),
+            changed_fns: report_fns,
             fallback_reason: None,
             ok: true,
             stderr: String::new(),
@@ -567,70 +783,167 @@ impl ResidentWorker {
     fn handle_test(&mut self) -> Result<TestReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
-        let (updated_fps, edited_crates, changed_fn_details, fallback) = self.scan_changes()?;
+        let ScanChanges {
+            updated_fps,
+            edited_crates,
+            changed_fn_details,
+            changed_tests,
+            fallback,
+        } = self.scan_changes()?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
-            return self.full_cargo_test(reason, &[], total_t0, gate_ms);
+            return self.full_cargo_test(reason, &[], true, total_t0, gate_ms);
+        }
+
+        if !changed_tests.is_empty() && !changed_fn_details.is_empty() {
+            return self.full_cargo_test(
+                "both production and test bodies changed".into(),
+                &[],
+                true,
+                total_t0,
+                gate_ms,
+            );
+        }
+
+        if !changed_tests.is_empty() {
+            if !self.test_session.can_test_only() {
+                let reason = match self.test_session.baseline {
+                    TestBaselineState::Unverified => "initial test baseline not verified",
+                    TestBaselineState::Failed => "previous test run failed",
+                    TestBaselineState::Verified => {
+                        if !self.test_session.failed_tests.is_empty() {
+                            "previous test failures still open"
+                        } else {
+                            "untested check edits pending"
+                        }
+                    }
+                };
+                let rep =
+                    self.full_cargo_test(reason.into(), &[], true, total_t0, gate_ms)?;
+                if rep.ok {
+                    self.wait_hot_runner();
+                }
+                return Ok(rep);
+            }
+            return self.run_test_only(
+                updated_fps,
+                edited_crates,
+                changed_tests,
+                total_t0,
+                gate_ms,
+            );
         }
 
         if edited_crates.is_empty() {
-            if !self.pending_test_crates.is_empty() {
-                let mut scoped = std::mem::take(&mut self.pending_test_crates);
-                for cname in scoped.clone() {
-                    for rdep in self.state.transitive_rdeps(&cname) {
-                        if !scoped.contains(&rdep) {
-                            scoped.push(rdep);
+            match self.test_session.no_change_action() {
+                NoChangeTestAction::FullWorkspace(reason) => {
+                    let rep = self.full_cargo_test(reason.into(), &[], false, total_t0, gate_ms)?;
+                    if rep.ok {
+                        self.wait_hot_runner();
+                    }
+                    return Ok(rep);
+                }
+                NoChangeTestAction::ScopedPending => {
+                    let mut scoped = std::mem::take(&mut self.test_session.pending_test_crates);
+                    for cname in scoped.clone() {
+                        for rdep in self.state.transitive_rdeps(&cname) {
+                            if !scoped.contains(&rdep) {
+                                scoped.push(rdep);
+                            }
                         }
                     }
+                    return self.full_cargo_test(
+                        "untested check edits pending".into(),
+                        &scoped,
+                        true,
+                        total_t0,
+                        gate_ms,
+                    );
                 }
-                return self.full_cargo_test(
-                    "untested check edits pending".into(),
-                    &scoped,
-                    total_t0,
-                    gate_ms,
-                );
+                NoChangeTestAction::ReuseGreen => {
+                    return Ok(TestReport {
+                        mode: "daemon-no-change".into(),
+                        elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                        gate_ms,
+                        rustc_ms: 0.0,
+                        cranelift_ms: 0.0,
+                        patch_ms: 0.0,
+                        run_ms: 0.0,
+                        cache_hits: self.clif.hits,
+                        cache_misses: self.clif.misses,
+                        edited_crates,
+                        changed_fns: Vec::new(),
+                        tests_run: Vec::new(),
+                        tests_passed: Vec::new(),
+                        tests_failed: Vec::new(),
+                        tests_skipped: self
+                            .callgraph
+                            .tests
+                            .iter()
+                            .map(|t| t.qualified.clone())
+                            .collect(),
+                        fallback_reason: None,
+                        ok: true,
+                        exit_code: 0,
+                        stderr: String::new(),
+                    });
+                }
             }
-            return Ok(TestReport {
-                mode: "daemon-no-change".into(),
-                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
-                gate_ms,
-                rustc_ms: 0.0,
-                cranelift_ms: 0.0,
-                patch_ms: 0.0,
-                run_ms: 0.0,
-                cache_hits: self.clif.hits,
-                cache_misses: self.clif.misses,
-                edited_crates,
-                changed_fns: Vec::new(),
-                tests_run: Vec::new(),
-                tests_passed: Vec::new(),
-                tests_failed: Vec::new(),
-                tests_skipped: self.callgraph.tests.iter().map(|t| t.qualified.clone()).collect(),
-                fallback_reason: None,
-                ok: true,
-                exit_code: 0,
-                stderr: String::new(),
-            });
         }
 
-        // Step 1: Real rustc --emit=metadata type/borrow check on ONLY the edited crate(s).
+        if !self.test_session.can_hot_patch() {
+            let rep = self.full_cargo_test(
+                "initial test baseline not verified".into(),
+                &[],
+                true,
+                total_t0,
+                gate_ms,
+            )?;
+            if rep.ok {
+                self.wait_hot_runner();
+            }
+            return Ok(rep);
+        }
+
+        // Step 1: Real rustc --emit=metadata (or resident carnage-driver) type/borrow check on ONLY the edited crate(s).
         let rustc_t0 = Instant::now();
         let scratch_dir = self.root.join(".brs").join("scratch");
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
         let changed_fn_names: Vec<String> =
             changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();
+        let mut used_driver = false;
 
         for cname in &edited_crates {
             let cinfo = self
                 .state
                 .crates
                 .get(cname)
+                .cloned()
                 .ok_or_else(|| format!("unknown crate {cname}"))?;
-            let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+            let crate_fns: Vec<String> = changed_fn_details
+                .iter()
+                .filter_map(|(q, _, _)| q.strip_prefix(&format!("{cname}::")).map(str::to_string))
+                .collect();
+            let crate_files: Vec<PathBuf> = updated_fps
+                .iter()
+                .filter(|(_, c, _)| c == cname)
+                .map(|(p, _, _)| p.clone())
+                .collect();
+            let (ok, stderr) = self.check_single_crate(
+                &cinfo,
+                &scratch_dir,
+                &crate_fns,
+                &crate_files,
+                &mut used_driver,
+            )?;
             if !ok {
                 return Ok(TestReport {
-                    mode: "daemon-rustc-error".into(),
+                    mode: if used_driver {
+                        "daemon-driver-error".into()
+                    } else {
+                        "daemon-rustc-error".into()
+                    },
                     elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                     gate_ms,
                     rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
@@ -654,11 +967,16 @@ impl ResidentWorker {
         }
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Step 2: Check if all changed functions are patchable via Cranelift + HotRunner.
+        // Step 2: Check if all changed functions are patchable and any open failures are registered.
         let can_hot_patch = self.hot_runner.as_ref().is_some_and(|hr| {
             changed_fn_details
                 .iter()
                 .all(|(q, _, _)| hr.patchable_fns.contains(q))
+                && self
+                    .test_session
+                    .failed_tests
+                    .iter()
+                    .all(|t| hr.registered_tests.contains(t))
         });
 
         if can_hot_patch {
@@ -704,26 +1022,58 @@ impl ResidentWorker {
                 }
                 let patch_ms = patch_t0.elapsed().as_secs_f64() * 1000.0;
 
-                // Step 3: Call-graph-scoped test execution in warm runner!
-                let run_t0 = Instant::now();
+                // Step 3: Call-graph-scoped test execution in warm runner (plus any prior failures).
+                // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
+        // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
+        for (path, cname, _) in &updated_fps {
+            if let Some(cinfo) = self.state.crates.get(cname)
+                && !cinfo.is_bin_only
+            {
+                let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
+                let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                    || rel.components().any(|c| c.as_os_str() == "bin");
+                if is_bin_file {
+                    return self.full_cargo_test(
+                        "test-only edit in bin target of mixed lib+bin crate".into(),
+                        &[],
+                        true,
+                        total_t0,
+                        gate_ms,
+                    );
+                }
+            }
+        }
+
+        let run_t0 = Instant::now();
                 let plan = self.callgraph.impacted_tests(&changed_fn_names);
+                let mut tests_to_run: Vec<String> = plan
+                    .impacted_tests
+                    .iter()
+                    .map(|t| t.qualified.clone())
+                    .collect();
+                for failed_test in &self.test_session.failed_tests {
+                    if !tests_to_run.contains(failed_test) {
+                        tests_to_run.push(failed_test.clone());
+                    }
+                }
                 let mut tests_run = Vec::new();
                 let mut tests_passed = Vec::new();
                 let mut tests_failed = Vec::new();
                 let tests_skipped: Vec<String> = plan
                     .skipped_tests
                     .iter()
+                    .filter(|t| !tests_to_run.contains(&t.qualified))
                     .map(|t| t.qualified.clone())
                     .collect();
 
-                for t in &plan.impacted_tests {
-                    if !hr.registered_tests.contains(&t.qualified) {
+                for qualified in &tests_to_run {
+                    if !hr.registered_tests.contains(qualified) {
                         continue;
                     }
-                    tests_run.push(t.qualified.clone());
-                    match hr.run_test(&t.qualified)? {
-                        true => tests_passed.push(t.qualified.clone()),
-                        false => tests_failed.push(t.qualified.clone()),
+                    tests_run.push(qualified.clone());
+                    match hr.run_test(qualified)? {
+                        true => tests_passed.push(qualified.clone()),
+                        false => tests_failed.push(qualified.clone()),
                     }
                 }
                 let run_ms = run_t0.elapsed().as_secs_f64() * 1000.0;
@@ -737,11 +1087,8 @@ impl ResidentWorker {
                     self.state.fingerprints.insert(p, fp);
                 }
                 self.edits_handled += 1;
-        for c in &edited_crates {
-            if !self.pending_test_crates.contains(c) {
-                self.pending_test_crates.push(c.clone());
-            }
-        }
+                self.test_session
+                    .record_hot_patch_test(ok, &tests_passed, &tests_failed);
 
                 return Ok(TestReport {
                     mode: "daemon-hot-patch".into(),
@@ -773,6 +1120,16 @@ impl ResidentWorker {
         //    (skipping unaffected transitive rdeps).
         let plan = self.callgraph.impacted_tests(&changed_fn_names);
         let mut scoped = edited_crates.clone();
+        for pending in &self.test_session.pending_test_crates {
+            if !scoped.contains(pending) {
+                scoped.push(pending.clone());
+            }
+            for rdep in self.state.transitive_rdeps(pending) {
+                if !scoped.contains(&rdep) {
+                    scoped.push(rdep);
+                }
+            }
+        }
         for t in &plan.impacted_tests {
             if !scoped.contains(&t.crate_name) {
                 scoped.push(t.crate_name.clone());
@@ -784,6 +1141,7 @@ impl ResidentWorker {
             let local_res = self.full_cargo_test(
                 "fn body outside cranelift fast-path; fail-fast local crate test".into(),
                 &edited_crates,
+                true,
                 total_t0,
                 gate_ms,
             )?;
@@ -794,15 +1152,166 @@ impl ResidentWorker {
         self.full_cargo_test(
             "fn body outside cranelift fast-path; ran symbol-scoped cargo test".into(),
             &scoped,
+            true,
             total_t0,
             gate_ms,
         )
+    }
+
+    fn run_test_only(
+        &mut self,
+        updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
+        edited_crates: Vec<String>,
+        changed_tests: Vec<(String, String, String)>,
+        total_t0: Instant,
+        gate_ms: f64,
+    ) -> Result<TestReport, String> {
+        // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
+        // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
+        for (path, cname, _) in &updated_fps {
+            if let Some(cinfo) = self.state.crates.get(cname)
+                && !cinfo.is_bin_only
+            {
+                let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
+                let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                    || rel.components().any(|c| c.as_os_str() == "bin");
+                if is_bin_file {
+                    return self.full_cargo_test(
+                        "test-only edit in bin target of mixed lib+bin crate".into(),
+                        &[],
+                        true,
+                        total_t0,
+                        gate_ms,
+                    );
+                }
+            }
+        }
+
+        let run_t0 = Instant::now();
+        let mut by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut changed_cg_quals = std::collections::BTreeSet::new();
+        let mut changed_names = Vec::new();
+        for (cname, libtest_path, cg_qual) in &changed_tests {
+            by_crate
+                .entry(cname.clone())
+                .or_default()
+                .push(libtest_path.clone());
+            changed_cg_quals.insert(cg_qual.clone());
+            changed_names.push(cg_qual.clone());
+        }
+
+        let mut tests_run = Vec::new();
+        let mut tests_passed = Vec::new();
+        let mut tests_failed = Vec::new();
+        let mut combined_out = Vec::new();
+        let mut all_ok = true;
+        let mut exit_code = 0;
+
+        for (cname, libtest_paths) in &by_crate {
+            let mut cmd = Command::new("cargo");
+            cmd.arg("test").args(["-p", cname]);
+            if self
+                .state
+                .crates
+                .get(cname)
+                .is_some_and(|c| c.is_bin_only)
+            {
+                cmd.arg("--bins");
+            } else {
+                cmd.arg("--lib");
+            }
+            for flag in crate::check::cargo_lock_offline_flags(&self.root) {
+                cmd.arg(flag);
+            }
+            cmd.arg("--").arg("--exact");
+            for p in libtest_paths {
+                cmd.arg(p);
+            }
+            let out = cmd
+                .current_dir(&self.root)
+                .output()
+                .map_err(|e| format!("cargo test (test-only): {e}"))?;
+            let ok = out.status.success();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+            let (run, passed, failed) = parse_libtest_output(&stdout);
+
+            // Fail closed if `libtest` exited 0 while executing fewer tests than edited
+            // (e.g., `#[path = ...]` module layout mismatch).
+            if ok && run.len() < libtest_paths.len() {
+                return self.full_cargo_test(
+                    "test-only filter matched fewer tests than edited".into(),
+                    &[],
+                    true,
+                    total_t0,
+                    gate_ms,
+                );
+            }
+
+            if !ok {
+                all_ok = false;
+                exit_code = out.status.code().unwrap_or(101);
+            }
+            tests_run.extend(run);
+            tests_passed.extend(passed);
+            tests_failed.extend(failed);
+            if !stdout.is_empty() {
+                combined_out.push(stdout);
+            }
+            if !stderr_raw.is_empty() {
+                combined_out.push(stderr_raw);
+            }
+        }
+
+        let run_ms = run_t0.elapsed().as_secs_f64() * 1000.0;
+        let tests_skipped: Vec<String> = self
+            .callgraph
+            .tests
+            .iter()
+            .filter(|t| !changed_cg_quals.contains(&t.qualified))
+            .map(|t| t.qualified.clone())
+            .collect();
+
+        if all_ok || !tests_failed.is_empty() {
+            for (p, _, fp) in updated_fps {
+                if let Some(st) = read_stamp(&p) {
+                    self.stamps.insert(p.clone(), st);
+                }
+                self.state.fingerprints.insert(p, fp);
+            }
+            self.edits_handled += 1;
+        }
+        self.test_session
+            .record_hot_patch_test(all_ok, &tests_passed, &tests_failed);
+
+        Ok(TestReport {
+            mode: "daemon-test-only".into(),
+            elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            gate_ms,
+            rustc_ms: 0.0,
+            cranelift_ms: 0.0,
+            patch_ms: 0.0,
+            run_ms,
+            cache_hits: self.clif.hits,
+            cache_misses: self.clif.misses,
+            edited_crates,
+            changed_fns: changed_names,
+            tests_run,
+            tests_passed,
+            tests_failed,
+            tests_skipped,
+            fallback_reason: None,
+            ok: all_ok,
+            exit_code,
+            stderr: combined_out.join("\n"),
+        })
     }
 
     fn full_cargo_test(
         &mut self,
         reason: String,
         scoped_crates: &[String],
+        refresh_state: bool,
         total_t0: Instant,
         gate_ms: f64,
     ) -> Result<TestReport, String> {
@@ -812,10 +1321,18 @@ impl ResidentWorker {
         if scoped_crates.is_empty() {
             cmd.arg("--workspace");
         } else {
+            let all_have_lib = scoped_crates.iter().all(|c| {
+                self.state
+                    .crates
+                    .get(c)
+                    .is_some_and(|info| !info.is_bin_only)
+            });
             for c in scoped_crates {
                 cmd.args(["-p", c]);
             }
-            cmd.arg("--lib");
+            if all_have_lib {
+                cmd.arg("--lib");
+            }
         }
         for flag in crate::check::cargo_lock_offline_flags(&self.root) {
             cmd.arg(flag);
@@ -841,9 +1358,11 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
-        if ok {
+        if ok && refresh_state {
             self.refresh_full()?;
         }
+        self.test_session
+            .record_full_test(ok, scoped_crates, &tests_failed);
         Ok(TestReport {
             mode: if scoped_crates.is_empty() {
                 "fallback-full-test".into()
@@ -988,4 +1507,42 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) struct TestDaemonHarness(ResidentWorker);
+
+#[cfg(test)]
+impl TestDaemonHarness {
+    pub(crate) fn new(workspace_dir: &Path) -> Result<Self, String> {
+        let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+        let state = WorkspaceState::discover(&root)?;
+        let stamps = collect_stamps(&state);
+        let callgraph = CallGraph::build(&state);
+        let symbols = SymbolIndex::build(&state);
+        let clif = CraneliftCache::new()?;
+        Ok(Self(ResidentWorker {
+            root,
+            started_at: Instant::now(),
+            state,
+            stamps,
+            callgraph,
+            symbols,
+            clif,
+            hot_runner: None,
+            hot_runner_error: None,
+            hot_runner_rx: None,
+            driver: None,
+            edits_handled: 0,
+            test_session: TestSession::default(),
+        }))
+    }
+
+    pub(crate) fn check(&mut self) -> Result<CheckReport, String> {
+        self.0.handle_check()
+    }
+
+    pub(crate) fn test(&mut self) -> Result<TestReport, String> {
+        self.0.handle_test()
+    }
 }

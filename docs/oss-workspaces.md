@@ -61,6 +61,7 @@ All numbers are p50 wall-clock times for a warm 1-line concrete function-body `c
   - Even with sibling bodies stubbed to `{ loop {} }` and `typeck + borrowck` taking only **5.30 ms**, `rustc_driver` still pays **~183 ms** on every edit to lex, parse, macro-expand, and name-resolve all 503 files' signatures.
 - **Next unlock:**
   - **In user code:** Splitting monolithic crates into smaller crates drops check latency linearly with file count (from ~188 ms toward ~15 ms).
+  - **In `rustc` nightly (available today):** `rustc`'s parallel frontend (`-Z threads=8`, enabled by default on `nightly-2026-11-14+`) parallelizes `typeck` and `mir_borrowck` across CPU cores (up to ~40% faster `cargo check` on large leaf crates).
   - **In `carnage` / `rustc`:** Caching macro-expanded ASTs per file or parallelizing parse + expand + resolve.
 
 ---
