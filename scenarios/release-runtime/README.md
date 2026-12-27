@@ -81,10 +81,10 @@ Release numbers on Apple M5 Ultra (`aarch64-apple-darwin`, [full benchmarks & me
 | **Vault property shrink** | **0.347 us** | 44.15 ms *(VM)* | **>100,000x faster** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
 | **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM)* | **native vs VM** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
 
-Reproduce with:
+Reproduce with `divan` (`cargo bench`):
 
 ```bash
-rustc --edition 2021 --crate-type bin scenarios/release-runtime/bench.rs -o /tmp/bench_rel && /tmp/bench_rel
+cargo bench -p blood-examples --bench release_runtime
 ```
 
-See all 12 official Blood examples in safe Rust in [examples/](../../examples/) ([3-way results](../../docs/blood-parity.md)).
+See [examples/benches/release_runtime.rs](../../examples/benches/release_runtime.rs) and all 12 official Blood examples in safe Rust in [examples/](../../examples/) ([3-way results](../../docs/blood-parity.md)).
