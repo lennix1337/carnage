@@ -29,6 +29,7 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
     let log_dir = ws_dir.join(".carnage");
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join("daemon.log");
+    #[allow(clippy::disallowed_types)]
     let stderr_stdio = std::fs::File::create(&log_path)
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());

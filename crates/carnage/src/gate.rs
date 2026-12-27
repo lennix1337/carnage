@@ -48,6 +48,35 @@ fn has_impl_trait_in_sig(sig: &Signature) -> bool {
     finder.found
 }
 
+/// Checks whether a signature contains any `Type::Macro` (e.g. `fn f() -> my_rpit!()`)
+/// which could expand to `impl Trait` or generic bounds.
+struct MacroTypeFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for MacroTypeFinder {
+    fn visit_type_macro(&mut self, _node: &'ast syn::TypeMacro) {
+        self.found = true;
+    }
+}
+
+fn has_macro_type_in_sig(sig: &Signature) -> bool {
+    let mut finder = MacroTypeFinder { found: false };
+    finder.visit_signature(sig);
+    finder.found
+}
+
+fn has_tait(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Type(t) => {
+            let mut finder = ImplTraitFinder { found: false };
+            finder.visit_type(&t.ty);
+            finder.found
+        }
+        _ => false,
+    })
+}
+
 /// Checks whether a function body contains nested items that could leak to metadata/exports
 /// (e.g., `pub` items, `macro_rules!`, `#[no_mangle]`, `#[export_name]`).
 struct BodyLeakFinder {
@@ -183,6 +212,9 @@ pub fn check_sig_and_body_eligibility(
     }
     if has_impl_trait_in_sig(sig) {
         return Err("impl Trait / RPIT in signature");
+    }
+    if has_macro_type_in_sig(sig) {
+        return Err("macro type in signature");
     }
     if let ReturnType::Type(_, ty) = &sig.output
         && matches!(ty.as_ref(), Type::Infer(_)) {
@@ -366,6 +398,16 @@ fn hash_items(
     private_sigs: &mut BTreeMap<String, String>,
     test_bodies: &mut BTreeMap<String, String>,
 ) {
+    // Fail closed on modules declaring TAIT (`type X = impl Trait`), since any sibling body
+    // may define the hidden opaque type.
+    if has_tait(items) {
+        for item in items {
+            iface_hasher.update(b"TAIT_MOD_ITEM:");
+            iface_hasher.update(item.to_token_stream().to_string().as_bytes());
+            iface_hasher.update(b"\n");
+        }
+        return;
+    }
     for item in items {
         if in_cfg_test {
             match item {
@@ -630,6 +672,37 @@ pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDeci
             reason: "both production and test bodies changed".into(),
         },
     }
+}
+
+/// Computes a deterministic 16-char lowercase hex SVH (Strict Version Hash) from the
+/// interface hashes of all source files in a crate.
+///
+/// Sorts entries deterministically by relative path, hashes `(rel_path, fp.interface_hash)`
+/// with BLAKE3, takes the first 8 bytes as `u64` (forcing `| 1` if 0 so it is always
+/// non-zero), and formats as 16 lowercase hex chars.
+pub fn crate_interface_svh_hex(files: &[(&str, &FileFingerprint)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(rel_path, fp)| (*rel_path, fp.interface_hash.as_str()))
+        .collect();
+    sorted.sort_unstable();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"carnage-crate-interface-svh-v1\n");
+    for (rel_path, iface_hash) in sorted {
+        hasher.update(&(rel_path.len() as u64).to_le_bytes());
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(iface_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+    let raw = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let svh = if raw == 0 { raw | 1 } else { raw };
+    format!("{svh:016x}")
 }
 
 #[cfg(test)]
@@ -945,6 +1018,159 @@ mod tests {
         let curr = fingerprint_source(&edited).unwrap();
         assert!(matches!(
             evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn crate_interface_svh_hex_format_and_order_independence() {
+        let fp_lib = fingerprint_source(BASE_SRC).unwrap();
+        let fp_sub = fingerprint_source("pub fn sub(a: i64, b: i64) -> i64 { a - b }").unwrap();
+
+        let h_ab = crate_interface_svh_hex(&[("lib.rs", &fp_lib), ("sub.rs", &fp_sub)]);
+        let h_ba = crate_interface_svh_hex(&[("sub.rs", &fp_sub), ("lib.rs", &fp_lib)]);
+
+        assert_eq!(h_ab, h_ba, "SVH must be independent of input slice order");
+        assert_eq!(h_ab.len(), 16, "SVH hex must be 16 chars");
+        assert!(
+            h_ab.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "SVH hex must be lowercase hex: {h_ab}"
+        );
+        assert_ne!(
+            u64::from_str_radix(&h_ab, 16).unwrap(),
+            0,
+            "SVH must be non-zero"
+        );
+    }
+
+    #[test]
+    fn crate_interface_svh_hex_identical_on_concrete_body_edit() {
+        let src_v1 = r#"
+pub struct Acc(i64);
+impl Acc {
+    pub fn bump(&self, d: i64) -> i64 {
+        self.0 + d
+    }
+}
+pub fn compute(x: i64, y: i64) -> i64 {
+    compute_inner(x, y)
+}
+fn compute_inner(x: i64, y: i64) -> i64 {
+    x + y + 1
+}
+"#;
+        let src_v2 = src_v1
+            .replace("self.0 + d", "self.0.wrapping_add(d).wrapping_add(7)")
+            .replace("x + y + 1", "x.saturating_add(y).saturating_add(99)");
+
+        let fp1 = fingerprint_source(src_v1).unwrap();
+        let fp2 = fingerprint_source(&src_v2).unwrap();
+        let svh1 = crate_interface_svh_hex(&[("lib.rs", &fp1)]);
+        let svh2 = crate_interface_svh_hex(&[("lib.rs", &fp2)]);
+        assert_eq!(svh1, svh2, "concrete body edits must keep SVH identical");
+    }
+
+    #[test]
+    fn crate_interface_svh_hex_changes_on_all_interface_edits() {
+        let base = r#"
+pub struct Item {
+    pub x: i64,
+}
+
+pub fn concrete(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn generic_fn<T>(v: T) -> T {
+    v
+}
+
+#[inline]
+fn inlined_fn(x: i64) -> i64 {
+    x * 2
+}
+
+pub const fn const_val() -> u32 {
+    1
+}
+
+pub async fn async_val(x: i64) -> i64 {
+    x + 1
+}
+
+pub fn rpit_vals(xs: &[i64]) -> impl Iterator<Item = i64> + '_ {
+    xs.iter().copied()
+}
+
+macro_rules! bump {
+    ($x:expr) => { $x + 1 };
+}
+"#;
+        let fp_base = fingerprint_source(base).unwrap();
+        let svh_base = crate_interface_svh_hex(&[("lib.rs", &fp_base)]);
+
+        let cases: &[(&str, String)] = &[
+            (
+                "signature",
+                base.replace(
+                    "pub fn concrete(a: i64, b: i64) -> i64",
+                    "pub fn concrete(a: i64, b: i32) -> i64",
+                ),
+            ),
+            ("struct", base.replace("pub x: i64,", "pub x: u64,")),
+            (
+                "generic",
+                base.replace("fn generic_fn<T>(v: T) -> T {\n    v\n}", "fn generic_fn<T>(v: T) -> T {\n    let out = v; out\n}"),
+            ),
+            ("inline", base.replace("x * 2", "x * 3")),
+            (
+                "const",
+                base.replace(
+                    "pub const fn const_val() -> u32 {\n    1\n}",
+                    "pub const fn const_val() -> u32 {\n    2\n}",
+                ),
+            ),
+            (
+                "async",
+                base.replace(
+                    "pub async fn async_val(x: i64) -> i64 {\n    x + 1\n}",
+                    "pub async fn async_val(x: i64) -> i64 {\n    x + 2\n}",
+                ),
+            ),
+            (
+                "rpit",
+                base.replace("xs.iter().copied()", "xs.iter().map(|v| *v)"),
+            ),
+            ("macro", base.replace("$x + 1", "$x + 2")),
+        ];
+
+        for (label, edited) in cases {
+            let fp = fingerprint_source(edited).unwrap();
+            let svh = crate_interface_svh_hex(&[("lib.rs", &fp)]);
+            assert_ne!(
+                svh_base, svh,
+                "{label} edit must produce a DIFFERENT SVH hex"
+            );
+        }
+
+        // Type::Macro in signature and TAIT in module must fail closed.
+        let macro_ty_base = "pub fn f() -> my_ty!() { 1 }\n";
+        let macro_ty_edit = "pub fn f() -> my_ty!() { 2 }\n";
+        assert!(matches!(
+            evaluate_gate(
+                &fingerprint_source(macro_ty_base).unwrap(),
+                &fingerprint_source(macro_ty_edit).unwrap(),
+            ),
+            GateDecision::Fallback { .. }
+        ));
+
+        let tait_base = "type Hidden = impl Copy;\nfn define() -> Hidden { 1u8 }\n";
+        let tait_edit = "type Hidden = impl Copy;\nfn define() -> Hidden { 2u8 }\n";
+        assert!(matches!(
+            evaluate_gate(
+                &fingerprint_source(tait_base).unwrap(),
+                &fingerprint_source(tait_edit).unwrap(),
+            ),
             GateDecision::Fallback { .. }
         ));
     }

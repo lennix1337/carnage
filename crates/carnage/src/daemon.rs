@@ -372,7 +372,7 @@ impl ResidentWorker {
         let clif = CraneliftCache::new()?;
         let driver = DriverClient::spawn(&scratch_dir);
 
-        Ok(Self {
+        let mut worker = Self {
             root,
             started_at: Instant::now(),
             state,
@@ -386,7 +386,34 @@ impl ResidentWorker {
             driver,
             edits_handled: 0,
             test_session: TestSession::default(),
-        })
+        };
+        worker.enrich_callgraph_from_driver();
+        Ok(worker)
+    }
+
+    /// Enrich `self.callgraph` with compiler-resolved edges from `carnage-driver` for every
+    /// compatible nightly crate. Fails open silently on any driver error.
+    fn enrich_callgraph_from_driver(&mut self) {
+        let Some(drv) = self.driver.as_mut() else {
+            return;
+        };
+        let scratch_dir = self.root.join(".brs").join("scratch");
+        let _ = fs::create_dir_all(&scratch_dir);
+        for (crate_name, cinfo) in &self.state.crates {
+            let Some(cap) = self.state.captured_rustc_for(cinfo) else {
+                continue;
+            };
+            if !DriverClient::is_compatible(cap) {
+                continue;
+            }
+            if let Ok(resp) = drv.query_crate_graph(cap, &cinfo.lib_name, &scratch_dir)
+                && resp.ok
+                && !resp.call_edges.is_empty()
+            {
+                self.callgraph
+                    .merge_driver_edges(crate_name, &resp.call_edges);
+            }
+        }
     }
 
     /// Spawn a background thread to compile & load `HotRunner` without blocking daemon startup.
@@ -461,6 +488,7 @@ impl ResidentWorker {
         self.hot_runner = None;
         self.hot_runner_error = None;
         self.state = state;
+        self.enrich_callgraph_from_driver();
         self.start_hot_runner_build();
         Ok(())
     }

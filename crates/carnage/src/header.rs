@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use quote::ToTokens;
+use syn::visit::Visit;
 use syn::{ImplItem, Item};
 
-use crate::gate::check_fn_isolation_eligibility;
+use crate::gate::{
+    FileFingerprint, check_fn_isolation_eligibility, check_sig_and_body_eligibility,
+    crate_interface_svh_hex, fingerprint_source,
+};
 
 /// Strip eligible concrete function bodies in a Rust source file to `{ loop {} }` and
 /// normalize token formatting so any edit inside a concrete function body (including
@@ -18,31 +22,62 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
     let stub_block: syn::Block = syn::parse_str("{ loop {} }").ok()?;
 
     file.items.retain(|item| !is_cfg_test_item(item));
-    for item in &mut file.items {
-        strip_item_bodies(item, &stub_block);
+    if !has_tait(&file.items) {
+        for item in &mut file.items {
+            strip_item_bodies(item, &stub_block);
+        }
     }
 
     // Collect identifiers referenced in any remaining (unstripped) item bodies/signatures
-    // so we can safely drop unreferenced private `fn` helpers (multiplying RBE early-cutoff
-    // hit rate on commits that add or refactor private helpers without touching `pub` APIs).
-    let kept_tokens: String = file
+    // so we can safely drop unreferenced private `fn` helpers and unreferenced private
+    // inline `mod` blocks (multiplying RBE early-cutoff hit rate on commits that add or
+    // refactor private helpers/modules without touching `pub` APIs).
+    let mut kept: Vec<bool> = file
         .items
         .iter()
-        .filter(|item| !is_droppable_private_fn(item))
-        .map(|item| item.to_token_stream().to_string())
-        .collect::<Vec<_>>()
-        .join(" ");
-    file.items.retain(|item| {
-        if let Item::Fn(f) = item
-            && is_droppable_private_fn(item)
-        {
-            let name = f.sig.ident.to_string();
-            return kept_tokens.contains(&name);
+        .map(|item| droppable_item_ident(item).is_none())
+        .collect();
+    loop {
+        let kept_tokens: String = file
+            .items
+            .iter()
+            .zip(kept.iter())
+            .filter(|(_, is_kept)| **is_kept)
+            .map(|(item, _)| item.to_token_stream().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut changed = false;
+        for (item, is_kept) in file.items.iter().zip(kept.iter_mut()) {
+            if !*is_kept
+                && let Some(name) = droppable_item_ident(item)
+                && kept_tokens.contains(&name)
+            {
+                *is_kept = true;
+                changed = true;
+            }
         }
-        true
-    });
+        if !changed {
+            break;
+        }
+    }
+    let mut keep_iter = kept.into_iter();
+    file.items.retain(|_| keep_iter.next().unwrap_or(true));
 
     Some(file.to_token_stream().to_string())
+}
+
+fn droppable_item_ident(item: &Item) -> Option<String> {
+    if let Item::Fn(f) = item
+        && is_droppable_private_fn(item)
+    {
+        return Some(f.sig.ident.to_string());
+    }
+    if let Item::Mod(m) = item
+        && is_droppable_private_mod(item)
+    {
+        return Some(m.ident.to_string());
+    }
+    None
 }
 
 fn is_droppable_private_fn(item: &Item) -> bool {
@@ -57,6 +92,116 @@ fn is_droppable_private_fn(item: &Item) -> bool {
     } else {
         false
     }
+}
+
+fn has_only_doc_or_allow_attrs(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .all(|a| a.path().is_ident("doc") || a.path().is_ident("allow"))
+}
+
+struct TaitFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for TaitFinder {
+    fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
+        self.found = true;
+    }
+}
+
+fn has_tait(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        if let Item::Type(t) = item {
+            let mut f = TaitFinder { found: false };
+            f.visit_type(&t.ty);
+            f.found
+        } else {
+            false
+        }
+    })
+}
+
+struct ModBlockLeakChecker {
+    leaked: bool,
+}
+
+impl<'ast> Visit<'ast> for ModBlockLeakChecker {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if self.leaked {
+            return;
+        }
+        if !mod_item_is_privately_droppable(item) {
+            self.leaked = true;
+        }
+    }
+
+    fn visit_macro(&mut self, _mac: &'ast syn::Macro) {
+        self.leaked = true;
+    }
+}
+
+fn mod_item_is_privately_droppable(item: &Item) -> bool {
+    match item {
+        Item::Const(x) => {
+            if !matches!(x.vis, syn::Visibility::Inherited)
+                || !has_only_doc_or_allow_attrs(&x.attrs)
+            {
+                return false;
+            }
+            let mut checker = ModBlockLeakChecker { leaked: false };
+            checker.visit_expr(&x.expr);
+            !checker.leaked
+        }
+        Item::Enum(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::Fn(x) => {
+            if !matches!(x.vis, syn::Visibility::Inherited)
+                || !has_only_doc_or_allow_attrs(&x.attrs)
+            {
+                return false;
+            }
+            let mut checker = ModBlockLeakChecker { leaked: false };
+            checker.visit_block(&x.block);
+            !checker.leaked
+        }
+        Item::Mod(x) => is_droppable_private_mod_ref(x),
+        Item::Struct(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::Trait(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::TraitAlias(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::Type(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::Union(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        Item::Use(x) => {
+            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+        }
+        // Fail closed on Item::Const, Item::Impl, Item::Static, Item::ForeignMod, Item::Macro, etc.
+        _ => false,
+    }
+}
+
+fn is_droppable_private_mod_ref(m: &syn::ItemMod) -> bool {
+    if !matches!(m.vis, syn::Visibility::Inherited) || !m.attrs.is_empty() {
+        return false;
+    }
+    let Some((_, ref items)) = m.content else {
+        return false;
+    };
+    items.iter().all(mod_item_is_privately_droppable)
+}
+
+fn is_droppable_private_mod(item: &Item) -> bool {
+    matches!(item, Item::Mod(m) if is_droppable_private_mod_ref(m))
 }
 
 fn is_cfg_test_item(item: &Item) -> bool {
@@ -86,27 +231,29 @@ fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
             }
         }
         Item::Impl(item_impl) => {
-            // Only strip concrete non-generic inherent impl methods (never trait impls
-            // or generic impl blocks where bodies can affect inference/monomorphization).
-            if item_impl.trait_.is_none() && item_impl.generics.params.is_empty() {
+            // Only strip concrete non-generic inherent impl methods (never trait impls,
+            // attributed impl blocks, or generic/where-clause impl blocks where bodies
+            // can affect inference/monomorphization/coherence).
+            if item_impl.trait_.is_none()
+                && item_impl.attrs.is_empty()
+                && item_impl.generics.params.is_empty()
+                && item_impl.generics.where_clause.is_none()
+            {
                 for impl_item in &mut item_impl.items {
-                    if let ImplItem::Fn(m) = impl_item {
-                        let is_eligible = m.sig.constness.is_none()
-                            && m.sig.asyncness.is_none()
-                            && m.sig.unsafety.is_none()
-                            && m.sig.generics.params.is_empty()
-                            && m.sig.generics.where_clause.is_none()
-                            && !m.attrs.iter().any(|a| a.path().is_ident("inline"))
-                            && !m.sig.output.to_token_stream().to_string().contains("impl ");
-                        if is_eligible {
-                            m.block = stub_block.clone();
-                        }
+                    if let ImplItem::Fn(m) = impl_item
+                        && check_sig_and_body_eligibility(&m.vis, &m.attrs, &m.sig, &m.block)
+                            .is_ok()
+                    {
+                        m.block = stub_block.clone();
                     }
                 }
             }
         }
         Item::Mod(item_mod) => {
-            if let Some((_, ref mut sub_items)) = item_mod.content {
+            if item_mod.attrs.is_empty()
+                && let Some((_, ref mut sub_items)) = item_mod.content
+                && !has_tait(sub_items)
+            {
                 for sub in sub_items {
                     strip_item_bodies(sub, stub_block);
                 }
@@ -210,6 +357,218 @@ fn is_metadata_only_emit(rustc_args: &[String]) -> bool {
     has_metadata
 }
 
+fn has_svh_breaking_macro(file: &syn::File) -> bool {
+    struct EnvOrIncludeFinder {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for EnvOrIncludeFinder {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.found {
+                return;
+            }
+            if let Some(ident) = mac.path.segments.last().map(|s| s.ident.to_string())
+                && matches!(ident.as_str(), "include" | "env" | "option_env")
+            {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+    let mut finder = EnvOrIncludeFinder { found: false };
+    finder.visit_file(file);
+    finder.found
+}
+
+fn collect_tree_fingerprints(
+    root: &Path,
+    dir: &Path,
+    rs_out: &mut Vec<(String, FileFingerprint)>,
+    asset_out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_tree_fingerprints(root, &path, rs_out, asset_out)?;
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                if has_parent_relative_ref(&raw) {
+                    return Err(format!("parent-relative ref in {}", path.display()));
+                }
+                let parsed = syn::parse_file(&raw)
+                    .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                if has_svh_breaking_macro(&parsed) {
+                    return Err(format!(
+                        "env!/include! macro in {} prevents static SVH derivation",
+                        path.display()
+                    ));
+                }
+                let fp = fingerprint_source(&raw)
+                    .map_err(|e| format!("fingerprint {}: {e}", path.display()))?;
+                rs_out.push((rel, fp));
+            } else {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("read asset {}: {e}", path.display()))?;
+                asset_out.push((rel, blake3::hash(&bytes).to_hex().to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fingerprints all `.rs` files (and non-`.rs` assets) in `src_dir` using `gate::fingerprint_source`
+/// (failing closed on any I/O, parse, `../`, or `env!`/`include!` macro) and returns the
+/// deterministic 16-char lowercase hex interface SVH via `gate::crate_interface_svh_hex`.
+#[allow(dead_code)]
+pub fn compute_tree_interface_svh_hex(src_dir: &Path) -> Result<String, String> {
+    compute_tree_interface_svh_hex_with_args(src_dir, &[])
+}
+
+/// Computes the deterministic interface SVH incorporating `.rs` interface hashes, non-`.rs`
+/// assets in `src_dir`, and interface-affecting `rustc` CLI flags + `--extern` dependency digests.
+pub fn compute_tree_interface_svh_hex_with_args(
+    src_dir: &Path,
+    rustc_args: &[String],
+) -> Result<String, String> {
+    let mut rs_fps = Vec::new();
+    let mut assets = Vec::new();
+    collect_tree_fingerprints(src_dir, src_dir, &mut rs_fps, &mut assets)?;
+    let refs: Vec<(&str, &FileFingerprint)> = rs_fps
+        .iter()
+        .map(|(rel, fp)| (rel.as_str(), fp))
+        .collect();
+    let base_svh = crate_interface_svh_hex(&refs);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"CARNAGE_SVH_V2:");
+    hasher.update(base_svh.as_bytes());
+    hasher.update(b"\n");
+
+    assets.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, digest) in &assets {
+        hasher.update(b"ASSET:");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    // Hash interface-affecting rustc flags and `--extern` dependency digests (skipping
+    // output/path/emit flags that differ between header-rmeta and full-rlib compilations).
+    let mut i = 0;
+    while i < rustc_args.len() {
+        let a = &rustc_args[i];
+        match a.as_str() {
+            "--cfg" | "--edition" | "--target" | "--crate-name" | "--crate-type" | "-C" => {
+                if let Some(val) = rustc_args.get(i + 1) {
+                    if !(a == "-C"
+                        && (val.starts_with("incremental=")
+                            || val.starts_with("extra-filename=")
+                            || val.starts_with("metadata=")))
+                    {
+                        hasher.update(b"FLAG:");
+                        hasher.update(a.as_bytes());
+                        hasher.update(b"=");
+                        hasher.update(val.as_bytes());
+                        hasher.update(b"\n");
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--extern" => {
+                if let Some(spec) = rustc_args.get(i + 1) {
+                    hasher.update(b"EXTERN:");
+                    if let Some((name, path_str)) = spec.split_once('=') {
+                        hasher.update(name.as_bytes());
+                        hasher.update(b"=");
+                        let dep_bytes = fs::read(path_str)
+                            .map_err(|e| format!("read --extern {path_str}: {e}"))?;
+                        hasher.update(blake3::hash(&dep_bytes).to_hex().as_bytes());
+                    } else {
+                        hasher.update(spec.as_bytes());
+                    }
+                    hasher.update(b"\n");
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {
+                if a.starts_with("--cfg=")
+                    || a.starts_with("--edition=")
+                    || a.starts_with("--target=")
+                    || a.starts_with("--crate-name=")
+                    || a.starts_with("--crate-type=")
+                {
+                    hasher.update(b"FLAG:");
+                    hasher.update(a.as_bytes());
+                    hasher.update(b"\n");
+                } else if let Some(spec) = a.strip_prefix("--extern=") {
+                    hasher.update(b"EXTERN:");
+                    if let Some((name, path_str)) = spec.split_once('=') {
+                        hasher.update(name.as_bytes());
+                        hasher.update(b"=");
+                        let dep_bytes = fs::read(path_str)
+                            .map_err(|e| format!("read --extern {path_str}: {e}"))?;
+                        hasher.update(blake3::hash(&dep_bytes).to_hex().as_bytes());
+                    } else {
+                        hasher.update(spec.as_bytes());
+                    }
+                    hasher.update(b"\n");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let digest = hasher.finalize();
+    let bytes: [u8; 8] = digest.as_bytes()[..8].try_into().unwrap();
+    let mut v = u64::from_le_bytes(bytes);
+    if v == 0 {
+        v = 1;
+    }
+    Ok(format!("{v:016x}"))
+}
+
+fn turbine_svh_enabled() -> bool {
+    std::env::var("CARNAGE_TURBINE_SVH").ok().as_deref() == Some("1")
+}
+
+fn resolve_turbine_svh(orig_dir: &Path, rustc_args: &[String], enabled: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    compute_tree_interface_svh_hex_with_args(orig_dir, rustc_args).ok()
+}
+
+fn find_src_dir_from_args(rustc_args: &[String], search_start: usize) -> Option<PathBuf> {
+    if let Some(rs_arg) = rustc_args
+        .iter()
+        .skip(search_start)
+        .find(|a| !a.starts_with('-') && a.ends_with(".rs"))
+    {
+        return Path::new(rs_arg).parent().map(Path::to_path_buf);
+    }
+    let pf_arg = rustc_args
+        .iter()
+        .skip(search_start)
+        .find(|a| a.starts_with('@'))?;
+    let raw_pf = fs::read_to_string(&pf_arg[1..]).ok()?;
+    let rs_line = raw_pf
+        .lines()
+        .find(|l| !l.starts_with('-') && l.ends_with(".rs"))?;
+    Path::new(rs_line).parent().map(Path::to_path_buf)
+}
+
 /// `carnage header -- <rustc> <rustc_args...>`
 ///
 /// Hermetic Rust header compiler ("Bazel Turbine for Rust"):
@@ -218,6 +577,10 @@ fn is_metadata_only_emit(rustc_args: &[String]) -> bool {
 /// emits a deterministic `.rmeta` whose SHA-256 digest is invariant under concrete
 /// function-body edits.
 pub fn run_header_wrapper(args: &[String]) -> ExitCode {
+    run_header_wrapper_inner(args, turbine_svh_enabled())
+}
+
+fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
     if args.is_empty()
         || args[0] == "-h"
         || args[0] == "--help"
@@ -257,7 +620,13 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
     let is_metadata_only =
         has_quit_on_rmeta(pw_args) || is_metadata_only_emit(&rustc_args[search_start..]);
     if !is_metadata_only {
-        return exec_passthrough(rustc, rustc_args);
+        let svh = if turbine_svh {
+            find_src_dir_from_args(rustc_args, search_start)
+                .and_then(|dir| resolve_turbine_svh(&dir, &rustc_args[search_start..], true))
+        } else {
+            None
+        };
+        return exec_passthrough_with_svh(rustc, rustc_args, svh.as_deref());
     }
 
     // Locate the crate root `.rs` argument (direct or inside a `@paramfile`).
@@ -275,7 +644,7 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
             .skip(search_start)
             .find(|(_, a)| a.starts_with('@'))
         {
-            return run_header_with_paramfile(rustc, rustc_args, pf_idx, &pf_arg[1..]);
+            return run_header_with_paramfile(rustc, rustc_args, pf_idx, &pf_arg[1..], turbine_svh);
         }
         // Probe call (e.g. --version / --print): pass through unchanged.
         return exec_passthrough(rustc, rustc_args);
@@ -288,6 +657,8 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
     let Some(file_name) = orig_root.file_name() else {
         return exec_passthrough(rustc, rustc_args);
     };
+
+    let svh = resolve_turbine_svh(orig_dir, &rustc_args[search_start..], turbine_svh);
 
     // Build an isolated temp shadow directory for the stripped source tree.
     let shadow_dir = std::env::temp_dir().join(format!(
@@ -312,7 +683,7 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
         orig_dir.display()
     ));
 
-    let code = exec_passthrough(rustc, &new_args);
+    let code = exec_passthrough_with_svh(rustc, &new_args, svh.as_deref());
     let _ = fs::remove_dir_all(&shadow_dir);
     code
 }
@@ -322,6 +693,7 @@ fn run_header_with_paramfile(
     rustc_args: &[String],
     pf_idx: usize,
     pf_path: &str,
+    turbine_svh: bool,
 ) -> ExitCode {
     let Ok(raw_pf) = fs::read_to_string(pf_path) else {
         return exec_passthrough(rustc, rustc_args);
@@ -337,6 +709,8 @@ fn run_header_with_paramfile(
     let (Some(orig_dir), Some(file_name)) = (orig_root.parent(), orig_root.file_name()) else {
         return exec_passthrough(rustc, rustc_args);
     };
+
+    let svh = resolve_turbine_svh(orig_dir, &lines, turbine_svh);
 
     let shadow_dir = std::env::temp_dir().join(format!(
         "carnage_header_pf_{}_{}",
@@ -366,13 +740,22 @@ fn run_header_with_paramfile(
 
     let mut new_args = rustc_args.to_vec();
     new_args[pf_idx] = format!("@{}", shadow_pf.display());
-    let code = exec_passthrough(rustc, &new_args);
+    let code = exec_passthrough_with_svh(rustc, &new_args, svh.as_deref());
     let _ = fs::remove_dir_all(&shadow_dir);
     code
 }
 
 fn exec_passthrough(rustc: &str, args: &[String]) -> ExitCode {
-    match Command::new(rustc).args(args).status() {
+    exec_passthrough_with_svh(rustc, args, None)
+}
+
+fn exec_passthrough_with_svh(rustc: &str, args: &[String], svh_hex: Option<&str>) -> ExitCode {
+    let mut cmd = Command::new(rustc);
+    cmd.args(args);
+    if let Some(svh) = svh_hex {
+        cmd.env("CARNAGE_SVH_HEX", svh);
+    }
+    match cmd.status() {
         Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
         Err(e) => {
             eprintln!("carnage header failed to exec {rustc}: {e}");
@@ -698,5 +1081,258 @@ pub fn feature_testing() -> usize { 3 }
 
         let mod_path = r#"#[path = "../shared.rs"] mod shared;"#;
         assert!(has_parent_relative_ref(mod_path));
+    }
+
+    #[test]
+    fn inherent_impl_soundness_rejects_apit_no_mangle_and_nested_impl() {
+        let src = r#"
+pub struct S;
+impl S {
+    pub fn concrete(&self, x: i64) -> i64 {
+        let marker_concrete = x + 1;
+        marker_concrete
+    }
+    pub fn with_apit(&self, s: impl AsRef<str>) -> usize {
+        let marker_apit = s.as_ref().len();
+        marker_apit
+    }
+    #[no_mangle]
+    pub fn exported(&self) -> i64 {
+        let marker_no_mangle = 42;
+        marker_no_mangle
+    }
+    pub fn with_nested_impl(&self) -> i64 {
+        struct Local;
+        impl Default for Local {
+            fn default() -> Self { Local }
+        }
+        let marker_nested_impl = 7;
+        marker_nested_impl
+    }
+}
+"#;
+        let stripped = strip_concrete_bodies(src).expect("valid rust");
+        assert!(
+            !stripped.contains("marker_concrete"),
+            "concrete inherent method must be stripped"
+        );
+        assert!(
+            stripped.contains("marker_apit"),
+            "inherent method with APIT (`impl AsRef<str>`) must NOT be stripped"
+        );
+        assert!(
+            stripped.contains("marker_no_mangle"),
+            "inherent method with #[no_mangle] must NOT be stripped"
+        );
+        assert!(
+            stripped.contains("marker_nested_impl"),
+            "inherent method with nested `impl` in body must NOT be stripped"
+        );
+    }
+
+    #[test]
+    fn unreferenced_private_inline_mod_is_dropped_and_referenced_is_kept() {
+        let unref_v1 = r#"
+pub fn api(x: i64) -> i64 {
+    x + 1
+}
+mod scratch_internal {
+    fn helper_a(v: i64) -> i64 { v + 1 }
+    const K: i64 = 10;
+}
+"#;
+        let unref_v2 = r#"
+pub fn api(x: i64) -> i64 {
+    x + 2
+}
+mod scratch_internal {
+    fn helper_a(v: i64) -> i64 { v * 99 }
+    fn helper_b(v: i64) -> i64 { v - 3 }
+    const K: i64 = 42;
+}
+"#;
+        let s1 = strip_concrete_bodies(unref_v1).expect("valid rust");
+        let s2 = strip_concrete_bodies(unref_v2).expect("valid rust");
+        assert_eq!(
+            s1, s2,
+            "unreferenced private inline mod edits must yield identical stripped source"
+        );
+        assert!(
+            !s1.contains("scratch_internal"),
+            "unreferenced private inline mod must be dropped"
+        );
+
+        let referenced = r#"
+pub const fn api(x: i64) -> i64 {
+    kept_internal::VAL + x
+}
+mod kept_internal {
+    const VAL: i64 = 7;
+}
+"#;
+        let s_ref = strip_concrete_bodies(referenced).expect("valid rust");
+        assert!(
+            s_ref.contains("kept_internal"),
+            "referenced private inline mod must be kept"
+        );
+
+        let unsafe_mods = r#"
+pub fn api(x: i64) -> i64 { x }
+mod with_impl {
+    struct Local;
+    impl Local { fn f(&self) {} }
+}
+mod with_export {
+    #[no_mangle]
+    fn sym() {}
+}
+mod with_pub_item {
+    pub(super) const Z: i64 = 1;
+}
+"#;
+        let s_unsafe = strip_concrete_bodies(unsafe_mods).expect("valid rust");
+        assert!(s_unsafe.contains("with_impl"), "mod with impl must NOT be dropped");
+        assert!(s_unsafe.contains("with_export"), "mod with #[no_mangle] must NOT be dropped");
+        assert!(s_unsafe.contains("with_pub_item"), "mod with non-private item must NOT be dropped");
+    }
+
+    #[test]
+    fn compute_tree_interface_svh_hex_and_header_wrapper_wiring() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_tree_svh_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let sub_dir = src_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let sub_rs = sub_dir.join("mod.rs");
+        fs::write(&lib_rs, "mod sub;\npub fn add(a: i64, b: i64) -> i64 { a + b }\n").unwrap();
+        fs::write(&sub_rs, "pub fn mul(a: i64, b: i64) -> i64 { a * b }\n").unwrap();
+
+        let svh1 = compute_tree_interface_svh_hex(&src_dir).expect("valid tree");
+        assert_eq!(svh1.len(), 16);
+
+        // Concrete body edit -> identical SVH
+        fs::write(&sub_rs, "pub fn mul(a: i64, b: i64) -> i64 { a.wrapping_mul(b) }\n").unwrap();
+        let svh2 = compute_tree_interface_svh_hex(&src_dir).expect("valid tree");
+        assert_eq!(svh1, svh2, "concrete body edit must preserve tree interface SVH");
+
+        // Verify run_header_wrapper_inner passes CARNAGE_SVH_HEX when turbine_svh=true
+        // for both metadata-only (shadow-stripped) and link (passthrough) invocations.
+        let capture_meta = base.join("svh_meta.txt");
+        let args_meta = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf '%s|%s' \"$CARNAGE_SVH_HEX\" \"$3\" > {}",
+                capture_meta.display()
+            ),
+            "--".to_string(),
+            "rustc".to_string(),
+            "--emit=metadata".to_string(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper_inner(&args_meta, true), ExitCode::SUCCESS);
+        let meta_out = fs::read_to_string(&capture_meta).unwrap();
+        let (meta_svh, meta_rs) = meta_out.split_once('|').unwrap();
+        assert_eq!(
+            meta_svh, svh1,
+            "metadata action must pass exact CARNAGE_SVH_HEX"
+        );
+        assert!(
+            meta_rs.contains("carnage_header_"),
+            "metadata action must pass shadow-stripped .rs path, got: {meta_rs}"
+        );
+
+        let capture_link = base.join("svh_link.txt");
+        let args_link = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf '%s|%s' \"$CARNAGE_SVH_HEX\" \"$3\" > {}",
+                capture_link.display()
+            ),
+            "--".to_string(),
+            "rustc".to_string(),
+            "--emit=link".to_string(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper_inner(&args_link, true), ExitCode::SUCCESS);
+        let link_out = fs::read_to_string(&capture_link).unwrap();
+        let (link_svh, link_rs) = link_out.split_once('|').unwrap();
+        assert_eq!(
+            link_svh, svh1,
+            "link action must pass the exact same CARNAGE_SVH_HEX"
+        );
+        assert_eq!(
+            link_rs,
+            lib_rs.to_string_lossy(),
+            "link action must keep original .rs path"
+        );
+
+        // Signature edit -> different SVH
+        fs::write(&sub_rs, "pub fn mul(a: u64, b: u64) -> u64 { a * b }\n").unwrap();
+        let svh3 = compute_tree_interface_svh_hex(&src_dir).expect("valid tree");
+        assert_ne!(svh1, svh3, "signature edit must change tree interface SVH");
+
+        // Parse error -> fail closed
+        fs::write(&sub_rs, "pub fn broken( {").unwrap();
+        assert!(
+            compute_tree_interface_svh_hex(&src_dir).is_err(),
+            "parse error must fail closed"
+        );
+
+        // Non-.rs asset edit changes SVH; --cfg flag edit changes SVH; env!() fails closed.
+        fs::write(&sub_rs, "pub fn mul(a: i64, b: i64) -> i64 { a * b }\n").unwrap();
+        fs::write(src_dir.join("data.txt"), "v1").unwrap();
+        let svh_asset1 = compute_tree_interface_svh_hex(&src_dir).unwrap();
+        fs::write(src_dir.join("data.txt"), "v2").unwrap();
+        let svh_asset2 = compute_tree_interface_svh_hex(&src_dir).unwrap();
+        assert_ne!(svh_asset1, svh_asset2, "asset change must change SVH");
+
+        let svh_cfg1 = compute_tree_interface_svh_hex_with_args(
+            &src_dir,
+            &["--cfg".into(), "feature=\"a\"".into()],
+        )
+        .unwrap();
+        let svh_cfg2 = compute_tree_interface_svh_hex_with_args(
+            &src_dir,
+            &["--cfg".into(), "feature=\"b\"".into()],
+        )
+        .unwrap();
+        assert_ne!(svh_cfg1, svh_cfg2, "--cfg change must change SVH");
+
+        fs::write(&sub_rs, "pub fn ver() -> &'static str { env!(\"CARGO_PKG_VERSION\") }\n").unwrap();
+        assert!(
+            compute_tree_interface_svh_hex(&src_dir).is_err(),
+            "env! macro must fail closed for static SVH"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_mod_with_const_impl_or_proc_macro_is_not_dropped() {
+        let src = r#"
+pub struct S;
+mod sneaky_const {
+    const _: () = {
+        impl Default for super::S {
+            fn default() -> Self { super::S }
+        }
+    };
+}
+mod sneaky_attr {
+    #[ctor_like]
+    fn init() {}
+}
+pub fn api() -> S { S }
+"#;
+        let out = strip_concrete_bodies(src).unwrap();
+        assert!(out.contains("sneaky_const"), "const impl mod must not be dropped: {out}");
+        assert!(out.contains("sneaky_attr"), "proc-macro mod must not be dropped: {out}");
     }
 }

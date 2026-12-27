@@ -141,6 +141,31 @@ fn collect_items(
     }
 }
 
+fn normalize_driver_caller(crate_name: &str, caller: &str) -> String {
+    let trimmed = caller.trim().trim_start_matches("::");
+    let stripped = if let Some(rest) = trimmed.strip_prefix("crate::") {
+        rest
+    } else if !crate_name.is_empty()
+        && let Some(rest) = trimmed.strip_prefix(&format!("{crate_name}::"))
+    {
+        rest
+    } else if !crate_name.is_empty() {
+        let norm_crate = crate_name.replace('-', "_");
+        if let Some(rest) = trimmed.strip_prefix(&format!("{norm_crate}::")) {
+            rest
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if crate_name.is_empty() {
+        stripped.to_string()
+    } else {
+        format!("{crate_name}::{stripped}")
+    }
+}
+
 impl CallGraph {
     pub fn build(state: &WorkspaceState) -> Self {
         let mut reverse_edges = BTreeMap::new();
@@ -155,6 +180,24 @@ impl CallGraph {
         Self {
             reverse_edges,
             tests,
+        }
+    }
+
+    /// Merge compiler-resolved `(caller, callee)` edges from `carnage-driver` into
+    /// `reverse_edges`, normalizing `crate_name::` prefixes so `impacted_tests` picks up
+    /// trait/method/re-export calls missed by `syn` token-tree heuristics.
+    pub fn merge_driver_edges(&mut self, crate_name: &str, edges: &[(String, String)]) {
+        for (caller, callee) in edges {
+            let caller_trimmed = caller.trim();
+            let callee_bare = callee.trim().rsplit("::").next().unwrap_or("").trim();
+            if caller_trimmed.is_empty() || callee_bare.is_empty() {
+                continue;
+            }
+            let norm_caller = normalize_driver_caller(crate_name, caller_trimmed);
+            self.reverse_edges
+                .entry(callee_bare.to_string())
+                .or_default()
+                .insert(norm_caller);
         }
     }
 

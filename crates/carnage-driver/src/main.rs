@@ -55,6 +55,9 @@ struct DriverRequest {
     /// Extract compiler-resolved call graph edges and function signature hashes (default false).
     #[serde(default)]
     query_graph: bool,
+    /// Optional interface SVH override in hex (must parse as non-zero u64).
+    #[serde(default)]
+    svh_hex: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -239,6 +242,7 @@ struct BodyOnlyCallbacks {
     path_cache: StubCache,
     stub_cache: Option<StubCache>,
     query_graph: bool,
+    svh_override: Option<u64>,
     checked_defs: Arc<AtomicUsize>,
     targeted: Arc<AtomicBool>,
     had_errors: Arc<AtomicBool>,
@@ -262,25 +266,47 @@ impl BodyOnlyCallbacks {
     }
 }
 
-/// Process-global override for `LOCAL_CRATE` SVH when `CARNAGE_SVH_HEX` is set.
+/// Process-global override for `LOCAL_CRATE` SVH when `svh_hex` / `CARNAGE_SVH_HEX` is set.
 /// Upstream `rustc` proposal: `-Z svh-interface-only`.
 static OVERRIDE_SVH: AtomicU64 = AtomicU64::new(0);
+
+struct SvhRestore;
+
+impl Drop for SvhRestore {
+    fn drop(&mut self) {
+        OVERRIDE_SVH.store(0, Ordering::SeqCst);
+    }
+}
+
+fn parse_svh_hex(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return Err("CARNAGE_SVH_HEX / svh_hex is empty".into());
+    }
+    let v = u64::from_str_radix(hex, 16)
+        .map_err(|e| format!("invalid CARNAGE_SVH_HEX / svh_hex '{trimmed}': {e}"))?;
+    if v == 0 {
+        return Err("CARNAGE_SVH_HEX / svh_hex must be non-zero".into());
+    }
+    Ok(v)
+}
 
 fn custom_crate_hash(
     _tcx: TyCtxt<'_>,
     _cnum: rustc_middle::query::LocalCrate,
 ) -> rustc_data_structures::svh::Svh {
-    let v = OVERRIDE_SVH.load(Ordering::Relaxed);
+    let v = OVERRIDE_SVH.load(Ordering::SeqCst);
     rustc_data_structures::svh::Svh::new(rustc_data_structures::fingerprint::Fingerprint::new(v, v))
 }
 
 impl Callbacks for BodyOnlyCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        if let Ok(hex) = env::var("CARNAGE_SVH_HEX")
-            && let Ok(v) = u64::from_str_radix(hex.trim(), 16)
-            && v != 0
-        {
-            OVERRIDE_SVH.store(v, Ordering::Relaxed);
+        if let Some(v) = self.svh_override {
+            OVERRIDE_SVH.store(v, Ordering::SeqCst);
             config.opts.unstable_opts.metadata_crate_hash = false;
             config.override_queries = Some(|_sess, providers| {
                 providers.queries.crate_hash = custom_crate_hash;
@@ -407,6 +433,33 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
         }
     }
     let _env_guard = EnvRestore(saved_env);
+    let _svh_guard = SvhRestore;
+
+    let raw_svh = req
+        .svh_hex
+        .clone()
+        .or_else(|| req.env.get("CARNAGE_SVH_HEX").cloned())
+        .or_else(|| env::var("CARNAGE_SVH_HEX").ok());
+    let svh_override = match raw_svh {
+        Some(raw) => match parse_svh_hex(&raw) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                return DriverResponse {
+                    ok: false,
+                    elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                    typeck_borrowck_ms: 0.0,
+                    checked_defs: 0,
+                    targeted: false,
+                    stubbed: false,
+                    error: Some(err),
+                    call_edges: Vec::new(),
+                    sig_hashes: BTreeMap::new(),
+                };
+            }
+        },
+        None => None,
+    };
+    OVERRIDE_SVH.store(svh_override.unwrap_or(0), Ordering::SeqCst);
 
     let cwd = req.cwd.clone();
     let edited_files: BTreeSet<PathBuf> = req
@@ -442,6 +495,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 path_cache,
                 stub_cache,
                 query_graph,
+                svh_override,
                 checked_defs: checked_defs_c,
                 targeted: targeted_c,
                 had_errors: had_errors_c,
@@ -502,6 +556,30 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
 
 fn main() {
     let stub_cache = StubCache::default();
+    let cli_args: Vec<String> = env::args().collect();
+    if cli_args.len() > 1 {
+        // Drop-in `rustc` CLI mode (supports `CARNAGE_TURBINE_SVH=1 carnage_header -- carnage-driver ...`).
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let req = DriverRequest {
+            args: cli_args,
+            env: BTreeMap::new(),
+            cwd,
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp = run_one(req, &stub_cache);
+        if !resp.ok {
+            if let Some(err) = resp.error {
+                eprintln!("carnage-driver: {err}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -611,6 +689,7 @@ mod tests {
             edited_files: vec![a_rs.clone()],
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let resp_a = run_one(req_a, &cache);
         assert!(resp_a.ok, "expected a::compute check to pass: {resp_a:?}");
@@ -626,6 +705,7 @@ mod tests {
             edited_files: vec![b_rs.clone()],
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let resp_b = run_one(req_b, &cache);
         assert!(!resp_b.ok, "expected b::compute type error to fail: {resp_b:?}");
@@ -668,6 +748,7 @@ mod tests {
             edited_files: vec![a_rs.clone()],
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -690,6 +771,7 @@ mod tests {
             edited_files: vec![a_rs.clone()],
             stub_siblings: true,
             query_graph: false,
+            svh_hex: None,
         };
         let resp_stubbed = run_one(req_stubbed, &cache);
         assert!(
@@ -753,6 +835,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: true,
             query_graph: true,
+            svh_hex: None,
         };
         let resp1 = run_one(req1, &cache);
         assert!(resp1.ok, "query_graph compile failed: {resp1:?}");
@@ -803,6 +886,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: true,
             query_graph: true,
+            svh_hex: None,
         };
         let resp2 = run_one(req2, &cache);
         assert!(resp2.ok);
@@ -826,6 +910,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: true,
             query_graph: true,
+            svh_hex: None,
         };
         let resp3 = run_one(req3, &cache);
         assert!(resp3.ok);
@@ -845,6 +930,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
         assert!(!req.query_graph);
         assert!(req.stub_siblings);
         assert!(req.edited_files.is_empty());
+        assert!(req.svh_hex.is_none());
 
         let resp = DriverResponse {
             ok: true,
@@ -904,6 +990,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let r1 = run_one(req_a_meta, &cache);
         assert!(r1.ok, "Action A (.rmeta) failed: {r1:?}");
@@ -933,6 +1020,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let r2 = run_one(req_b, &cache);
         assert!(r2.ok, "Downstream B compile failed: {r2:?}");
@@ -957,6 +1045,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let r3 = run_one(req_a_rlib, &cache);
         assert!(r3.ok, "Action B (.rlib) failed: {r3:?}");
@@ -992,6 +1081,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             edited_files: Vec::new(),
             stub_siblings: false,
             query_graph: false,
+            svh_hex: None,
         };
         let r4 = run_one(req_c, &cache);
         assert!(r4.ok, "Link C failed (E0460 regression!): {r4:?}");
@@ -999,6 +1089,100 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
         // 5. Execute C and prove it ran the NEW `x + 99` body via cached B!
         let status = std::process::Command::new(&c_bin).status().unwrap();
         assert!(status.success(), "c_bin exited with {status}");
+        assert_eq!(
+            OVERRIDE_SVH.load(Ordering::SeqCst),
+            0,
+            "OVERRIDE_SVH must be reset to 0 after run_one"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_or_zero_svh_hex_fails_closed() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_bad_svh_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lib_rs = dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn ok() -> i64 { 1 }\n").unwrap();
+
+        let cache = StubCache::default();
+        for bad in ["", "   ", "0", "0x0", "0000000000000000", "not_hex", "123456789abcdef01"] {
+            let req = DriverRequest {
+                args: base_args(&dir, &lib_rs),
+                env: BTreeMap::new(),
+                cwd: dir.clone(),
+                target_fns: Vec::new(),
+                edited_files: Vec::new(),
+                stub_siblings: false,
+                query_graph: false,
+                svh_hex: Some(bad.to_string()),
+            };
+            let resp = run_one(req, &cache);
+            assert!(
+                !resp.ok && resp.error.is_some(),
+                "expected malformed svh_hex '{bad}' to fail closed: {resp:?}"
+            );
+            assert_eq!(OVERRIDE_SVH.load(Ordering::SeqCst), 0);
+        }
+
+        // Also fail closed when malformed value arrives via req.env["CARNAGE_SVH_HEX"].
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("CARNAGE_SVH_HEX".to_string(), "zzzz".to_string());
+        let req_env = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: bad_env,
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_env = run_one(req_env, &cache);
+        assert!(
+            !resp_env.ok && resp_env.error.is_some(),
+            "expected malformed CARNAGE_SVH_HEX env to fail closed: {resp_env:?}"
+        );
+        assert_eq!(OVERRIDE_SVH.load(Ordering::SeqCst), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_svh_resets_to_zero_after_request() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_svh_reset_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lib_rs = dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn ok() -> i64 { 42 }\n").unwrap();
+
+        let cache = StubCache::default();
+        let req = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+            svh_hex: Some("deadbeefcafebabe".to_string()),
+        };
+        let resp = run_one(req, &cache);
+        assert!(resp.ok, "valid svh_hex request should succeed: {resp:?}");
+        assert_eq!(
+            OVERRIDE_SVH.load(Ordering::SeqCst),
+            0,
+            "SvhRestore drop guard must reset OVERRIDE_SVH to 0 after run_one"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

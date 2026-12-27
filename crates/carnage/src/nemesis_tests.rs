@@ -441,3 +441,109 @@ mod tests {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+/// Unit test: `DriverResponse` decodes both legacy JSON (without `call_edges`/`sig_hashes`)
+/// and full `query_graph` responses emitted by `carnage-driver`.
+#[test]
+fn driver_response_decodes_legacy_and_query_graph_json() {
+    use crate::driver_client::DriverResponse;
+
+    let legacy_json = r#"{"ok":true,"targeted":true,"error":null}"#;
+    let legacy: DriverResponse = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy.ok);
+    assert!(legacy.targeted);
+    assert!(legacy.error.is_none());
+    assert!(legacy.call_edges.is_empty());
+    assert!(legacy.sig_hashes.is_empty());
+
+    let query_json = r#"{
+        "ok": true,
+        "elapsed_ms": 14.2,
+        "typeck_borrowck_ms": 5.1,
+        "checked_defs": 0,
+        "targeted": false,
+        "stubbed": false,
+        "error": null,
+        "call_edges": [
+            ["tests::test_via_trait", "<Calc as Op>::run"],
+            ["<Calc as Op>::run", "Calc::mul"],
+            ["Calc::mul", "dep_core::leaf_impl"]
+        ],
+        "sig_hashes": {
+            "Calc::mul": "0123456789abcdef",
+            "<Calc as Op>::run": "fedcba9876543210"
+        }
+    }"#;
+    let resp: DriverResponse = serde_json::from_str(query_json).unwrap();
+    assert!(resp.ok);
+    assert!(!resp.targeted);
+    assert!(resp.error.is_none());
+    assert_eq!(resp.call_edges.len(), 3);
+    assert!(
+        resp.call_edges
+            .contains(&("<Calc as Op>::run".into(), "Calc::mul".into()))
+    );
+    assert_eq!(
+        resp.sig_hashes.get("Calc::mul").map(String::as_str),
+        Some("0123456789abcdef")
+    );
+    assert_eq!(
+        resp.sig_hashes.get("<Calc as Op>::run").map(String::as_str),
+        Some("fedcba9876543210")
+    );
+}
+
+/// Unit test: `CallGraph::merge_driver_edges` merges compiler-resolved trait/re-export edges
+/// so `impacted_tests` catches a test that `syn` token-tree heuristics missed.
+#[test]
+fn callgraph_merge_driver_edges_marks_missed_test_as_impacted() {
+    use std::collections::BTreeMap;
+
+    use crate::callgraph::{CallGraph, TestEntry};
+
+    let mut cg = CallGraph {
+        reverse_edges: BTreeMap::new(),
+        tests: vec![
+            TestEntry {
+                crate_name: "my-crate".into(),
+                test_name: "tests::test_via_trait".into(),
+                qualified: "my-crate::tests::test_via_trait".into(),
+            },
+            TestEntry {
+                crate_name: "my-crate".into(),
+                test_name: "tests::test_unrelated".into(),
+                qualified: "my-crate::tests::test_unrelated".into(),
+            },
+        ],
+    };
+
+    // Before merging driver edges, syn has no edge from `leaf_impl` to `test_via_trait`.
+    let before = cg.impacted_tests(&["dep-core::leaf_impl".into()]);
+    assert!(before.impacted_tests.is_empty());
+    assert_eq!(before.skipped_tests.len(), 2);
+
+    // Merge compiler-resolved edges across local, `crate::`, and underscore-normalized prefixes.
+    cg.merge_driver_edges(
+        "my-crate",
+        &[
+            ("tests::test_via_trait".into(), "<Calc as Op>::run".into()),
+            ("crate::<Calc as Op>::run".into(), "Calc::mul".into()),
+            ("my_crate::Calc::mul".into(), "dep_core::leaf_impl".into()),
+        ],
+    );
+
+    let after = cg.impacted_tests(&["dep-core::leaf_impl".into()]);
+    let impacted: Vec<&str> = after
+        .impacted_tests
+        .iter()
+        .map(|t| t.qualified.as_str())
+        .collect();
+    let skipped: Vec<&str> = after
+        .skipped_tests
+        .iter()
+        .map(|t| t.qualified.as_str())
+        .collect();
+
+    assert_eq!(impacted, vec!["my-crate::tests::test_via_trait"]);
+    assert_eq!(skipped, vec!["my-crate::tests::test_unrelated"]);
+}
