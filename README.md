@@ -40,17 +40,9 @@ The question is how much of that gap is Rust's type system and borrow checker, a
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/time-breakdown-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/time-breakdown-light.svg">
-    <img alt="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is actual typeck and borrowck of the edited body, while 98.7% is repeated work around it" src="docs/time-breakdown-light.svg" width="760">
+    <img alt="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is irreducible typeck and borrowck of the edited function, while 98.7% (396 ms) is eliminable repeated work" src="docs/time-breakdown-light.svg" width="1060">
   </picture>
 </p>
-
-- **Edited body `typeck + mir_borrowck` (5.3 ms — irreducible):** Type-checking and borrow-checking the function you actually changed. This is the real safety floor.
-- **`expand_crate` (119 ms — eliminable):** Re-parsing and macro-expanding all 503 files in the crate, even though 502 did not change.
-- **`generate_crate_metadata` (82 ms — eliminable):** Re-encoding `.rmeta` for downstream crates even though the crate's public interface did not change.
-- **`misc checks, privacy, lints` (74 ms — eliminable):** Re-running crate-wide lints and privacy checks across unchanged items.
-- **`resolve_crate` (45 ms — eliminable):** Re-resolving imports and module paths across all 503 files.
-- **`coherence_checking` (38 ms — eliminable):** Re-verifying global trait-impl overlap, which a private function body cannot affect.
-- **`serialize dep-graph & incremental cache` (38 ms — eliminable):** Persisting `rustc`'s on-disk query cache on every run.
 
 The next three sections peel those eliminable layers away one by one.
 

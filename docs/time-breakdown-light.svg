@@ -1,62 +1,76 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 280" width="760" height="280" role="img" aria-label="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is actual typeck and borrowck of the edited body, while 98.7% is repeated work around it">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 320" width="1060" height="320" role="img" aria-label="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is irreducible typeck and borrowck of the edited function, while 98.7% (396 ms) is eliminable repeated work">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
       .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
-      .center-num { font-size: 26px; font-weight: 700; }
-      .center-sub { font-size: 11.5px; font-weight: 500; }
-      .lbl { font-size: 13px; font-weight: 500; }
-      .lbl-bold { font-size: 13px; font-weight: 700; }
+      .center-num { font-size: 30px; font-weight: 700; }
+      .center-sub { font-size: 12px; font-weight: 500; }
+      .lbl { font-size: 13.5px; font-weight: 600; }
+      .desc { font-size: 12.5px; font-weight: 400; }
       .val { font-size: 12.5px; font-weight: 600; }
+      .pill { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
     </style>
   </defs>
 
-  <rect x="0.5" y="0.5" width="759" height="279" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="0.5" y="0.5" width="1059" height="319" rx="14" fill="#ffffff" stroke="#d0d7de"/>
 
-  <!-- Donut chart centered at (150, 148), r=86, C=540.35 -->
-  <g transform="translate(150,148) rotate(-90)">
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#1a7f37" stroke-width="34" stroke-dasharray="7.1 533.3" stroke-dashoffset="0"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#0969da" stroke-width="34" stroke-dasharray="160.2 380.2" stroke-dashoffset="-7.1"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#bf8700" stroke-width="34" stroke-dasharray="110.4 430.0" stroke-dashoffset="-167.3"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#8250df" stroke-width="34" stroke-dasharray="99.6 440.8" stroke-dashoffset="-277.7"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#cf222e" stroke-width="34" stroke-dasharray="60.6 479.8" stroke-dashoffset="-377.3"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#1b7c83" stroke-width="34" stroke-dasharray="51.2 489.2" stroke-dashoffset="-437.9"/>
-    <circle r="86" cx="0" cy="0" fill="none" stroke="#8c959f" stroke-width="34" stroke-dasharray="51.2 489.2" stroke-dashoffset="-489.1"/>
+  <!-- Donut chart centered at (165, 165), r=98, C=615.75 -->
+  <g transform="translate(165,165) rotate(-90)">
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#1a7f37" stroke-width="38" stroke-dasharray="8.1 607.7" stroke-dashoffset="0"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#0969da" stroke-width="38" stroke-dasharray="182.6 433.2" stroke-dashoffset="-8.1"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#bf8700" stroke-width="38" stroke-dasharray="125.8 490.0" stroke-dashoffset="-190.7"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#8250df" stroke-width="38" stroke-dasharray="113.5 502.3" stroke-dashoffset="-316.5"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#cf222e" stroke-width="38" stroke-dasharray="69.0 546.8" stroke-dashoffset="-430.0"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#1b7c83" stroke-width="38" stroke-dasharray="58.3 557.5" stroke-dashoffset="-499.0"/>
+    <circle r="98" cx="0" cy="0" fill="none" stroke="#8c959f" stroke-width="38" stroke-dasharray="58.4 557.4" stroke-dashoffset="-557.3"/>
   </g>
 
-  <text x="150" y="143" text-anchor="middle" class="sans center-num" fill="#1a7f37">1.3%</text>
-  <text x="150" y="162" text-anchor="middle" class="sans center-sub" fill="#656d76">edited body</text>
-  <text x="150" y="177" text-anchor="middle" class="mono center-sub" fill="#656d76">5.3 / 401 ms</text>
+  <text x="165" y="158" text-anchor="middle" class="sans center-num" fill="#1a7f37">1.3%</text>
+  <text x="165" y="178" text-anchor="middle" class="sans center-sub" fill="#656d76">irreducible floor</text>
+  <text x="165" y="195" text-anchor="middle" class="mono center-sub" fill="#656d76">5.3 / 401 ms</text>
 
-  <!-- Legend -->
-  <text x="296" y="38" class="sans eyebrow" fill="#656d76">RUSTC -Z TIME-PASSES · 1-LINE EDIT IN 503-FILE TOKIO</text>
+  <!-- Right panel: Legend -->
+  <text x="330" y="38" class="sans eyebrow" fill="#656d76">RUSTC -Z TIME-PASSES · 1-LINE EDIT IN 503-FILE TOKIO</text>
 
-  <rect x="296" y="56" width="12" height="12" rx="3" fill="#1a7f37"/>
-  <text x="318" y="67" class="sans lbl-bold" fill="#116329">Edited body typeck + mir_borrowck</text>
-  <text x="726" y="67" text-anchor="end" class="mono val" fill="#116329">5.3 ms (1.3%)</text>
+  <!-- Irreducible highlight row -->
+  <rect x="330" y="50" width="698" height="36" rx="8" fill="#ecfdf3" stroke="#1a7f37"/>
+  <rect x="344" y="62" width="12" height="12" rx="3" fill="#1a7f37"/>
+  <text x="366" y="73" class="sans lbl" fill="#116329">Edited body typeck + mir_borrowck</text>
+  <rect x="614" y="58" width="90" height="20" rx="10" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="659" y="72" text-anchor="middle" class="sans pill" fill="#116329">IRREDUCIBLE</text>
+  <text x="1014" y="73" text-anchor="end" class="mono val" fill="#116329">5.3 ms (1.3%)</text>
 
-  <rect x="296" y="86" width="12" height="12" rx="3" fill="#0969da"/>
-  <text x="318" y="97" class="sans lbl" fill="#1f2328">expand_crate (re-parse all 503 files)</text>
-  <text x="726" y="97" text-anchor="end" class="mono val" fill="#656d76">119 ms (29.7%)</text>
+  <!-- Eliminable group header -->
+  <text x="330" y="112" class="sans eyebrow" fill="#848d97">ELIMINABLE REPEATED WORK · 396 MS (98.7%)</text>
 
-  <rect x="296" y="116" width="12" height="12" rx="3" fill="#bf8700"/>
-  <text x="318" y="127" class="sans lbl" fill="#1f2328">generate_crate_metadata (unused .rmeta)</text>
-  <text x="726" y="127" text-anchor="end" class="mono val" fill="#656d76">82 ms (20.4%)</text>
+  <rect x="330" y="125" width="12" height="12" rx="3" fill="#0969da"/>
+  <text x="352" y="136" class="sans lbl" fill="#1f2328">expand_crate</text>
+  <text x="536" y="136" class="sans desc" fill="#656d76">re-parses &amp; expands all 503 files</text>
+  <text x="1014" y="136" text-anchor="end" class="mono val" fill="#656d76">119 ms (29.7%)</text>
 
-  <rect x="296" y="146" width="12" height="12" rx="3" fill="#8250df"/>
-  <text x="318" y="157" class="sans lbl" fill="#1f2328">misc checks, privacy, lints</text>
-  <text x="726" y="157" text-anchor="end" class="mono val" fill="#656d76">74 ms (18.4%)</text>
+  <rect x="330" y="155" width="12" height="12" rx="3" fill="#bf8700"/>
+  <text x="352" y="166" class="sans lbl" fill="#1f2328">generate_crate_metadata</text>
+  <text x="536" y="166" class="sans desc" fill="#656d76">re-encodes unchanged .rmeta</text>
+  <text x="1014" y="166" text-anchor="end" class="mono val" fill="#656d76">82 ms (20.4%)</text>
 
-  <rect x="296" y="176" width="12" height="12" rx="3" fill="#cf222e"/>
-  <text x="318" y="187" class="sans lbl" fill="#1f2328">resolve_crate</text>
-  <text x="726" y="187" text-anchor="end" class="mono val" fill="#656d76">45 ms (11.2%)</text>
+  <rect x="330" y="185" width="12" height="12" rx="3" fill="#8250df"/>
+  <text x="352" y="196" class="sans lbl" fill="#1f2328">misc checks &amp; lints</text>
+  <text x="536" y="196" class="sans desc" fill="#656d76">re-runs privacy &amp; lints on untouched items</text>
+  <text x="1014" y="196" text-anchor="end" class="mono val" fill="#656d76">74 ms (18.4%)</text>
 
-  <rect x="296" y="206" width="12" height="12" rx="3" fill="#1b7c83"/>
-  <text x="318" y="217" class="sans lbl" fill="#1f2328">coherence_checking</text>
-  <text x="726" y="217" text-anchor="end" class="mono val" fill="#656d76">38 ms (9.5%)</text>
+  <rect x="330" y="215" width="12" height="12" rx="3" fill="#cf222e"/>
+  <text x="352" y="226" class="sans lbl" fill="#1f2328">resolve_crate</text>
+  <text x="536" y="226" class="sans desc" fill="#656d76">re-resolves imports across all 503 files</text>
+  <text x="1014" y="226" text-anchor="end" class="mono val" fill="#656d76">45 ms (11.2%)</text>
 
-  <rect x="296" y="236" width="12" height="12" rx="3" fill="#8c959f"/>
-  <text x="318" y="247" class="sans lbl" fill="#1f2328">serialize dep-graph &amp; incremental cache</text>
-  <text x="726" y="247" text-anchor="end" class="mono val" fill="#656d76">38 ms (9.5%)</text>
+  <rect x="330" y="245" width="12" height="12" rx="3" fill="#1b7c83"/>
+  <text x="352" y="256" class="sans lbl" fill="#1f2328">coherence_checking</text>
+  <text x="536" y="256" class="sans desc" fill="#656d76">re-checks global trait impl overlap</text>
+  <text x="1014" y="256" text-anchor="end" class="mono val" fill="#656d76">38 ms (9.5%)</text>
+
+  <rect x="330" y="275" width="12" height="12" rx="3" fill="#8c959f"/>
+  <text x="352" y="286" class="sans lbl" fill="#1f2328">serialize incr cache</text>
+  <text x="536" y="286" class="sans desc" fill="#656d76">writes dep-graph to disk every run</text>
+  <text x="1014" y="286" text-anchor="end" class="mono val" fill="#656d76">38 ms (9.5%)</text>
 </svg>
