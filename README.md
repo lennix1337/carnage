@@ -34,9 +34,7 @@ When you change one line inside a private function, its signature, callers, and 
   </picture>
 </p>
 
-*Reproduce this exact comparison on [examples/blood/incremental.blood](examples/blood/incremental.blood) vs [examples/src/incremental.rs](examples/src/incremental.rs) via `python3 scripts/bench_3way.py`.*
-
-Outside that single `rustc` run, Cargo also invalidates `.rmeta` (the crate's compiled type metadata) and cascades rebuilds and relinking across downstream crates (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit`, [full logs](docs/benchmarks.md)).
+*Reproduce this exact comparison on [examples/blood/incremental.blood](examples/blood/incremental.blood) vs [examples/src/incremental.rs](examples/src/incremental.rs) via `python3 scripts/bench_3way.py`. In multi-crate workspaces, Cargo's `.rmeta` cascade multiplies this further (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit`, [full logs](docs/benchmarks.md)).*
 
 ---
 
