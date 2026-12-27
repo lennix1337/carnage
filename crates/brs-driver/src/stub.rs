@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use syn::visit::Visit;
 use syn::{Block, Item, ItemFn, Signature, Visibility};
@@ -248,14 +247,24 @@ pub fn stub_sibling_source(src: &str) -> String {
     out
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[derive(Clone)]
 struct CachedStub {
-    mtime: SystemTime,
-    len: u64,
+    content_hash: u64,
+    len: usize,
     stubbed: String,
 }
 
-/// Thread-safe resident RAM cache of stubbed sibling `.rs` files.
+/// Thread-safe resident RAM cache of stubbed sibling `.rs` files,
+/// verified against `(content_hash, len)` over the read bytes.
 #[derive(Default, Clone)]
 pub struct StubCache {
     inner: Arc<Mutex<HashMap<PathBuf, CachedStub>>>,
@@ -263,26 +272,25 @@ pub struct StubCache {
 
 impl StubCache {
     pub fn get_or_stub(&self, path: &Path) -> std::io::Result<String> {
-        let meta = fs::metadata(path)?;
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let len = meta.len();
+        let raw = fs::read_to_string(path)?;
+        let content_hash = fnv1a_64(raw.as_bytes());
+        let len = raw.len();
 
         {
             let guard = self.inner.lock().unwrap();
             if let Some(entry) = guard.get(path) {
-                if entry.mtime == mtime && entry.len == len {
+                if entry.content_hash == content_hash && entry.len == len {
                     return Ok(entry.stubbed.clone());
                 }
             }
         }
 
-        let raw = fs::read_to_string(path)?;
         let stubbed = stub_sibling_source(&raw);
         let mut guard = self.inner.lock().unwrap();
         guard.insert(
             path.to_path_buf(),
             CachedStub {
-                mtime,
+                content_hash,
                 len,
                 stubbed: stubbed.clone(),
             },
@@ -296,9 +304,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stubs_concrete_fn_preserves_const_async_rpit_and_macros() {
+    fn stubs_concrete_fn_preserves_signatures() {
         let src = r#"
-pub fn normal_fn(x: i64) -> i64 {
+#[allow(dead_code)]
+/// Doc comment is safe to keep.
+pub fn normal_fn(x: i64, y: i64) -> i64 {
+    let a = x + y;
+    let b = a * 2;
+    b + 3
+}
+
+pub struct Calc;
+
+impl Calc {
+    pub fn add(&self, x: i64, y: i64) -> i64 {
+        let sum = x + y;
+        sum * 2
+    }
+}
+"#;
+        let out = stub_sibling_source(src);
+        assert!(
+            out.contains("pub fn normal_fn(x: i64, y: i64) -> i64 { loop {} }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("pub fn add(&self, x: i64, y: i64) -> i64 { loop {} }"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn preserves_attributed_const_async_rpit_macro_return_and_body_macros() {
+        let src = r#"
+#[inline]
+pub fn inline_fn(x: i64) -> i64 {
+    let a = x + 1;
+    let b = a * 2;
+    b + 3
+}
+
+#[async_trait]
+pub fn async_trait_fn(x: i64) -> i64 {
     let a = x + 1;
     let b = a * 2;
     b + 3
@@ -318,16 +365,67 @@ pub fn rpit_fn(xs: &[i64]) -> impl Iterator<Item = i64> + '_ {
     xs.iter().copied()
 }
 
+pub fn macro_ret_fn(x: i64) -> my_ret_ty!(i64) {
+    let a = x + 1;
+    let b = a * 2;
+    b + 3
+}
+
 pub fn macro_holder() -> i64 {
     macro_rules! m { () => { 1 }; }
     m!()
 }
 "#;
         let out = stub_sibling_source(src);
-        assert!(out.contains("pub fn normal_fn(x: i64) -> i64 { loop {} }"), "{out}");
-        assert!(out.contains("pub const fn const_fn(x: i64) -> i64 {\n    let a = x + 1;"), "{out}");
-        assert!(out.contains("pub async fn async_fn(x: i64) -> i64 {\n    let a = x + 1;"), "{out}");
-        assert!(out.contains("xs.iter().copied()"), "{out}");
-        assert!(out.contains("macro_rules! m"), "{out}");
+        assert!(
+            !out.contains("{ loop {} }"),
+            "none of these functions should be stubbed:\n{out}"
+        );
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn skips_entire_file_when_tait_is_present() {
+        let src = r#"
+type Hidden = impl core::fmt::Debug;
+
+pub fn normal_sibling(x: i64) -> i64 {
+    let a = x + 1;
+    let b = a * 2;
+    b + 3
+}
+"#;
+        let out = stub_sibling_source(src);
+        assert!(!out.contains("{ loop {} }"), "{out}");
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn stub_cache_invalidates_on_same_length_content_edit() {
+        let dir = std::env::temp_dir().join(format!("brs_stub_cache_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sibling.rs");
+
+        let v1 = "pub fn alpha_fn(x: i64) -> i64 {\n    let a = x + 1;\n    let b = a * 2;\n    b + 3\n}\n";
+        let v2 = "pub fn bravo_fn(x: i64) -> i64 {\n    let a = x + 1;\n    let b = a * 2;\n    b + 3\n}\n";
+        assert_eq!(v1.len(), v2.len());
+        assert_ne!(fnv1a_64(v1.as_bytes()), fnv1a_64(v2.as_bytes()));
+
+        let cache = StubCache::default();
+
+        fs::write(&path, v1).unwrap();
+        let out1 = cache.get_or_stub(&path).unwrap();
+        assert_eq!(out1, "pub fn alpha_fn(x: i64) -> i64 { loop {} }\n");
+
+        // Cache hit on unchanged content.
+        let out1_cached = cache.get_or_stub(&path).unwrap();
+        assert_eq!(out1_cached, out1);
+
+        // Same-length overwrite must invalidate the cache even within the same mtime tick.
+        fs::write(&path, v2).unwrap();
+        let out2 = cache.get_or_stub(&path).unwrap();
+        assert_eq!(out2, "pub fn bravo_fn(x: i64) -> i64 { loop {} }\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

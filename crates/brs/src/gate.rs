@@ -147,14 +147,11 @@ fn has_export_or_inline_attr(attrs: &[Attribute]) -> bool {
 /// Returns `Ok(())` if a function/method signature + attrs + body is strictly eligible
 /// for body-only isolation, or `Err(reason)` if edits must invalidate the interface hash.
 pub fn check_sig_and_body_eligibility(
-    vis: &Visibility,
+    _vis: &Visibility,
     attrs: &[Attribute],
     sig: &Signature,
     block: &Block,
 ) -> Result<(), &'static str> {
-    if !matches!(vis, Visibility::Inherited) {
-        return Err("non-private visibility");
-    }
     if sig.constness.is_some() {
         return Err("const fn");
     }
@@ -248,12 +245,14 @@ fn hash_items(
                 } else {
                     format!("{mod_prefix}::{}", item_fn.sig.ident)
                 };
-                // Hash the attributes and signature into the interface surface,
-                // EXCLUDING the body block so private body edits keep interface_hash identical.
+                // Hash the attributes, visibility, and signature into the interface surface,
+                // EXCLUDING the body block so isolated body edits keep interface_hash identical.
                 iface_hasher.update(b"ISOLATED_FN:");
                 for attr in &item_fn.attrs {
                     iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
                 }
+                iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
+                iface_hasher.update(b" ");
                 let sig_str = item_fn.sig.to_token_stream().to_string();
                 iface_hasher.update(sig_str.as_bytes());
                 iface_hasher.update(b"\n");
@@ -320,6 +319,8 @@ fn hash_items(
                             for attr in &m.attrs {
                                 iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
                             }
+                            iface_hasher.update(m.vis.to_token_stream().to_string().as_bytes());
+                            iface_hasher.update(b" ");
                             let sig_str = m.sig.to_token_stream().to_string();
                             iface_hasher.update(sig_str.as_bytes());
                             iface_hasher.update(b"\n");
@@ -446,9 +447,46 @@ macro_rules! mk {
     }
 
     #[test]
-    fn pub_fn_edit_triggers_fallback() {
+    fn pub_fn_body_edit_is_body_only() {
         let prev = fingerprint_source(BASE_SRC).unwrap();
         let edited = BASE_SRC.replace("compute_inner(x, y)", "compute_inner(x, y) + 0");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert_eq!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::BodyOnly {
+                changed_fns: vec!["compute".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn pub_fn_signature_edit_triggers_fallback() {
+        let prev = fingerprint_source(BASE_SRC).unwrap();
+        let edited = BASE_SRC.replace(
+            "pub fn compute(x: i64, y: i64) -> i64",
+            "pub fn compute(x: i64, y: i32) -> i64",
+        );
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
+
+        let vis_edited = BASE_SRC.replace(
+            "pub fn compute(x: i64, y: i64) -> i64",
+            "pub(crate) fn compute(x: i64, y: i64) -> i64",
+        );
+        let vis_curr = fingerprint_source(&vis_edited).unwrap();
+        assert!(matches!(evaluate_gate(&prev, &vis_curr), GateDecision::Fallback { .. }));
+    }
+
+    #[test]
+    fn pub_inline_fn_edit_triggers_fallback() {
+        let src = r#"
+#[inline]
+pub fn fast_add(x: i64, y: i64) -> i64 {
+    x + y
+}
+"#;
+        let prev = fingerprint_source(src).unwrap();
+        let edited = src.replace("x + y", "x + y + 1");
         let curr = fingerprint_source(&edited).unwrap();
         assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
     }

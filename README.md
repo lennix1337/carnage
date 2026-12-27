@@ -4,7 +4,7 @@
   Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to learn & test ideas in Rust proper.
 </p>
 
-**`carnage`** is plain Rust, with enforced idioms and minor adjustments to the build tools to restore Rust iteration velocity.
+**`carnage`** is an experiment in getting the benefits of Blood in plain Rust today, using enforced idioms and targeted adjustments to the build tools.
 
 Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
 

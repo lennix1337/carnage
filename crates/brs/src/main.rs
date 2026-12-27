@@ -5,6 +5,7 @@ mod daemon;
 mod driver_client;
 mod gate;
 mod hot_runner;
+mod init;
 mod workspace;
 
 use std::env;
@@ -14,13 +15,14 @@ use std::process::{Command, ExitCode};
 use daemon::{DaemonRequest, DaemonResponse};
 
 fn print_usage() {
-    eprintln!("brs — sub-second body-only Rust check and test loop");
+    eprintln!("carnage — sub-second body-only Rust check and test loop");
     eprintln!();
-    eprintln!("Usage: brs <command> [--workspace <dir>] [--json]");
+    eprintln!("Usage: carnage <command> [--workspace <dir>] [--json] [--force]");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  check    Check edited private bodies (uses warm daemon or standalone gate)");
+    eprintln!("  check    Check edited concrete bodies (uses warm daemon or standalone gate)");
     eprintln!("  test     Run hot-patched Cranelift + call-graph-scoped tests via daemon");
+    eprintln!("  init     Install clippy.toml, .cargo/config.toml, and CARNAGE.md into a workspace");
     eprintln!("  daemon   Start the resident worker for a workspace");
     eprintln!("  status   Show daemon and workspace cache status");
     eprintln!("  stop     Shut down the resident worker");
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
     let cmd = args[1].as_str();
     let mut ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut json_out = false;
+    let mut force = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -61,6 +64,10 @@ fn main() -> ExitCode {
                 json_out = true;
                 i += 1;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -73,6 +80,35 @@ fn main() -> ExitCode {
     }
 
     match cmd {
+        "init" => match init::run_init(&ws_dir, force) {
+            Ok(report) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "created": report.created,
+                            "overwritten": report.overwritten,
+                            "skipped": report.skipped,
+                        })
+                    );
+                } else {
+                    for p in &report.created {
+                        println!("created:     {}", p.display());
+                    }
+                    for p in &report.overwritten {
+                        println!("overwritten: {}", p.display());
+                    }
+                    for p in &report.skipped {
+                        println!("skipped:     {}", p.display());
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("carnage init error: {e}");
+                ExitCode::from(1)
+            }
+        },
         "doctor" => {
             let rustc_ver = Command::new("rustc")
                 .arg("--version")

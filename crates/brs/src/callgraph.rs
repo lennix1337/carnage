@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
-use syn::{ExprCall, ExprMethodCall, Item, ItemFn, ItemImpl, ItemMod};
+use syn::{ExprCall, ExprMethodCall, Item, ItemFn, ItemImpl, ItemMod, UseTree, Visibility};
 
 use crate::workspace::WorkspaceState;
 
@@ -201,6 +202,212 @@ impl CallGraph {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolIndex {
+    /// Exported symbol key (`"<crate>::<symbol>"`) -> blake3 hex hash of its signature.
+    pub exported_hashes: BTreeMap<String, String>,
+    /// Exported symbol key (`"<crate>::<symbol>"`) -> downstream crate names referencing it.
+    pub reverse_refs: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn hash_signature(tokens: proc_macro2::TokenStream) -> String {
+    blake3::hash(tokens.to_string().as_bytes()).to_hex().to_string()
+}
+
+fn is_pub(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Public(_))
+}
+
+fn qualify_symbol(crate_name: &str, mod_prefix: &str, name: &str) -> String {
+    if mod_prefix.is_empty() {
+        format!("{crate_name}::{name}")
+    } else {
+        format!("{crate_name}::{mod_prefix}::{name}")
+    }
+}
+
+fn collect_exported_symbols(
+    crate_name: &str,
+    items: &[Item],
+    mod_prefix: &str,
+    out: &mut BTreeMap<String, String>,
+) {
+    for item in items {
+        match item {
+            Item::Fn(f) if is_pub(&f.vis) => {
+                let mut tokens = proc_macro2::TokenStream::new();
+                f.vis.to_tokens(&mut tokens);
+                f.sig.to_tokens(&mut tokens);
+                let key = qualify_symbol(crate_name, mod_prefix, &f.sig.ident.to_string());
+                out.insert(key, hash_signature(tokens));
+            }
+            Item::Struct(s) if is_pub(&s.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
+                out.insert(key, hash_signature(s.to_token_stream()));
+            }
+            Item::Enum(e) if is_pub(&e.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &e.ident.to_string());
+                out.insert(key, hash_signature(e.to_token_stream()));
+            }
+            Item::Trait(t) if is_pub(&t.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
+                out.insert(key, hash_signature(t.to_token_stream()));
+            }
+            Item::Mod(ItemMod {
+                vis,
+                ident,
+                content: Some((_, sub)),
+                ..
+            }) if is_pub(vis) => {
+                let next = if mod_prefix.is_empty() {
+                    ident.to_string()
+                } else {
+                    format!("{mod_prefix}::{ident}")
+                };
+                collect_exported_symbols(crate_name, sub, &next, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_use_refs(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    norm_to_crate: &BTreeMap<String, String>,
+    current_crate: &str,
+    reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use_refs(&p.tree, prefix, norm_to_crate, current_crate, reverse_refs);
+            prefix.pop();
+        }
+        UseTree::Name(n) => {
+            record_external_ref(prefix, &n.ident.to_string(), norm_to_crate, current_crate, reverse_refs);
+        }
+        UseTree::Rename(r) => {
+            record_external_ref(prefix, &r.ident.to_string(), norm_to_crate, current_crate, reverse_refs);
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_refs(item, prefix, norm_to_crate, current_crate, reverse_refs);
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
+}
+
+fn record_external_ref(
+    prefix: &[String],
+    sym: &str,
+    norm_to_crate: &BTreeMap<String, String>,
+    current_crate: &str,
+    reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let Some(first) = prefix.first() else {
+        return;
+    };
+    let Some(owner) = norm_to_crate.get(first) else {
+        return;
+    };
+    if owner == current_crate {
+        return;
+    }
+    let key = if prefix.len() > 1 {
+        let mod_path = prefix[1..].join("::");
+        format!("{owner}::{mod_path}::{sym}")
+    } else {
+        format!("{owner}::{sym}")
+    };
+    reverse_refs
+        .entry(key)
+        .or_default()
+        .insert(current_crate.to_string());
+}
+
+struct ExternalPathCollector<'a> {
+    norm_to_crate: &'a BTreeMap<String, String>,
+    current_crate: &'a str,
+    reverse_refs: &'a mut BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<'ast> Visit<'ast> for ExternalPathCollector<'_> {
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let mut prefix = Vec::new();
+        collect_use_refs(
+            &node.tree,
+            &mut prefix,
+            self.norm_to_crate,
+            self.current_crate,
+            self.reverse_refs,
+        );
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        if node.segments.len() >= 2 {
+            let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+            let prefix = &segs[..segs.len() - 1];
+            let sym = &segs[segs.len() - 1];
+            record_external_ref(
+                prefix,
+                sym,
+                self.norm_to_crate,
+                self.current_crate,
+                self.reverse_refs,
+            );
+        }
+        syn::visit::visit_path(self, node);
+    }
+}
+
+impl SymbolIndex {
+    pub fn build(state: &WorkspaceState) -> Self {
+        let mut exported_hashes = BTreeMap::new();
+        let mut norm_to_crate = BTreeMap::new();
+        let mut parsed_files = Vec::new();
+
+        for (path, crate_name) in &state.file_to_crate {
+            norm_to_crate.insert(crate_name.replace('-', "_"), crate_name.clone());
+            if let Ok(src) = fs::read_to_string(path) {
+                if let Ok(file) = syn::parse_file(&src) {
+                    collect_exported_symbols(crate_name, &file.items, "", &mut exported_hashes);
+                    parsed_files.push((crate_name.clone(), file));
+                }
+            }
+        }
+
+        let mut reverse_refs = BTreeMap::new();
+        for (crate_name, file) in &parsed_files {
+            let mut collector = ExternalPathCollector {
+                norm_to_crate: &norm_to_crate,
+                current_crate: crate_name,
+                reverse_refs: &mut reverse_refs,
+            };
+            collector.visit_file(file);
+        }
+
+        Self {
+            exported_hashes,
+            reverse_refs,
+        }
+    }
+}
+
+/// Returns only the downstream crates that reference changed or removed exported symbols.
+pub fn impacted_crates_for_symbol_diff(old: &SymbolIndex, new: &SymbolIndex) -> BTreeSet<String> {
+    let mut impacted = BTreeSet::new();
+    for (sym, old_hash) in &old.exported_hashes {
+        if new.exported_hashes.get(sym) != Some(old_hash) {
+            if let Some(crates) = old.reverse_refs.get(sym) {
+                impacted.extend(crates.iter().cloned());
+            }
+        }
+    }
+    impacted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +434,51 @@ mod tests {
         assert!(skip_names.contains("tests::test_format_label_unrelated"));
         assert!(skip_names.contains("tests::test_const_and_rpit"));
         assert!(skip_names.contains("tests::test_render_rows_unrelated"));
+    }
+
+    #[test]
+    fn symbol_diff_unreferenced_pub_fn_impacts_zero_crates() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bench-ws");
+        if !ws.exists() {
+            return;
+        }
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let old = SymbolIndex::build(&state);
+        let mut new = old.clone();
+
+        // `bench-core::iter_weights` and `bench-core::version_magic` are exported but unreferenced by downstream crates.
+        assert!(old.exported_hashes.contains_key("bench-core::iter_weights"));
+        assert!(!old.reverse_refs.contains_key("bench-core::iter_weights"));
+
+        new.exported_hashes
+            .insert("bench-core::iter_weights".into(), "changed-hash".into());
+        let impacted = impacted_crates_for_symbol_diff(&old, &new);
+        assert!(impacted.is_empty(), "expected 0 impacted crates, got {impacted:?}");
+    }
+
+    #[test]
+    fn symbol_diff_compute_score_impacts_only_referencing_crates() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bench-ws");
+        if !ws.exists() {
+            return;
+        }
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let old = SymbolIndex::build(&state);
+        let mut new = old.clone();
+
+        assert!(old.exported_hashes.contains_key("bench-core::compute_score"));
+        assert!(old.exported_hashes.contains_key("bench-core::Record"));
+        assert!(old.exported_hashes.contains_key("bench-core::Scorer"));
+
+        new.exported_hashes
+            .insert("bench-core::compute_score".into(), "changed-hash".into());
+        let impacted = impacted_crates_for_symbol_diff(&old, &new);
+        let expected: BTreeSet<String> = ["bench-engine".to_string()].into_iter().collect();
+        assert_eq!(impacted, expected);
+
+        // Removing a referenced symbol yields the same impacted crate set.
+        let mut removed = old.clone();
+        removed.exported_hashes.remove("bench-core::compute_score");
+        assert_eq!(impacted_crates_for_symbol_diff(&old, &removed), expected);
     }
 }
