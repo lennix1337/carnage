@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::callgraph::CallGraph;
+use crate::callgraph::{CallGraph, SymbolIndex, impacted_crates_for_symbol_diff};
 use crate::check::{CheckReport, run_cargo_check_with_capture, run_direct_rustc_check};
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
@@ -159,6 +159,8 @@ struct ResidentWorker {
     state: WorkspaceState,
     stamps: BTreeMap<PathBuf, FileStamp>,
     callgraph: CallGraph,
+    /// Exported symbol hashes + reverse crate refs for Salsa-style early cutoff on signature edits.
+    symbols: SymbolIndex,
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
     hot_runner_error: Option<String>,
@@ -185,6 +187,7 @@ impl ResidentWorker {
         state.save()?;
         let stamps = collect_stamps(&state);
         let callgraph = CallGraph::build(&state);
+        let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
         let (hot_runner, hot_runner_error) = match HotRunner::build_and_load(&state) {
             Ok(hr) => (Some(hr), None),
@@ -201,6 +204,7 @@ impl ResidentWorker {
             state,
             stamps,
             callgraph,
+            symbols,
             clif,
             hot_runner,
             hot_runner_error,
@@ -215,6 +219,7 @@ impl ResidentWorker {
         state.save()?;
         self.stamps = collect_stamps(&state);
         self.callgraph = CallGraph::build(&state);
+        self.symbols = SymbolIndex::build(&state);
         let (hr, hr_err) = match HotRunner::build_and_load(&state) {
             Ok(hr) => (Some(hr), None),
             Err(e) => {
@@ -311,6 +316,60 @@ impl ResidentWorker {
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
+            // Salsa-style early cutoff (credit: https://salsa-rs.github.io/salsa/):
+            // if only exported symbol signatures changed and a strict subset of downstream
+            // crates reference them, run scoped `cargo check -p ...` instead of `--workspace`.
+            let new_symbols = SymbolIndex::build(&self.state);
+            let impacted = impacted_crates_for_symbol_diff(&self.symbols, &new_symbols);
+            let mut scoped: Vec<String> = edited_crates.clone();
+            for c in impacted {
+                if !scoped.contains(&c) {
+                    scoped.push(c);
+                }
+            }
+            if !scoped.is_empty() && scoped.len() < self.state.crates.len() {
+                let rustc_t0 = Instant::now();
+                let mut cmd = Command::new("cargo");
+                cmd.arg("check");
+                for c in &scoped {
+                    cmd.args(["-p", c]);
+                }
+                for flag in crate::check::cargo_lock_offline_flags(&self.root) {
+                    cmd.arg(flag);
+                }
+                let out = cmd
+                    .current_dir(&self.root)
+                    .output()
+                    .map_err(|e| format!("scoped cargo check: {e}"))?;
+                let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+                let ok = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                if ok {
+                    self.symbols = new_symbols;
+                    self.stamps = collect_stamps(&self.state);
+                    self.pending_test_edits = true;
+                }
+                let skipped_rdeps: Vec<String> = self
+                    .state
+                    .crates
+                    .keys()
+                    .filter(|k| !scoped.contains(k))
+                    .cloned()
+                    .collect();
+                return Ok(CheckReport {
+                    mode: "daemon-symbol-scoped".into(),
+                    elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                    gate_ms,
+                    rustc_ms,
+                    edited_crates: scoped,
+                    skipped_rdeps,
+                    changed_fns: Vec::new(),
+                    fallback_reason: Some(reason),
+                    ok,
+                    stderr,
+                });
+            }
+
             let rustc_t0 = Instant::now();
             let (ok, stderr) = run_cargo_check_with_capture(&self.root)?;
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
