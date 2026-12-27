@@ -26,5 +26,7 @@ Spoiler: Cargo does none of that.
 
 ## Scenarios
 
-- **[Warm `check` for a function-body-only edit](scenarios/warm-check-fn-body/)** — Cuts warm checks to **15.4 ms** (**1.86x** faster than Blood, **8.3x** faster than Cargo) and warm tests to **48.0 ms** (**4.2x** faster than Blood, **27.5x** faster than Cargo), with per-project benchmarks on `ripgrep`, `clap`, `ratatui`, and `tokio`.
-- *More scenarios coming next (signature edits, multi-file refactors, cold builds, full test suites, and runtime parity). See the [full Rust vs Blood use-case map](docs/rust-vs-blood.md).*
+1. **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**  
+   15.4 ms check, 48.0 ms test. Full waste breakdown and benchmarks on `ripgrep`, `clap`, `ratatui`, and `tokio`.
+
+*Next up: signature edits, multi-file refactors, cold builds, full test suites, and runtime parity ([full map](docs/rust-vs-blood.md)).*
