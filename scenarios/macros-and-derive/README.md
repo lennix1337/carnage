@@ -18,6 +18,15 @@ Splitting procedural derives from declarative macros, and skipping untouched mac
 
 Here is where the time goes, and how to remove it.
 
+Here is the difference in practice: a `macro_rules!` generator avoids compiling `syn`/`quote`/`proc-macro2` altogether:
+
+```rust
+// Zero proc-macro crates: expands directly inside rustc (examples/src/derive_soa.rs)
+define_soa! {
+    pub struct Star => pub struct StarSoA { x: u8, y: u8 }
+}
+```
+
 ## The Waste, and How We Deal With It
 
 ### Separate proc-macro compilation (`syn` / `quote` / `proc-macro2`)

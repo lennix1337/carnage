@@ -25,6 +25,11 @@ Every Blood runtime feature tested in the 12 official examples maps directly ont
 - **Shrinking & model checking:** Wire [`proptest`](https://docs.rs/proptest) (with committed `proptest-regressions/`) and [`stateright`](https://docs.rs/stateright) into `#[test]` so `cargo test` runs them on every change.
 - **Refinement types:** Use [`deranged`](https://docs.rs/deranged) (`RangedU8<1, 12>`) or [`nutype`](https://docs.rs/nutype) so invalid values cannot compile and `Option<Month>` stays 1 byte.
 
+```toml
+# clippy.toml — enforce sans-IO in core crates (like Blood's algebraic effects)
+disallowed-types = ["std::time::SystemTime", "std::fs::File", "std::net::TcpStream"]
+```
+
 Here's how,
 
 ## The Waste, and How We Deal With It

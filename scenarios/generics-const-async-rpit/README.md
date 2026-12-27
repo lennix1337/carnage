@@ -22,6 +22,19 @@ Today, `carnage` fails closed in [`gate.rs`](../../crates/brs/src/gate.rs): `che
 
 Here is why each leaks, and the architectural path to contain it.
 
+```rust
+// Local: body stays out of .rmeta (12.2 KB)
+pub fn price(qty: u64) -> u64 {
+    if qty >= 10 { 20 } else { 25 }
+}
+
+// Leaks: body MIR or hidden type encoded into .rmeta (up to 543.5 KB)
+pub fn price_generic<T: Copy + Into<u64>>(qty: T) -> u64 { qty.into() * 20 }
+pub const fn price_const(qty: u64) -> u64 { if qty >= 10 { 20 } else { 25 } }
+pub async fn price_async(qty: u64) -> u64 { if qty >= 10 { 20 } else { 25 } }
+pub fn price_rpit(qty: u64) -> impl Copy { if qty >= 10 { 20u64 } else { 25u64 } }
+```
+
 ## The Leakage, and the Architectural Path
 
 ### Generics and Monomorphization (`407.5 KB` `.rlib` metadata, **31.5x** concrete)
