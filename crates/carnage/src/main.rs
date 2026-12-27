@@ -356,7 +356,11 @@ fn main() -> ExitCode {
                 eprintln!("carnage test error: {e}");
                 return ExitCode::from(1);
             }
-            match daemon::send_request(&ws_dir, &DaemonRequest::Test) {
+            let req = match env::var("CARNAGE_PACKAGE") {
+                Ok(pkg) if !pkg.is_empty() => DaemonRequest::TestScoped { package: pkg },
+                _ => DaemonRequest::Test,
+            };
+            match daemon::send_request(&ws_dir, &req) {
             Ok(DaemonResponse::Test(report)) => {
                 if json_out {
                     println!("{}", serde_json::to_string(&report).unwrap());

@@ -21,6 +21,7 @@ pub enum DaemonRequest {
     Check,
     CheckScoped { package: String },
     Test,
+    TestScoped { package: String },
     Status,
     Shutdown,
 }
@@ -350,6 +351,7 @@ struct ResidentWorker {
     edits_handled: u64,
     /// Fail-closed test baseline and failure tracker.
     test_session: TestSession,
+    active_test_package: Option<String>,
 }
 
 impl ResidentWorker {
@@ -386,6 +388,7 @@ impl ResidentWorker {
             driver,
             edits_handled: 0,
             test_session: TestSession::default(),
+            active_test_package: None,
         };
         worker.enrich_callgraph_from_driver();
         Ok(worker)
@@ -809,7 +812,8 @@ impl ResidentWorker {
         })
     }
 
-    fn handle_test(&mut self) -> Result<TestReport, String> {
+    fn handle_test(&mut self, pkg_filter: Option<&str>) -> Result<TestReport, String> {
+        self.active_test_package = pkg_filter.map(str::to_string);
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
         let ScanChanges {
@@ -1348,7 +1352,11 @@ impl ResidentWorker {
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
         if scoped_crates.is_empty() {
-            cmd.arg("--workspace");
+            if let Some(pkg) = &self.active_test_package {
+                cmd.args(["-p", pkg]);
+            } else {
+                cmd.arg("--workspace");
+            }
         } else {
             let all_have_lib = scoped_crates.iter().all(|c| {
                 self.state
@@ -1515,7 +1523,11 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                 Ok(r) => DaemonResponse::Check(r),
                 Err(e) => DaemonResponse::Error(e),
             },
-            DaemonRequest::Test => match worker.handle_test() {
+            DaemonRequest::Test => match worker.handle_test(None) {
+                Ok(r) => DaemonResponse::Test(r),
+                Err(e) => DaemonResponse::Error(e),
+            },
+            DaemonRequest::TestScoped { package } => match worker.handle_test(Some(&package)) {
                 Ok(r) => DaemonResponse::Test(r),
                 Err(e) => DaemonResponse::Error(e),
             },
@@ -1564,6 +1576,7 @@ impl TestDaemonHarness {
             driver: None,
             edits_handled: 0,
             test_session: TestSession::default(),
+            active_test_package: None,
         }))
     }
 
@@ -1572,6 +1585,6 @@ impl TestDaemonHarness {
     }
 
     pub(crate) fn test(&mut self) -> Result<TestReport, String> {
-        self.0.handle_test()
+        self.0.handle_test(None)
     }
 }
