@@ -561,4 +561,58 @@ mod tests {
         assert!(rmeta.exists());
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn header_handles_rules_rust_quit_on_rmeta_with_paramfile() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_turbine_paramfile_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let params_path = base.join("rustc.params");
+        let rmeta_v1 = out_dir.join("libpf_v1.rmeta");
+        let rmeta_v2 = out_dir.join("libpf_v2.rmeta");
+        let rustc = resolve_rustc();
+
+        let run_once = |rmeta_out: &Path| {
+            let params_content = format!(
+                "--crate-name\npf_demo\n--edition\n2021\n--crate-type\nlib\n--emit=metadata\n-o\n{}\n{}\n",
+                rmeta_out.display(),
+                lib_rs.display()
+            );
+            fs::write(&params_path, params_content).unwrap();
+            let args = vec![
+                "--".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "shift 2; exec \"$@\"".to_string(),
+                "--rustc-quit-on-rmeta".to_string(),
+                "true".to_string(),
+                "--".to_string(),
+                rustc.clone(),
+                format!("@{}", params_path.display()),
+            ];
+            assert_eq!(run_header_wrapper(&args), ExitCode::SUCCESS);
+            blake3::hash(&fs::read(rmeta_out).unwrap()).to_hex().to_string()
+        };
+
+        fs::write(&lib_rs, "pub fn calc(x: u64) -> u64 { x + 1 }\n").unwrap();
+        let h1 = run_once(&rmeta_v1);
+
+        fs::write(
+            &lib_rs,
+            "pub fn calc(x: u64) -> u64 {\n    // body edit inside @paramfile\n    x.wrapping_add(99)\n}\n",
+        )
+        .unwrap();
+        let h2 = run_once(&rmeta_v2);
+
+        assert_eq!(h1, h2, "@paramfile concrete body edit must produce identical .rmeta SHA-256");
+        let _ = fs::remove_dir_all(&base);
+    }
 }
