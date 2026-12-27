@@ -785,7 +785,117 @@ fn resolve_turbine_svh(orig_dir: &Path, rustc_args: &[String], enabled: bool) ->
     if !enabled {
         return None;
     }
+    if std::env::var("CARNAGE_SVH_PINNED").ok().as_deref() == Some("1") {
+        return Some(compute_pinned_crate_svh_hex(rustc_args));
+    }
     compute_tree_interface_svh_hex_with_args(orig_dir, rustc_args).ok()
+}
+
+fn extract_crate_name_from_args(rustc_args: &[String]) -> Option<String> {
+    let expanded = expand_paramfiles(rustc_args);
+    let mut i = 0;
+    while i < expanded.len() {
+        if expanded[i] == "--crate-name" {
+            return expanded.get(i + 1).cloned();
+        }
+        if let Some(val) = expanded[i].strip_prefix("--crate-name=") {
+            return Some(val.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn apply_consumer_filter_if_configured(shadow_root_rs: &Path, rustc_args: &[String]) {
+    let Ok(filter_for) = std::env::var("CARNAGE_FILTER_FOR") else {
+        return;
+    };
+    let paths: Vec<&str> = filter_for
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let Some(crate_name) = extract_crate_name_from_args(rustc_args) else {
+        return;
+    };
+    let mut consumer_owned = Vec::with_capacity(paths.len());
+    for p in paths {
+        let Ok(raw) = fs::read_to_string(p) else {
+            return;
+        };
+        consumer_owned.push(raw);
+    }
+    let consumer_refs: Vec<&str> = consumer_owned.iter().map(String::as_str).collect();
+    let Some(used) = extract_consumer_used_symbols(&consumer_refs, &crate_name) else {
+        return;
+    };
+    let Ok(root_src) = fs::read_to_string(shadow_root_rs) else {
+        return;
+    };
+    if let Some(pruned) = prune_pub_items_for_consumer(&root_src, &used) {
+        let _ = fs::write(shadow_root_rs, pruned);
+    }
+}
+
+/// Computes the exact list of `#[test]` function names whose bodies changed between
+/// `old_src` and `new_src`. Returns `None` (fail-closed -> run full test suite) if any
+/// non-test production code changed or if either file fails to parse.
+pub fn compute_changed_test_filter(old_src: &str, new_src: &str) -> Option<Vec<String>> {
+    fn collect_tests(items: &[Item], out: &mut std::collections::BTreeMap<String, String>) {
+        for item in items {
+            match item {
+                Item::Fn(f) if f.attrs.iter().any(|a| a.path().is_ident("test")) => {
+                    out.insert(f.sig.ident.to_string(), f.to_token_stream().to_string());
+                }
+                Item::Mod(m) => {
+                    if let Some((_, sub)) = &m.content {
+                        collect_tests(sub, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn strip_tests_for_skeleton(items: &mut Vec<Item>) {
+        items.retain(|item| match item {
+            Item::Fn(f) => !f.attrs.iter().any(|a| a.path().is_ident("test")),
+            Item::Mod(m) => !is_cfg_test_item(&Item::Mod(m.clone())),
+            _ => true,
+        });
+        for item in items.iter_mut() {
+            if let Item::Mod(m) = item
+                && let Some((_, sub)) = &mut m.content
+            {
+                strip_tests_for_skeleton(sub);
+            }
+        }
+    }
+
+    let mut old_ast = syn::parse_file(old_src).ok()?;
+    let mut new_ast = syn::parse_file(new_src).ok()?;
+
+    let mut old_tests = std::collections::BTreeMap::new();
+    let mut new_tests = std::collections::BTreeMap::new();
+    collect_tests(&old_ast.items, &mut old_tests);
+    collect_tests(&new_ast.items, &mut new_tests);
+
+    strip_tests_for_skeleton(&mut old_ast.items);
+    strip_tests_for_skeleton(&mut new_ast.items);
+    if old_ast.to_token_stream().to_string() != new_ast.to_token_stream().to_string() {
+        return None;
+    }
+
+    let mut changed = Vec::new();
+    for (name, new_body) in &new_tests {
+        if old_tests.get(name) != Some(new_body) {
+            changed.push(name.clone());
+        }
+    }
+    Some(changed)
 }
 
 fn find_src_dir_from_args(rustc_args: &[String], search_start: usize) -> Option<PathBuf> {
@@ -912,8 +1022,11 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
         return exec_passthrough(rustc, rustc_args);
     }
 
+    let shadow_root = shadow_dir.join(file_name);
+    apply_consumer_filter_if_configured(&shadow_root, &rustc_args[search_start..]);
+
     let mut new_args = rustc_args.to_vec();
-    new_args[rs_idx] = shadow_dir.join(file_name).to_string_lossy().into_owned();
+    new_args[rs_idx] = shadow_root.to_string_lossy().into_owned();
     new_args.push("--cap-lints=allow".to_string());
     new_args.push(format!(
         "--remap-path-prefix={}={}",
@@ -1728,5 +1841,52 @@ pub fn api() -> S { S }
         let s2 = compute_pinned_crate_svh_hex(&args_rlib);
         assert_eq!(s1.len(), 16);
         assert_eq!(s1, s2, "pinned SVH must match across pruned .rmeta and full .rlib");
+    }
+
+    #[test]
+    fn compute_changed_test_filter_narrows_test_edits_and_fails_closed_on_prod_edit() {
+        let v1 = r#"
+            pub fn add(a: i32, b: i32) -> i32 { a + b }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test]
+                fn test_one() { assert_eq!(add(1, 1), 2); }
+                #[test]
+                fn test_two() { assert_eq!(add(2, 2), 4); }
+            }
+        "#;
+        let v2_test_only = r#"
+            pub fn add(a: i32, b: i32) -> i32 { a + b }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test]
+                fn test_one() { assert_eq!(add(1, 2), 3); }
+                #[test]
+                fn test_two() { assert_eq!(add(2, 2), 4); }
+            }
+        "#;
+        let v3_prod_edit = r#"
+            pub fn add(a: i32, b: i32) -> i32 { a.wrapping_add(b) }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test]
+                fn test_one() { assert_eq!(add(1, 1), 2); }
+                #[test]
+                fn test_two() { assert_eq!(add(2, 2), 4); }
+            }
+        "#;
+
+        assert_eq!(
+            compute_changed_test_filter(v1, v2_test_only),
+            Some(vec!["test_one".to_string()])
+        );
+        assert_eq!(
+            compute_changed_test_filter(v1, v3_prod_edit),
+            None,
+            "production edit must fail closed to None (run full suite)"
+        );
     }
 }
