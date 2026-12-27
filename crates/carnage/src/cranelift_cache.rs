@@ -70,8 +70,8 @@ impl ValType {
 pub struct CraneliftCache {
     module: JITModule,
     fb_ctx: FunctionBuilderContext,
-    /// Keyed by `(qualified_fn_name, body_hash)`.
-    entries: HashMap<(String, String), CachedFn>,
+    /// Keyed by `(qualified_fn_name, signature_key, body_hash)` so ABI changes never collide.
+    entries: HashMap<(String, String, String), CachedFn>,
     pub hits: u64,
     pub misses: u64,
     symbol_seq: u64,
@@ -114,7 +114,17 @@ impl CraneliftCache {
         body_hash: &str,
         item_fn: &ItemFn,
     ) -> Result<CompileOutcome, String> {
-        let key = (qual_name.to_string(), body_hash.to_string());
+        let (params, ret_ty) = extract_signature(item_fn)?;
+        let sig_key = format!(
+            "({})->{:?}",
+            params
+                .iter()
+                .map(|(_, t)| format!("{t:?}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            ret_ty
+        );
+        let key = (qual_name.to_string(), sig_key, body_hash.to_string());
         if let Some(entry) = self.entries.get(&key).cloned() {
             self.hits += 1;
             return Ok(CompileOutcome {
@@ -123,8 +133,6 @@ impl CraneliftCache {
                 cache_hit: true,
             });
         }
-
-        let (params, ret_ty) = extract_signature(item_fn)?;
 
         let mut ctx = self.module.make_context();
         for (_, pty) in &params {

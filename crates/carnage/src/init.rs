@@ -84,7 +84,18 @@ fn write_template(
     report: &mut InitReport,
 ) -> Result<(), String> {
     let dest = workspace.join(rel_path);
-    let existed = dest.exists();
+    let existed = match fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    dest.display()
+                ));
+            }
+            true
+        }
+        Err(_) => false,
+    };
 
     if existed && !force {
         report.skipped.push(dest);

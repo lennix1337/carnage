@@ -1,0 +1,2 @@
+# Dogfooded by `carnage` — enforce sans-IO types in the core crate.
+disallowed-types = ["std::fs::File", "std::net::TcpStream", "std::time::SystemTime"]

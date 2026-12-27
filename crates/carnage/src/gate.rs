@@ -96,6 +96,14 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
                 self.reason = Some("nested pub trait inside body");
                 return;
             }
+            Item::Union(u) if !matches!(u.vis, Visibility::Inherited) => {
+                self.reason = Some("nested pub union inside body");
+                return;
+            }
+            Item::Mod(m) if m.content.is_none() => {
+                self.reason = Some("out-of-line mod inside body");
+                return;
+            }
             Item::Impl(_) => {
                 // Local impls of foreign traits can affect coherence!
                 self.reason = Some("nested impl inside body");

@@ -197,6 +197,9 @@ impl<'a> StubCollector<'a> {
                     }
                 }
                 Item::Mod(im) => {
+                    if has_unsafe_stub_attr(&im.attrs) {
+                        continue;
+                    }
                     if let Some((_, sub)) = &im.content {
                         self.visit_items(sub);
                     }
