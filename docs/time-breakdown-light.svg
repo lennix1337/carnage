@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 390" width="1060" height="390" role="img" aria-label="Profiler flame-chart and donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is irreducible typeck and borrowck of the edited function, while 396 ms (98.7%) is eliminable repeated work">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 390" width="1060" height="390" role="img" aria-label="Profiler flame-chart and donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is required typeck and borrowck of the edited function, while 396 ms (98.7%) is eliminable repeated work">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -61,7 +61,7 @@
 
   <!-- Callout pointing to the tiny 5.3ms green slice -->
   <line x1="542" y1="122" x2="542" y2="138" stroke="#1a7f37" stroke-width="1.8"/>
-  <text x="550" y="141" class="mono ruler" fill="#116329">5.3 ms irreducible typeck + borrowck (1.3%)</text>
+  <text x="550" y="141" class="mono ruler" fill="#116329">5.3 ms required typeck + borrowck (1.3%)</text>
 
   <!-- Divider -->
   <line x1="32" y1="158" x2="1028" y2="158" stroke="#d0d7de" stroke-width="1"/>
@@ -85,7 +85,7 @@
   <rect x="292" y="186" width="12" height="12" rx="3" fill="#1a7f37"/>
   <text x="312" y="196" class="sans lbl" fill="#116329">Edited body typeck + mir_borrowck</text>
   <rect x="556" y="182" width="88" height="20" rx="10" fill="#ffffff" stroke="#1a7f37"/>
-  <text x="600" y="196" text-anchor="middle" class="sans pill" fill="#116329">IRREDUCIBLE</text>
+  <text x="600" y="196" text-anchor="middle" class="sans pill" fill="#116329">REQUIRED</text>
   <text x="1014" y="196" text-anchor="end" class="mono val" fill="#116329">5.3 ms (1.3%)</text>
 
   <text x="280" y="232" class="sans eyebrow" fill="#848d97">ELIMINABLE REPEATED WORK · 396 MS (98.7%)</text>
