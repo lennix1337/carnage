@@ -171,6 +171,7 @@ struct ResidentWorker {
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
     hot_runner_error: Option<String>,
+    hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
     driver: Option<DriverClient>,
     edits_handled: u64,
     /// Tracks crates checked by `handle_check` without running/patching tests yet.
@@ -197,13 +198,6 @@ impl ResidentWorker {
         let callgraph = CallGraph::build(&state);
         let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
-        let (hot_runner, hot_runner_error) = match HotRunner::build_and_load(&state) {
-            Ok(hr) => (Some(hr), None),
-            Err(e) => {
-                eprintln!("carnage daemon: hot_runner disabled: {e}");
-                (None, Some(e))
-            }
-        };
         let driver = DriverClient::spawn(&scratch_dir);
 
         Ok(Self {
@@ -214,12 +208,52 @@ impl ResidentWorker {
             callgraph,
             symbols,
             clif,
-            hot_runner,
-            hot_runner_error,
+            hot_runner: None,
+            hot_runner_error: None,
+            hot_runner_rx: None,
             driver,
             edits_handled: 0,
             pending_test_crates: Vec::new(),
         })
+    }
+
+    /// Spawn a background thread to compile & load `HotRunner` without blocking daemon startup.
+    fn start_hot_runner_build(&mut self) {
+        let state_clone = self.state.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hot_runner_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = HotRunner::build_and_load(&state_clone);
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Non-blocking poll for background `HotRunner` build completion.
+    fn poll_hot_runner(&mut self) {
+        if let Some(rx) = &self.hot_runner_rx {
+            match rx.try_recv() {
+                Ok(Ok(hr)) => {
+                    eprintln!(
+                        "carnage daemon: hot_runner ready (patchable={}, tests={})",
+                        hr.patchable_fns.len(),
+                        hr.registered_tests.len()
+                    );
+                    self.hot_runner = Some(hr);
+                    self.hot_runner_error = None;
+                    self.hot_runner_rx = None;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("carnage daemon: hot_runner disabled: {e}");
+                    self.hot_runner = None;
+                    self.hot_runner_error = Some(e);
+                    self.hot_runner_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.hot_runner_rx = None;
+                }
+            }
+        }
     }
 
     fn refresh_full(&mut self) -> Result<(), String> {
@@ -228,16 +262,10 @@ impl ResidentWorker {
         self.stamps = collect_stamps(&state);
         self.callgraph = CallGraph::build(&state);
         self.symbols = SymbolIndex::build(&state);
-        let (hr, hr_err) = match HotRunner::build_and_load(&state) {
-            Ok(hr) => (Some(hr), None),
-            Err(e) => {
-                eprintln!("carnage daemon: hot_runner refresh disabled: {e}");
-                (None, Some(e))
-            }
-        };
-        self.hot_runner = hr;
-        self.hot_runner_error = hr_err;
+        self.hot_runner = None;
+        self.hot_runner_error = None;
         self.state = state;
+        self.start_hot_runner_build();
         Ok(())
     }
 
@@ -852,14 +880,15 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&sock);
     }
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    worker.start_hot_runner_build();
     eprintln!(
-        "carnage daemon listening on {} (pid={}, hot_runner={})",
+        "carnage daemon listening on {} (pid={}, hot_runner=warming)",
         sock.display(),
         std::process::id(),
-        worker.hot_runner.is_some()
     );
 
     for stream_res in listener.incoming() {
+        worker.poll_hot_runner();
         let Ok(mut stream) = stream_res else {
             continue;
         };

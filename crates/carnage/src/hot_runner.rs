@@ -45,18 +45,89 @@ fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
 }
 
 /// Strip `[[example]]`, `[[bench]]`, `[[bin]]`, and `[[test]]` sections from a shadow
-/// member's `Cargo.toml` and disable Cargo's auto-discovery of non-lib targets so the
-/// shadow workspace only builds library targets for `__brs_harness`.
+/// member's `Cargo.toml`, disable Cargo's auto-discovery of non-lib targets, and merge
+/// non-cyclic `[dev-dependencies]` into `[dependencies]` so `cargo build --lib` with
+/// `--cfg test` resolves test-only crates without introducing dependency cycles.
+#[cfg(test)]
 fn sanitize_member_manifest(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 128);
-    let mut skip_section = false;
-    let mut injected_auto = false;
+    sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new())
+}
+
+fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
+    let mut existing_deps = BTreeSet::new();
+    let mut dev_dep_lines = Vec::new();
+    let mut in_deps = false;
+    let mut in_dev_deps = false;
+    let mut has_deps_section = false;
+
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_deps = trimmed == "[dependencies]";
+            in_dev_deps = trimmed == "[dev-dependencies]";
+            if in_deps {
+                has_deps_section = true;
+            }
+            if let Some(sub) = trimmed
+                .strip_prefix("[dependencies.")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                existing_deps.insert(sub.trim().to_string());
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if in_deps {
+                existing_deps.insert(key.to_string());
+            } else if in_dev_deps && !cyclic_deps.contains(key) {
+                dev_dep_lines.push((key.to_string(), line.to_string()));
+            }
+        }
+    }
+
+    let extra_deps: Vec<String> = dev_dep_lines
+        .into_iter()
+        .filter(|(k, _)| !existing_deps.contains(k))
+        .map(|(_, line)| line)
+        .collect();
+
+    let mut out = String::with_capacity(raw.len() + 256);
+    let mut skip_section = false;
+    let mut injected_auto = false;
+    let mut injected_dev_deps = false;
+    let mut current_in_deps = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if current_in_deps && !injected_dev_deps && !extra_deps.is_empty() {
+                for dep in &extra_deps {
+                    out.push_str(dep);
+                    out.push('\n');
+                }
+                injected_dev_deps = true;
+            }
+            current_in_deps = trimmed == "[dependencies]";
+            if let Some(sub) = trimmed
+                .strip_prefix("[dev-dependencies.")
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                let dep_name = sub.trim();
+                if existing_deps.contains(dep_name) || cyclic_deps.contains(dep_name) {
+                    skip_section = true;
+                } else {
+                    skip_section = false;
+                    out.push_str(&format!("[dependencies.{dep_name}]\n"));
+                }
+                continue;
+            }
             skip_section = matches!(
                 trimmed,
-                "[[example]]" | "[[bench]]" | "[[bin]]" | "[[test]]"
+                "[[example]]" | "[[bench]]" | "[[bin]]" | "[[test]]" | "[dev-dependencies]"
             );
             if !skip_section {
                 out.push_str(line);
@@ -84,6 +155,16 @@ fn sanitize_member_manifest(raw: &str) -> String {
         }
         out.push_str(line);
         out.push('\n');
+    }
+
+    if !injected_dev_deps && !extra_deps.is_empty() {
+        if !has_deps_section {
+            out.push_str("\n[dependencies]\n");
+        }
+        for dep in &extra_deps {
+            out.push_str(dep);
+            out.push('\n');
+        }
     }
     out
 }
@@ -158,13 +239,26 @@ impl HotRunner {
             let dst_src_dir = dst_crate_dir.join("src");
             fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create shadow src: {e}"))?;
 
-            // Copy & sanitize Cargo.toml (strip [[example]]/[[bench]]/[[bin]]/[[test]] targets)
+            // Copy & sanitize Cargo.toml (strip non-lib targets, merge non-cyclic dev-dependencies)
+            let mut cyclic_deps = BTreeSet::new();
+            cyclic_deps.insert(crate_name.clone());
+            let mut stack = vec![crate_name.clone()];
+            while let Some(cur) = stack.pop() {
+                for (other_name, other_info) in &state.crates {
+                    if other_info.deps.contains(&cur) && cyclic_deps.insert(other_name.clone()) {
+                        stack.push(other_name.clone());
+                    }
+                }
+            }
             let src_toml = cinfo.manifest_dir.join("Cargo.toml");
             let dst_toml = dst_crate_dir.join("Cargo.toml");
             let raw_toml = fs::read_to_string(&src_toml)
                 .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
-            fs::write(&dst_toml, sanitize_member_manifest(&raw_toml))
-                .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
+            fs::write(
+                &dst_toml,
+                sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps),
+            )
+            .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
 
             // Copy & instrument src/lib.rs (and any sibling .rs files)
             let lib_src = fs::read_to_string(&cinfo.src_root)
@@ -743,5 +837,31 @@ mod tests {
         assert!(!shadow.join("local").exists());
         assert!(!shadow.join("Cargo.lock").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_member_manifest_merges_non_cyclic_dev_deps_and_skips_cycles() {
+        let raw = r#"[package]
+name = "analysis"
+version = "0.1.0"
+
+[dependencies]
+label = { path = "../label" }
+
+[dev-dependencies]
+modules = { path = "../modules" }
+label = { path = "../label" }
+cyclic_parent = { path = "../cyclic_parent" }
+"#;
+        let mut cyclic = BTreeSet::new();
+        cyclic.insert("analysis".to_string());
+        cyclic.insert("cyclic_parent".to_string());
+
+        let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic);
+        assert!(out.contains("modules = { path = \"../modules\" }"));
+        assert!(!out.contains("[dev-dependencies]"));
+        assert!(!out.contains("cyclic_parent"));
+        // `label` must not be duplicated
+        assert_eq!(out.matches("label =").count(), 1);
     }
 }
