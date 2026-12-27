@@ -12,9 +12,9 @@ Blood caches work at the definition level, so small edits only check and test wh
 
 - **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**
 - **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)**
-- **[Signature, struct, and trait edits](scenarios/signature-and-trait-edits/)**
-- **[Generics, `const`, `async`, and `impl Trait`](scenarios/generics-const-async-rpit/)**
-- **[Macros and `@derive`](scenarios/macros-and-derive/)**
-- **[Cold builds](scenarios/cold-builds/)**
-- **[Release runtime (`--release`)](scenarios/release-runtime/)**
-- **[Maturity and ecosystem](scenarios/maturity-and-ecosystem/)**
+- **[Warm `check` on a signature, struct, or trait edit](scenarios/signature-and-trait-edits/)**
+- **[Warm `check` on generics, `const`, `async`, and `impl Trait`](scenarios/generics-const-async-rpit/)**
+- **[Warm `check` on macros and `@derive`](scenarios/macros-and-derive/)**
+- **[Cold `check` and `test` from a clean target directory](scenarios/cold-builds/)**
+- **[Release runtime (`--release`) throughput and latency](scenarios/release-runtime/)**
+- **[Ecosystem maturity, safety, and tooling parity](scenarios/maturity-and-ecosystem/)**
