@@ -33,7 +33,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
-**Result:** Costs **0.36 ms**, saves **~42 ms** (up to **1,000+ ms** on multi-crate workspaces).
+**Result:** Costs **0.36 ms**, eliminates nearly **100%** of Cargo and cross-crate cascade overhead.
 
 ### `expand + resolve` (`~34 ms` here, `164 ms` on `tokio`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
