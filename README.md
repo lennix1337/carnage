@@ -72,6 +72,10 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
 
+### How the Final Binary Still Gets Your Edit
+**`cargo build` / `cargo run`:** `brs check` writes only to `.brs/scratch/` and never touches Cargo's `target/`. Because `target/` still sees the modified `.rs` file as newer than its compiled artifacts, the next `cargo build` or `cargo run` always recompiles and links the new body into the final binary.  
+**`brs test`:** Instead of relinking, `brs test` JIT-compiles the edited body with Cranelift (**0.41 ms**), atomically swaps its function-pointer slot in the resident test runner (**1.3 us**), and runs only impacted tests so consumers execute the new body immediately.
+
 ---
 
 ## Impact on Real Projects
