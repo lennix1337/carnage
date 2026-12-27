@@ -35,8 +35,11 @@ incremental = true
 # [target.x86_64-unknown-linux-gnu]
 # rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\", \"-C\", \"prefer-dynamic\"]
 #
-# Nightly parallel frontend (default on nightly-2026-11-14+, opt-in on earlier nightlies):
+# Nightly parallel frontend & Cranelift dev backend (opt out with CARNAGE_NO_CRANELIFT=1):
 # [unstable]
+# codegen-backend = true
+# [profile.dev]
+# codegen-backend = \"cranelift\"
 # rustflags = [\"-Z\", \"threads=8\"]
 ";
 

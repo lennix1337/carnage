@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quote::ToTokens;
-use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type};
+use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type, Visibility};
 
 use crate::gate::check_fn_isolation_eligibility;
 use crate::workspace::WorkspaceState;
@@ -13,13 +13,223 @@ use crate::workspace::WorkspaceState;
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 
+/// Detected `rustc_codegen_cranelift` availability and matching toolchain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CraneliftBackend {
+    /// No usable `rustc_codegen_cranelift` backend found; use default toolchain (LLVM).
+    None,
+    /// Default `rustc` accepts `-Z codegen-backend=cranelift` and has the backend installed.
+    DefaultRustc,
+    /// `rustc +nightly` accepts `-Z codegen-backend=cranelift` and has the backend installed.
+    NightlyToolchain,
+}
+
+fn sysroot_has_cranelift(toolchain_arg: Option<&str>) -> bool {
+    let mut cmd = Command::new("rustc");
+    if let Some(tc) = toolchain_arg {
+        cmd.arg(tc);
+    }
+    let Ok(out) = cmd.args(["--print", "sysroot"]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let rustlib = sysroot.join("lib").join("rustlib");
+    let Ok(entries) = fs::read_dir(&rustlib) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let backends_dir = entry.path().join("codegen-backends");
+        if let Ok(backends) = fs::read_dir(&backends_dir) {
+            for b in backends.flatten() {
+                if b.file_name()
+                    .to_string_lossy()
+                    .contains("rustc_codegen_cranelift")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_cranelift_backend() -> CraneliftBackend {
+    if std::env::var("CARNAGE_NO_CRANELIFT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return CraneliftBackend::None;
+    }
+    let default_ok = Command::new("rustc")
+        .args(["-Z", "codegen-backend=cranelift", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if default_ok && sysroot_has_cranelift(None) {
+        return CraneliftBackend::DefaultRustc;
+    }
+    let nightly_ok = Command::new("rustc")
+        .args(["+nightly", "-Z", "codegen-backend=cranelift", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if nightly_ok && sysroot_has_cranelift(Some("+nightly")) {
+        return CraneliftBackend::NightlyToolchain;
+    }
+    CraneliftBackend::None
+}
+
+/// Locate the `carnage` binary to use as `RUSTC_WORKSPACE_WRAPPER` for shadow `--cfg test`
+/// builds. Returns `None` under `cargo test` if no sibling `carnage` binary exists.
+fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem == "carnage" {
+            return Some(exe);
+        }
+        if let Some(profile_dir) = exe.parent().and_then(|p| p.parent()) {
+            let candidate = profile_dir.join("carnage");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(bin) = std::env::var_os("CARGO_BIN_EXE_carnage") {
+        let p = PathBuf::from(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Check whether an item at module depth `depth` (0 = crate root, 1 = direct child module, ...)
+/// is addressable from the crate root (`lib.rs`).
+fn is_accessible_from_crate_root(vis: &Visibility, depth: usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    match vis {
+        Visibility::Public(_) => true,
+        Visibility::Restricted(r) => {
+            r.path.is_ident("crate") || (depth == 1 && r.path.is_ident("super"))
+        }
+        Visibility::Inherited => false,
+    }
+}
+
+/// Resolve a qualified function name (`<crate>::<fn>` or `<crate>::<mod>::...::<fn>`) to a
+/// crate-root-addressable Rust path (`crate::...`), verifying it exists in `lib_src` (or an
+/// out-of-line submodule under `src_dir`), is concrete/isolation-eligible, and is visible from
+/// the crate root. Fails closed cleanly when unaddressable or missing.
+fn resolve_patch_fn_item(
+    crate_name: &str,
+    lib_src: &str,
+    src_dir: &Path,
+    qual_fn: &str,
+) -> Result<(String, ItemFn), String> {
+    let rel_path = qual_fn
+        .strip_prefix(&format!("{crate_name}::"))
+        .ok_or_else(|| format!("function {qual_fn} does not belong to crate {crate_name}"))?;
+    let segs: Vec<&str> = rel_path.split("::").collect();
+    if segs.is_empty()
+        || segs
+            .iter()
+            .any(|s| s.is_empty() || syn::parse_str::<syn::Ident>(s).is_err())
+    {
+        return Err(format!(
+            "unaddressable function path for rustc patch: {qual_fn}"
+        ));
+    }
+
+    let file = syn::parse_file(lib_src).map_err(|e| format!("parse {crate_name} lib.rs: {e}"))?;
+    let item_fn = resolve_in_items(&file.items, &segs, 0, src_dir, qual_fn)?;
+    Ok((format!("crate::{}", segs.join("::")), item_fn))
+}
+
+#[cfg(test)]
+fn resolve_patch_fn_path(
+    crate_name: &str,
+    lib_src: &str,
+    src_dir: &Path,
+    qual_fn: &str,
+) -> Result<String, String> {
+    resolve_patch_fn_item(crate_name, lib_src, src_dir, qual_fn).map(|(p, _)| p)
+}
+
+fn resolve_in_items(
+    items: &[Item],
+    segs: &[&str],
+    depth: usize,
+    mod_dir: &Path,
+    qual_fn: &str,
+) -> Result<ItemFn, String> {
+    if segs.len() == 1 {
+        let target = segs[0];
+        for item in items {
+            if let Item::Fn(f) = item
+                && f.sig.ident == target
+            {
+                if !is_accessible_from_crate_root(&f.vis, depth) {
+                    return Err(format!(
+                        "function {qual_fn} is private inside submodule and not addressable from crate root"
+                    ));
+                }
+                check_fn_isolation_eligibility(f)
+                    .map_err(|r| format!("function {qual_fn} is not patch-eligible: {r}"))?;
+                return Ok(f.clone());
+            }
+        }
+        return Err(format!("function {qual_fn} not found for rustc patch"));
+    }
+
+    let mod_name = segs[0];
+    for item in items {
+        if let Item::Mod(m) = item
+            && m.ident == mod_name
+        {
+            if !is_accessible_from_crate_root(&m.vis, depth) {
+                return Err(format!(
+                    "module {mod_name} in {qual_fn} is private and not addressable from crate root"
+                ));
+            }
+            if let Some((_, sub_items)) = &m.content {
+                let next_dir = mod_dir.join(mod_name);
+                return resolve_in_items(sub_items, &segs[1..], depth + 1, &next_dir, qual_fn);
+            }
+            // Out-of-line module (`mod foo;`): inspect `foo.rs` or `foo/mod.rs`.
+            let file_a = mod_dir.join(format!("{mod_name}.rs"));
+            let file_b = mod_dir.join(mod_name).join("mod.rs");
+            let sub_path = if file_a.is_file() {
+                file_a
+            } else if file_b.is_file() {
+                file_b
+            } else {
+                return Err(format!(
+                    "out-of-line module file for {mod_name} in {qual_fn} not found"
+                ));
+            };
+            let sub_src = fs::read_to_string(&sub_path)
+                .map_err(|e| format!("read {}: {e}", sub_path.display()))?;
+            let sub_file = syn::parse_file(&sub_src)
+                .map_err(|e| format!("parse {}: {e}", sub_path.display()))?;
+            let next_dir = mod_dir.join(mod_name);
+            return resolve_in_items(&sub_file.items, &segs[1..], depth + 1, &next_dir, qual_fn);
+        }
+    }
+
+    Err(format!(
+        "module {mod_name} in {qual_fn} not found or not addressable from crate root"
+    ))
+}
+
 /// Warm resident dlopen'd test runner dylib supporting atomic in-place function patching
 /// and call-graph-scoped test execution on darwin_arm64 / Linux.
 pub struct HotRunner {
     handle: *mut libc::c_void,
     patch_handles: Vec<*mut libc::c_void>,
     patch_seq: u64,
-    has_cranelift_backend: bool,
+    cranelift_backend: CraneliftBackend,
     patch_slot: PatchSlotFn,
     run_test: RunTestFn,
     pub patchable_fns: BTreeSet<String>,
@@ -373,12 +583,16 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         // `include_dir!("$CARGO_MANIFEST_DIR/../../third_party/...")` and similar macros resolve.
         symlink_root_assets(&state.root, &shadow_root);
 
-        // Build the hot-runner cdylib, passing `--cfg test` ONLY to workspace member crates via
-        // `RUSTC_WORKSPACE_WRAPPER` (never global `RUSTFLAGS`, so crates.io deps like `hashbrown`
-        // are completely unaffected while workspace `#[cfg(test)]` struct fields/impls compile).
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let run_harness_build = || {
+        // Detect `rustc_codegen_cranelift` before building so harness and patch dylibs always
+        // use the exact same `rustc` toolchain (ABI-compatible). If `+nightly` fails to build
+        // the harness, fall back cleanly to default stable `cargo` with `CraneliftBackend::None`.
+        let mut cranelift_backend = detect_cranelift_backend();
+        let wrapper_exe = resolve_shadow_wrapper_exe();
+        let run_harness_build = |backend: CraneliftBackend| {
             let mut build_cmd = Command::new("cargo");
+            if backend == CraneliftBackend::NightlyToolchain {
+                build_cmd.arg("+nightly");
+            }
             build_cmd.args(["build", "-p", "__brs_harness"]);
             for flag in crate::check::cargo_lock_offline_flags(&state.root) {
                 if flag != "--locked" {
@@ -393,22 +607,38 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             {
                 build_cmd.env("CC", "/usr/bin/clang");
             }
+            if backend != CraneliftBackend::None {
+                build_cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
+            }
             build_cmd
                 .env_remove("CARGO_TARGET_DIR")
                 .env("RUSTC_WRAPPER", "")
-                .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-                .env("RUSTC_WORKSPACE_WRAPPER", &exe)
-                .env("CARNAGE_SHADOW_CFG_TEST", "1")
-                .current_dir(&shadow_root)
-                .output()
+                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+            if let Some(exe) = &wrapper_exe {
+                build_cmd
+                    .env("RUSTC_WORKSPACE_WRAPPER", exe)
+                    .env("CARNAGE_SHADOW_CFG_TEST", "1");
+            } else {
+                build_cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+            }
+            build_cmd.current_dir(&shadow_root).output()
         };
-        let mut out = run_harness_build().map_err(|e| format!("build hot_runner: {e}"))?;
+        let mut out = run_harness_build(cranelift_backend)
+            .map_err(|e| format!("build hot_runner: {e}"))?;
+        if !out.status.success() && cranelift_backend != CraneliftBackend::None {
+            // Cranelift/nightly failed to build the shadow harness: fall back soundly to stable LLVM.
+            let _ = fs::remove_dir_all(shadow_root.join("target"));
+            cranelift_backend = CraneliftBackend::None;
+            out = run_harness_build(CraneliftBackend::None)
+                .map_err(|e| format!("rebuild hot_runner: {e}"))?;
+        }
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
                 // Recover from a stale/interrupted shadow target/debug/deps directory.
                 let _ = fs::remove_dir_all(shadow_root.join("target"));
-                out = run_harness_build().map_err(|e| format!("rebuild hot_runner: {e}"))?;
+                out = run_harness_build(cranelift_backend)
+                    .map_err(|e| format!("rebuild hot_runner: {e}"))?;
             }
         }
         if !out.status.success() {
@@ -458,16 +688,11 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
         let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
 
-        let has_cranelift_backend = Command::new("rustc")
-            .args(["-Z", "codegen-backend=cranelift", "--version"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-
         Ok(Self {
             handle,
             patch_handles: Vec::new(),
             patch_seq: 0,
-            has_cranelift_backend,
+            cranelift_backend,
             patch_slot,
             run_test,
             patchable_fns,
@@ -476,8 +701,9 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     }
 
     /// Path B: Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs) with real
-    /// `rustc` (using `-Z codegen-backend=cranelift` when available) into a tiny single-crate
-    /// patch dylib, `dlopen` it, and return the exact `rustc`-ABI function pointer as `usize`.
+    /// `rustc` (using `-Z codegen-backend=cranelift` when available and ABI-compatible) into a
+    /// tiny single-crate patch dylib, `dlopen` it, and return the exact `rustc`-ABI function
+    /// pointer as `usize`.
     pub fn compile_rustc_patch(
         &mut self,
         state: &WorkspaceState,
@@ -488,7 +714,11 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             .crates
             .get(crate_name)
             .ok_or_else(|| format!("unknown crate {crate_name}"))?;
-        let bare_fn = qual_fn.rsplit("::").next().unwrap_or(qual_fn);
+        let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
+        let lib_src = fs::read_to_string(&cinfo.src_root)
+            .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
+        let (fn_path, item_fn) = resolve_patch_fn_item(crate_name, &lib_src, src_dir, qual_fn)?;
+
         let shadow_root = state.root.join(".brs").join("hot_runner");
         let dst_crate_dir = shadow_root.join("crates").join(crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
@@ -498,17 +728,33 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         let seq = self.patch_seq;
         let sym_name = format!("__brs_patch_addr_{seq}");
 
-        // Write the un-instrumented edited lib.rs plus a tiny C-ABI getter returning the fn ptr.
-        let lib_src = fs::read_to_string(&cinfo.src_root)
-            .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-        let patched_lib = format!(
-            "{lib_src}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {bare_fn} as usize\n}}\n"
-        );
+        // Match the exact ABI expected by `transform_crate_lib`:
+        // - Scalar functions use `extern "C" fn` slots -> emit an `extern "C"` forwarding shim.
+        // - Non-scalar functions use native `extern "Rust" fn` slots -> export fn pointer directly.
+        let getter_block = if let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&item_fn) {
+            let shim_name = format!("__brs_patch_c_shim_{seq}");
+            let params_decl: Vec<String> = param_names
+                .iter()
+                .zip(param_types.iter())
+                .map(|(n, t)| format!("{n}: {t}"))
+                .collect();
+            let call_args = param_names.join(", ");
+            format!(
+                "extern \"C\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as usize\n}}",
+                params_decl.join(", ")
+            )
+        } else {
+            format!(
+                "#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as usize\n}}"
+            )
+        };
+
+        // Write the un-instrumented edited lib.rs plus the ABI-matched getter returning the fn ptr.
+        let patched_lib = format!("{lib_src}\n\n{getter_block}\n");
         fs::write(dst_src_dir.join("lib.rs"), patched_lib)
             .map_err(|e| format!("write patch lib.rs: {e}"))?;
 
         // Copy any sibling .rs files so multi-file crates stay in sync.
-        let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
         for rs in &cinfo.rs_files {
             if rs != &cinfo.src_root
                 && let Ok(rel) = rs.strip_prefix(src_dir)
@@ -549,32 +795,45 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
                 .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
         }
 
-        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let mut cmd = Command::new("cargo");
-        cmd.args(["build", "-p", "__brs_patch"]);
-        for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-            if flag != "--locked" {
-                cmd.arg(flag);
+        let wrapper_exe = resolve_shadow_wrapper_exe();
+        let run_patch_build = |use_cranelift: bool| {
+            let mut cmd = Command::new("cargo");
+            if self.cranelift_backend == CraneliftBackend::NightlyToolchain {
+                cmd.arg("+nightly");
             }
-        }
-        if cfg!(target_os = "macos")
-            && std::env::var_os("CC").is_none()
-            && Path::new("/usr/bin/clang").exists()
-        {
-            cmd.env("CC", "/usr/bin/clang");
-        }
-        if self.has_cranelift_backend {
-            cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
-        }
-        let out = cmd
-            .env_remove("CARGO_TARGET_DIR")
-            .env("RUSTC_WRAPPER", "")
-            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-            .env("RUSTC_WORKSPACE_WRAPPER", &exe)
-            .env("CARNAGE_SHADOW_CFG_TEST", "1")
-            .current_dir(&shadow_root)
-            .output()
+            cmd.args(["build", "-p", "__brs_patch"]);
+            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
+                if flag != "--locked" {
+                    cmd.arg(flag);
+                }
+            }
+            if cfg!(target_os = "macos")
+                && std::env::var_os("CC").is_none()
+                && Path::new("/usr/bin/clang").exists()
+            {
+                cmd.env("CC", "/usr/bin/clang");
+            }
+            if use_cranelift && self.cranelift_backend != CraneliftBackend::None {
+                cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
+            }
+            cmd.env_remove("CARGO_TARGET_DIR")
+                .env("RUSTC_WRAPPER", "")
+                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+            if let Some(exe) = &wrapper_exe {
+                cmd.env("RUSTC_WORKSPACE_WRAPPER", exe)
+                    .env("CARNAGE_SHADOW_CFG_TEST", "1");
+            } else {
+                cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+            }
+            cmd.current_dir(&shadow_root).output()
+        };
+
+        let mut out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)
             .map_err(|e| format!("build __brs_patch: {e}"))?;
+        if !out.status.success() && self.cranelift_backend != CraneliftBackend::None {
+            // Fall back cleanly to default LLVM codegen on the same toolchain if Cranelift rejects the crate.
+            out = run_patch_build(false).map_err(|e| format!("rebuild __brs_patch: {e}"))?;
+        }
         if !out.status.success() {
             return Err(format!(
                 "__brs_patch build failed:\n{}",
@@ -1144,5 +1403,156 @@ mod tests_b {
         assert!(out.contains("pub mod __brs_tests_1"));
         assert!(tests.contains("label::tests_a::t1"));
         assert!(tests.contains("label::tests_b::t2"));
+    }
+
+    #[test]
+    fn resolve_patch_fn_path_supports_submodules_and_fails_closed_on_private() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_resolve_patch_path_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("ext.rs"),
+            "pub fn parse_len(s: &str) -> usize { s.len() }\nfn hidden_ext() -> usize { 0 }\n",
+        )
+        .unwrap();
+
+        let lib_src = r#"
+fn root_fn(s: &str) -> usize { s.len() }
+mod sub {
+    pub fn public_sub(s: &str) -> usize { s.len() }
+    pub(crate) fn crate_sub(s: &str) -> usize { s.len() }
+    pub(super) fn super_sub(s: &str) -> usize { s.len() }
+    fn private_sub(s: &str) -> usize { s.len() }
+    pub mod nested {
+        pub fn deep_pub(s: &str) -> usize { s.len() }
+    }
+    mod private_nested {
+        pub fn unreachable(s: &str) -> usize { s.len() }
+    }
+}
+mod ext;
+"#;
+
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::root_fn").unwrap(),
+            "crate::root_fn"
+        );
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::public_sub").unwrap(),
+            "crate::sub::public_sub"
+        );
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::crate_sub").unwrap(),
+            "crate::sub::crate_sub"
+        );
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::super_sub").unwrap(),
+            "crate::sub::super_sub"
+        );
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::nested::deep_pub").unwrap(),
+            "crate::sub::nested::deep_pub"
+        );
+        assert_eq!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::ext::parse_len").unwrap(),
+            "crate::ext::parse_len"
+        );
+
+        // Private submodule fns, private intermediate mods, and wrong-crate paths must fail closed.
+        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::private_sub").is_err());
+        assert!(
+            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::private_nested::unreachable")
+                .is_err()
+        );
+        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::ext::hidden_ext").is_err());
+        assert!(resolve_patch_fn_path("demo", lib_src, &base, "other::root_fn").is_err());
+        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::missing").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compile_rustc_patch_compiles_str_fn_and_submodule_fn_into_callable_pointers() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_rustc_patch_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let crate_src = base.join("crates/patch_demo/src");
+        fs::create_dir_all(&crate_src).unwrap();
+
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/patch_demo\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("crates/patch_demo/Cargo.toml"),
+            "[package]\nname = \"patch_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let initial_lib = r#"
+pub fn count_chars(s: &str) -> usize {
+    s.len()
+}
+
+pub mod sub {
+    pub fn trimmed_len(s: &str) -> usize {
+        s.trim().len()
+    }
+    fn private_helper(s: &str) -> usize {
+        s.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_count() {
+        assert_eq!(count_chars("hello"), 5);
+    }
+}
+"#;
+        fs::write(crate_src.join("lib.rs"), initial_lib).unwrap();
+
+        let state = WorkspaceState::discover(&base).unwrap();
+        let mut hr = HotRunner::build_and_load(&state).unwrap();
+        assert!(hr.patchable_fns.contains("patch_demo::count_chars"));
+        assert!(hr.run_test("patch_demo::tests::check_count").unwrap());
+
+        // Edit root `&str -> usize` body and hot-patch via `compile_rustc_patch`.
+        let edited_lib = initial_lib.replace("s.len()", "s.len() + 10");
+        fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
+
+        let ptr = hr
+            .compile_rustc_patch(&state, "patch_demo", "patch_demo::count_chars")
+            .unwrap();
+        assert_ne!(ptr, 0);
+        let patched_fn: fn(&str) -> usize = unsafe { std::mem::transmute(ptr) };
+        assert_eq!(patched_fn("hello"), 15);
+
+        // Patching the live slot makes the warm test observe the new implementation immediately.
+        hr.patch("patch_demo::count_chars", ptr).unwrap();
+        assert!(!hr.run_test("patch_demo::tests::check_count").unwrap());
+
+        // Also verify concrete function inside a submodule compiles and returns a callable pointer.
+        let sub_ptr = hr
+            .compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::trimmed_len")
+            .unwrap();
+        assert_ne!(sub_ptr, 0);
+        let sub_fn: fn(&str) -> usize = unsafe { std::mem::transmute(sub_ptr) };
+        assert_eq!(sub_fn("  hi  "), 2);
+
+        // Private submodule function must fail closed cleanly.
+        assert!(
+            hr.compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::private_helper")
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
