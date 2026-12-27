@@ -18,6 +18,8 @@ Every Blood runtime feature tested in the 12 official examples maps directly ont
 | **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | ~0.3 us (L1 compute) | [shrinking.rs](../../examples/src/shrinking.rs) |
 | **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | ~1–3 ns (registers) | [concurrency.rs](../../examples/src/concurrency.rs) |
 
+**Why Blood's `test_run` VM is slow (and why it exists):** `blood test` runs tests on a bytecode VM (`--engine vm`), not native `--release` machine code. Blood uses a VM to skip LLVM codegen and native linking during `blood test` and to support deterministic `--replay` and effect-handler interception. The trade-off is high interpretation overhead (**44.15 ms** for Vault shrinking and **286.29 ms** for 4 concurrency tests), so the native SIMD (`0.592 ms`) and SoA (`0.701 ms`) rows are the apples-to-apples `--release` comparisons.
+
 **What Blood does differently:** Blood bakes these patterns into the language (`@derive(Copy, std.SoA)` with single-allocation columns, algebraic effects for automatic sans-IO testing, built-in shrinking, and refinement types) so you fall into them by default. Rust reaches the same hardware floor, and you can enforce ~90% of the same defaults with workspace lints and crates:
 
 - **Automatic sans-IO:** Put core logic in a `#![no_std]` crate or ban `std::fs`, `std::net`, and `std::time::SystemTime` in `clippy.toml` (`disallowed-types` / `disallowed-methods`). Functions that need I/O must take a trait, making deterministic tests the default.
