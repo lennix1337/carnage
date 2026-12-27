@@ -32,13 +32,7 @@ Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it
 ```bash
 cargo install --git https://github.com/stefanpenner/carnage carnage
 
-# Or from a local clone:
-git clone git@github.com:stefanpenner/carnage.git
-cd carnage
-cargo install --path crates/carnage
-
-carnage daemon -w /path/to/workspace &  # start resident worker (required for test)
-carnage check  -w /path/to/workspace    # fast function-body check
-carnage test   -w /path/to/workspace    # hot-patched, scoped tests
-cargo bench -p blood-examples           # divan release runtime benchmarks
+carnage check   -w /path/to/workspace          # fast function-body check
+carnage test    -w /path/to/workspace          # hot-patched, scoped tests (auto-starts daemon)
+carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten velocity + sans-IO
 ```

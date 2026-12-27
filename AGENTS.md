@@ -10,16 +10,11 @@ RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
   cargo +nightly install --path crates/carnage-driver
 ```
 
-## Inner Loop
+## Inner Loop (3 Commands)
 ```bash
-carnage init    -w <ws>         # drop clippy.toml + .cargo/config.toml + CARNAGE.md
-carnage analyze -w <ws> [--json] # rank velocity (.rmeta leaks) + sans-IO hotspots
-carnage ratchet -w <ws> [--update] # lock & progressively tighten .carnage/ratchet.json in CI
-carnage daemon -w <ws> &        # start resident worker
-carnage check  -w <ws>          # fast concrete-body check (never touches target/ on hit)
-carnage test   -w <ws>          # Cranelift hot-patched, call-graph-scoped tests
-carnage status -w <ws>          # inspect daemon, driver, cache, RSS
-carnage stop   -w <ws>          # stop resident worker
+carnage check   -w <ws>          # fast concrete-body check (never touches target/ on hit)
+carnage test    -w <ws>          # hot-patched, scoped tests (auto-starts daemon)
+carnage ratchet -w <ws> [--init] # rank hotspots + lock/tighten .carnage/ratchet.json in CI
 ```
 
 ## Verify This Repo

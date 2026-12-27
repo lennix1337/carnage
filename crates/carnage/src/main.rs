@@ -18,20 +18,37 @@ use std::process::{Command, ExitCode};
 use daemon::{DaemonRequest, DaemonResponse};
 
 fn print_usage() {
-    eprintln!("carnage — sub-second body-only Rust check and test loop");
+    eprintln!("carnage — sub-second Rust check, hot-patched test, and velocity ratchet");
     eprintln!();
-    eprintln!("Usage: carnage <command> [--workspace <dir>] [--json] [--force]");
+    eprintln!("Usage: carnage <command> [-w <dir>] [--json]");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  check    Check edited concrete bodies (uses warm daemon or standalone gate)");
-    eprintln!("  test     Run hot-patched Cranelift + call-graph-scoped tests via daemon");
-    eprintln!("  init     Install clippy.toml, .cargo/config.toml, and CARNAGE.md into a workspace");
-    eprintln!("  analyze  Rank velocity (.rmeta leaks) and correctness (sans-IO) refactoring hotspots");
-    eprintln!("  ratchet  Enforce & progressively tighten .carnage/ratchet.json in CI");
-    eprintln!("  daemon   Start the resident worker for a workspace");
-    eprintln!("  status   Show daemon and workspace cache status");
-    eprintln!("  stop     Shut down the resident worker");
-    eprintln!("  doctor   Check rustc, carnage-driver, and workspace readiness");
+    eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
+    eprintln!("  test     Hot-patched, call-graph-scoped tests (auto-starts daemon)");
+    eprintln!("  ratchet  Rank hotspots, lock/tighten .carnage/ratchet.json (--init drops clippy.toml)");
+}
+
+fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
+    if daemon::send_request(ws_dir, &DaemonRequest::Status).is_ok() {
+        return Ok(());
+    }
+    let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let _child = Command::new(exe)
+        .arg("daemon")
+        .arg("-w")
+        .arg(ws_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn daemon: {e}"))?;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if daemon::send_request(ws_dir, &DaemonRequest::Status).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("daemon did not become ready within 2s".to_string())
 }
 
 fn main() -> ExitCode {
@@ -52,6 +69,7 @@ fn main() -> ExitCode {
     let mut ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut json_out = false;
     let mut force = false;
+    let mut do_init = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -73,6 +91,10 @@ fn main() -> ExitCode {
                 force = true;
                 i += 1;
             }
+            "--init" => {
+                do_init = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -85,7 +107,14 @@ fn main() -> ExitCode {
     }
 
     match cmd {
-        "ratchet" => match analyze::run_ratchet(&ws_dir, force) {
+        "ratchet" => {
+            if do_init {
+                if let Err(e) = init::run_init(&ws_dir, force) {
+                    eprintln!("carnage ratchet --init error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            match analyze::run_ratchet(&ws_dir, force) {
             Ok(res) => {
                 if json_out {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -124,7 +153,8 @@ fn main() -> ExitCode {
                 eprintln!("carnage ratchet error: {e}");
                 ExitCode::from(1)
             }
-        },
+        }
+        }
         "analyze" => match analyze::run_analyze(&ws_dir) {
             Ok(report) => {
                 if json_out {
@@ -274,7 +304,12 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "test" => match daemon::send_request(&ws_dir, &DaemonRequest::Test) {
+        "test" => {
+            if let Err(e) = ensure_daemon(&ws_dir) {
+                eprintln!("carnage test error: {e}");
+                return ExitCode::from(1);
+            }
+            match daemon::send_request(&ws_dir, &DaemonRequest::Test) {
             Ok(DaemonResponse::Test(report)) => {
                 if json_out {
                     println!("{}", serde_json::to_string(&report).unwrap());
@@ -316,7 +351,8 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
             _ => ExitCode::from(1),
-        },
+        }
+        }
         "status" => {
             if let Ok(DaemonResponse::Status(st)) =
                 daemon::send_request(&ws_dir, &DaemonRequest::Status)
