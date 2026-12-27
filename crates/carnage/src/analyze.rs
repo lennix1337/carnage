@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use syn::{Item, ItemFn};
 
 use crate::gate::check_sig_and_body_eligibility;
@@ -132,6 +132,102 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RatchetBaseline {
+    pub velocity_hotspots: usize,
+    pub max_velocity_score: usize,
+    pub sans_io_hotspots: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RatchetResult {
+    pub ok: bool,
+    pub tightened: bool,
+    pub baseline: RatchetBaseline,
+    pub current: RatchetBaseline,
+    pub regressions: Vec<String>,
+}
+
+impl RatchetBaseline {
+    pub fn from_report(r: &AnalyzeReport) -> Self {
+        Self {
+            velocity_hotspots: r.velocity_hotspots.len(),
+            max_velocity_score: r
+                .velocity_hotspots
+                .iter()
+                .map(|h| h.score)
+                .max()
+                .unwrap_or(0),
+            sans_io_hotspots: r.sans_io_hotspots.len(),
+        }
+    }
+}
+
+pub fn evaluate_ratchet(baseline: &RatchetBaseline, current: &RatchetBaseline) -> RatchetResult {
+    let mut regressions = Vec::new();
+    if current.velocity_hotspots > baseline.velocity_hotspots {
+        regressions.push(format!(
+            "velocity_hotspots regressed: {} -> {}",
+            baseline.velocity_hotspots, current.velocity_hotspots
+        ));
+    }
+    if current.max_velocity_score > baseline.max_velocity_score {
+        regressions.push(format!(
+            "max_velocity_score regressed: {} -> {}",
+            baseline.max_velocity_score, current.max_velocity_score
+        ));
+    }
+    if current.sans_io_hotspots > baseline.sans_io_hotspots {
+        regressions.push(format!(
+            "sans_io_hotspots regressed: {} -> {}",
+            baseline.sans_io_hotspots, current.sans_io_hotspots
+        ));
+    }
+    let ok = regressions.is_empty();
+    let tightened = ok
+        && (current.velocity_hotspots < baseline.velocity_hotspots
+            || current.max_velocity_score < baseline.max_velocity_score
+            || current.sans_io_hotspots < baseline.sans_io_hotspots);
+    RatchetResult {
+        ok,
+        tightened,
+        baseline: baseline.clone(),
+        current: current.clone(),
+        regressions,
+    }
+}
+
+pub fn run_ratchet(workspace: &Path, update: bool) -> Result<RatchetResult, String> {
+    let report = run_analyze(workspace)?;
+    let current = RatchetBaseline::from_report(&report);
+    let path = workspace.join(".carnage").join("ratchet.json");
+
+    if update || !path.exists() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create .carnage: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+        fs::write(&path, format!("{json}\n")).map_err(|e| format!("write ratchet: {e}"))?;
+        return Ok(RatchetResult {
+            ok: true,
+            tightened: false,
+            baseline: current.clone(),
+            current,
+            regressions: Vec::new(),
+        });
+    }
+
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read ratchet: {e}"))?;
+    let baseline: RatchetBaseline =
+        serde_json::from_str(&raw).map_err(|e| format!("parse ratchet: {e}"))?;
+    let res = evaluate_ratchet(&baseline, &current);
+    if res.tightened {
+        let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
+        fs::write(&path, format!("{json}\n")).map_err(|e| format!("tighten ratchet: {e}"))?;
+    }
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +243,32 @@ mod tests {
         let report = run_analyze(&ws).unwrap();
         assert_eq!(report.workspace_crates, 6);
         assert!(report.isolated_fns >= 2);
+    }
+
+    #[test]
+    fn ratchet_blocks_regressions_and_tightens_on_improvement() {
+        let base = RatchetBaseline {
+            velocity_hotspots: 5,
+            max_velocity_score: 40,
+            sans_io_hotspots: 3,
+        };
+        let same = evaluate_ratchet(&base, &base);
+        assert!(same.ok && !same.tightened);
+
+        let worse = RatchetBaseline {
+            velocity_hotspots: 6,
+            max_velocity_score: 40,
+            sans_io_hotspots: 4,
+        };
+        let reg = evaluate_ratchet(&base, &worse);
+        assert!(!reg.ok && reg.regressions.len() == 2);
+
+        let better = RatchetBaseline {
+            velocity_hotspots: 4,
+            max_velocity_score: 30,
+            sans_io_hotspots: 3,
+        };
+        let imp = evaluate_ratchet(&base, &better);
+        assert!(imp.ok && imp.tightened);
     }
 }

@@ -14,6 +14,7 @@ RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
 ```bash
 carnage init    -w <ws>         # drop clippy.toml + .cargo/config.toml + CARNAGE.md
 carnage analyze -w <ws> [--json] # rank velocity (.rmeta leaks) + sans-IO hotspots
+carnage ratchet -w <ws> [--update] # lock & progressively tighten .carnage/ratchet.json in CI
 carnage daemon -w <ws> &        # start resident worker
 carnage check  -w <ws>          # fast concrete-body check (never touches target/ on hit)
 carnage test   -w <ws>          # Cranelift hot-patched, call-graph-scoped tests
@@ -23,7 +24,7 @@ carnage stop   -w <ws>          # stop resident worker
 
 ## Verify This Repo
 ```bash
-cargo test --workspace                                      # 55 unit tests
+cargo test --workspace                                      # 56 unit tests
 cargo run --release --bin bench -- all                      # check + test + fault injection
 cargo bench -p blood-examples --bench release_runtime       # SIMD + SoA divan benches
 cargo bench -p blood-examples --bench deterministic_testing # test-VM parity divan benches

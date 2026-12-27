@@ -27,6 +27,7 @@ fn print_usage() {
     eprintln!("  test     Run hot-patched Cranelift + call-graph-scoped tests via daemon");
     eprintln!("  init     Install clippy.toml, .cargo/config.toml, and CARNAGE.md into a workspace");
     eprintln!("  analyze  Rank velocity (.rmeta leaks) and correctness (sans-IO) refactoring hotspots");
+    eprintln!("  ratchet  Enforce & progressively tighten .carnage/ratchet.json in CI");
     eprintln!("  daemon   Start the resident worker for a workspace");
     eprintln!("  status   Show daemon and workspace cache status");
     eprintln!("  stop     Shut down the resident worker");
@@ -68,7 +69,7 @@ fn main() -> ExitCode {
                 json_out = true;
                 i += 1;
             }
-            "--force" => {
+            "--force" | "--update" => {
                 force = true;
                 i += 1;
             }
@@ -84,6 +85,46 @@ fn main() -> ExitCode {
     }
 
     match cmd {
+        "ratchet" => match analyze::run_ratchet(&ws_dir, force) {
+            Ok(res) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else if res.ok {
+                    if res.tightened {
+                        println!(
+                            "carnage ratchet: TIGHTENED (velocity {}->{}, max_score {}->{}, sans_io {}->{})",
+                            res.baseline.velocity_hotspots,
+                            res.current.velocity_hotspots,
+                            res.baseline.max_velocity_score,
+                            res.current.max_velocity_score,
+                            res.baseline.sans_io_hotspots,
+                            res.current.sans_io_hotspots
+                        );
+                    } else {
+                        println!(
+                            "carnage ratchet: OK (velocity={}, max_score={}, sans_io={})",
+                            res.current.velocity_hotspots,
+                            res.current.max_velocity_score,
+                            res.current.sans_io_hotspots
+                        );
+                    }
+                } else {
+                    eprintln!("carnage ratchet: REGRESSION");
+                    for r in &res.regressions {
+                        eprintln!("  - {r}");
+                    }
+                }
+                if res.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("carnage ratchet error: {e}");
+                ExitCode::from(1)
+            }
+        },
         "analyze" => match analyze::run_analyze(&ws_dir) {
             Ok(report) => {
                 if json_out {
