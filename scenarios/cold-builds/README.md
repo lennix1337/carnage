@@ -60,3 +60,21 @@ rustc --edition 2021 --crate-type bin scenarios/cold-builds/bench.rs -o /tmp/ben
 ```
 
 Each iteration creates a fresh temporary `--target-dir`, runs `cargo check` and `cargo test`, records wall time, and deletes the temporary directory so every run is a true cold build.
+
+## Fast Dev Linking (Cargo & Bazel)
+
+Pair `lld`/`mold` with dynamic linking in dev so relinking stays sub-second:
+
+- **Cargo (`.cargo/config.toml`):**
+  ```toml
+  [target.aarch64-apple-darwin]
+  rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "prefer-dynamic"]
+  ```
+  *(Or wrap heavy dev-only dependencies in a `crate-type = ["dylib"]` crate, like Bevy's `dynamic_linking` feature.)*
+
+- **Bazel (`.bazelrc` with `rules_rust`):**
+  ```bash
+  build --compilation_mode=fastbuild
+  build:dev-dynamic --dynamic_mode=fully
+  build:dev-dynamic --@rules_rust//rust/settings:experimental_use_cc_common_link=true
+  ```
