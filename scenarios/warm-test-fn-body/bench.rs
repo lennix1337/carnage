@@ -60,15 +60,15 @@ fn find_repo_root() -> Result<PathBuf, String> {
 }
 
 fn find_brs(root: &Path) -> PathBuf {
-    let release = root.join("target/release/brs");
+    let release = root.join("target/release/carnage");
     if release.exists() {
         return release;
     }
-    let debug = root.join("target/debug/brs");
+    let debug = root.join("target/debug/carnage");
     if debug.exists() {
         return debug;
     }
-    PathBuf::from("brs")
+    PathBuf::from("carnage")
 }
 
 fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {
@@ -91,7 +91,7 @@ fn run_bench(n: usize) -> Result<(), String> {
         path: target.clone(),
         original: orig.clone(),
     };
-    let brs = find_brs(&root);
+    let carnage = find_brs(&root);
     let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test
@@ -115,8 +115,8 @@ fn run_bench(n: usize) -> Result<(), String> {
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs test
-    time_cmd(Command::new(&brs).arg("test").arg("-w").arg(&ws))?;
+    // Warmup carnage test
+    time_cmd(Command::new(&carnage).arg("test").arg("-w").arg(&ws))?;
 
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
@@ -124,20 +124,20 @@ fn run_bench(n: usize) -> Result<(), String> {
         let mutated = must_replace(&orig, needle, &rep)?;
         fs::write(&target, &mutated).map_err(|e| e.to_string())?;
         brs_times.push(time_cmd(
-            Command::new(&brs).arg("test").arg("-w").arg(&ws),
+            Command::new(&carnage).arg("test").arg("-w").arg(&ws),
         )?);
     }
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll fault injection: break compute_score_inner and assert brs test fails.
+    // Anti-troll fault injection: break compute_score_inner and assert carnage test fails.
     let broken = must_replace(&orig, needle, "base.wrapping_add(999)")?;
     fs::write(&target, &broken).map_err(|e| e.to_string())?;
-    let (broken_ok, _) = run_status(Command::new(&brs).arg("test").arg("-w").arg(&ws))?;
+    let (broken_ok, _) = run_status(Command::new(&carnage).arg("test").arg("-w").arg(&ws))?;
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
         return Err(
-            "SOUNDNESS FAILURE: brs test passed with a broken body (edit was not executed)!"
+            "SOUNDNESS FAILURE: carnage test passed with a broken body (edit was not executed)!"
                 .to_string(),
         );
     }
@@ -150,7 +150,7 @@ fn run_bench(n: usize) -> Result<(), String> {
     println!("Warm 1-line fn body test (fixtures/bench-ws, 6 crates, 11 tests, n={n}):");
     println!("  cargo test : {:7.2} ms (p50)  {:7.2} ms (p95)", cargo_p50, cargo_p95);
     println!(
-        "  brs test   : {:7.2} ms (p50)  {:7.2} ms (p95)  [{:.2}x]",
+        "  carnage test   : {:7.2} ms (p50)  {:7.2} ms (p95)  [{:.2}x]",
         brs_p50,
         brs_p95,
         cargo_p50 / brs_p50
@@ -159,7 +159,7 @@ fn run_bench(n: usize) -> Result<(), String> {
 
     if brs_p50 >= cargo_p50 {
         return Err(format!(
-            "SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"
+            "SPEEDUP FAILURE: carnage ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"
         ));
     }
     Ok(())

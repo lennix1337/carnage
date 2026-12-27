@@ -11,4 +11,4 @@ Warm 1-line `fn` body edit inside `tokio/src/util/rand.rs` (all features, 6 down
 cargo run --release --bin oss_bench -- tokio
 ```
 
-Runs `cargo check --workspace` vs `brs check`, injects a real type error to verify `brs` rejects it, and asserts `brs` is faster.
+Runs `cargo check --workspace` vs `carnage check`, injects a real type error to verify `carnage` rejects it, and asserts `carnage` is faster.

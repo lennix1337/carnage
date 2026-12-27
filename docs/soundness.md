@@ -16,8 +16,8 @@ mtime + len scan (skips unchanged files in < 1 ms)
  │    macro_rules!, nested impl / pub item) ─────────▶ Full cargo fallback
  └─ Only eligible private fn or inherent method body changed:
      ├─ Real rustc typeck + mir_borrowck fails? ─────▶ Exact rustc error (exit 1)
-     ├─ `brs check` ─────────────────────────────────▶ Done (0 downstream rmeta touched)
-     └─ `brs test`:
+     ├─ `carnage check` ─────────────────────────────────▶ Done (0 downstream rmeta touched)
+     └─ `carnage test`:
          ├─ Cranelift-eligible body ─────────────────▶ JIT + atomic patch + scoped tests
          └─ Unsupported body construct ──────────────▶ Full cargo test fallback
 ```
@@ -54,6 +54,6 @@ Every failure class below is mechanically tested in unit tests (`cargo test --wo
 
 ## 4. Current PoC Limits & Next Frontier
 
-- **Nightly ABI for `brs-driver`**: `brs-driver` links against nightly `rustc_private`, so it activates automatically only when the workspace uses the matching nightly toolchain. On stable workspaces, `brs daemon` transparently falls back to isolated `rustc --emit=metadata`.
+- **Nightly ABI for `brs-driver`**: `brs-driver` links against nightly `rustc_private`, so it activates automatically only when the workspace uses the matching nightly toolchain. On stable workspaces, `carnage daemon` transparently falls back to isolated `rustc --emit=metadata`.
 - **T3 Cranelift lowering scope**: `cranelift_cache.rs` currently lowers `(i64, ...) -> i64` bodies directly to AArch64 and falls back to `cargo test` for richer signatures. Routing `tcx.optimized_mir(def_id)` straight into `rustc_codegen_cranelift` will generalize hot-patching to arbitrary Rust types.
 - **Call-graph precision**: `callgraph.rs` currently resolves call edges from `syn` ASTs (including macro token trees like `assert_eq!`). Upgrading to `tcx` `DefId` edges will handle trait-object and function-pointer dispatch without conservative over-selection.

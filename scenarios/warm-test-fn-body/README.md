@@ -15,7 +15,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 | `cargo test --workspace` (Rust 1.101.0) | 1,321.12 ms | 1,338.48 ms | +3,130 KB | 1.0x | [bench.rs](./bench.rs) |
 | `cargo test --workspace --lib` (Rust 1.101.0) | 1,006.17 ms | 1,039.89 ms | +2,999 KB | 1.3x | [bench.rs](./bench.rs) |
 | Blood 0.0.24 (`executed=8 cached=3`) | 202.09 ms | 1,824.52 ms | n/a | 6.5x | [benchmarks.md](../../docs/benchmarks.md) |
-| **`brs test`** (daemon + Cranelift hot-patch) | **48.02 ms** | **50.40 ms** | **0 KB** | **27.5x** | [bench.rs](./bench.rs) |
+| **`carnage test`** (daemon + Cranelift hot-patch) | **48.02 ms** | **50.40 ms** | **0 KB** | **27.5x** | [bench.rs](./bench.rs) |
 
 Here's how,
 
@@ -54,8 +54,8 @@ Here's how,
 *Prior art: [Blood](https://blood-lang.org/) (`query-v2` dependency-tracked test caching), [Bazel test caching](https://bazel.build/docs/user-manual#test-caching) (target-level, not function-level), and [cargo-nextest](https://nexte.st/) (faster test runner, still compiles and links every affected test binary).*
 
 ### How the Final Binary Still Gets Your Edit
-**Build and release:** `brs test` never mutates Cargo's `target/`. Because `target/` still sees the edited `.rs` file as newer than its compiled artifacts, the next `cargo build`, `cargo run`, or `cargo test` always recompiles and links the new body into the final binary.  
-**Soundness check:** [bench.rs](./bench.rs) injects a real logic bug (`base.wrapping_add(999)`) into `bench-core::compute_score_inner` and asserts that `brs test` fails loudly, proving the hot-patched body actually executed.
+**Build and release:** `carnage test` never mutates Cargo's `target/`. Because `target/` still sees the edited `.rs` file as newer than its compiled artifacts, the next `cargo build`, `cargo run`, or `cargo test` always recompiles and links the new body into the final binary.  
+**Soundness check:** [bench.rs](./bench.rs) injects a real logic bug (`base.wrapping_add(999)`) into `bench-core::compute_score_inner` and asserts that `carnage test` fails loudly, proving the hot-patched body actually executed.
 
 ---
 
@@ -71,4 +71,4 @@ Measured on Apple M5 Ultra (`fixtures/bench-ws`, 1-line edit to `bench-core::com
 | Atomic slot patch | 1.3 us | <0.1% | `AtomicUsize::store` into warm `dlopen` runner (0 linker/codesign calls) |
 | Call-graph-scoped tests | 33 us | <0.1% | 8 impacted tests across 6 crates, 3 unrelated tests skipped |
 | CLI spawn + Unix socket IPC | ~4.0 ms | 8.3% | Newline-delimited JSON over `/tmp/brs-<hash>.sock` |
-| **Total (`brs test`)** | **48.02 ms** | **100%** | **27.5x** faster than `cargo test`, **4.21x** faster p50 (**36x** p95) than Blood 0.0.24 |
+| **Total (`carnage test`)** | **48.02 ms** | **100%** | **27.5x** faster than `cargo test`, **4.21x** faster p50 (**36x** p95) than Blood 0.0.24 |

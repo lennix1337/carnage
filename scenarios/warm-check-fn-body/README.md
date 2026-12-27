@@ -18,9 +18,9 @@ Spoiler: Cargo does none of that.
 
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence.
 
-This looked doable in Rust, so we built **[brs](../../crates/brs/)**. It did not just work: it beat Blood too.
+This looked doable in Rust, so we built **[carnage](../../crates/brs/)**. It did not just work: it beat Blood too.
 
-| Warm edit | Rust 1.101.0 | Blood 0.0.24 | `brs` | Bench |
+| Warm edit | Rust 1.101.0 | Blood 0.0.24 | `carnage` | Bench |
 |---|---:|---:|---:|---|
 | **Check** | 127.82 ms | 28.52 ms | **15.37 ms** | [bench.rs](../../examples/src/bin/bench.rs) |
 | **Test** | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench.rs](../../examples/src/bin/bench.rs) |
@@ -71,7 +71,7 @@ Here's how,
 **Waste:** Even with all five slices cut, spawning a fresh `rustc` process and re-reading upstream `.rmeta` from disk still costs **~25–35 ms** per edit.  
 **Fix:** Keep `rustc_driver` and stubbed sibling files resident in RAM across edits ([brs-driver](../../crates/brs-driver/src/main.rs)).  
 **Why it is safe:** Each check runs a fresh `rustc` `typeck` and `mir_borrowck` on the edited body and never mutates Cargo's `target/`.  
-**Impact:** Drops warm `check` from **~48 ms** (stable `brs check`) down to **12–15 ms** (nightly `brs-driver`, **~70%** further reduction).
+**Impact:** Drops warm `check` from **~48 ms** (stable `carnage check`) down to **12–15 ms** (nightly `brs-driver`, **~70%** further reduction).
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 

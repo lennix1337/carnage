@@ -1,5 +1,5 @@
 //! Standalone std Rust benchmark for a 1-line signature/trait edit in `fixtures/bench-ws`.
-//! Measures `cargo check --workspace` vs `brs check` (honest fallback) and verifies
+//! Measures `cargo check --workspace` vs `carnage check` (honest fallback) and verifies
 //! cross-crate fault injection when a downstream caller breaks.
 //!
 //! Compile and run from repo root:
@@ -60,15 +60,15 @@ fn find_repo_root() -> Result<PathBuf, String> {
 }
 
 fn find_brs(repo_root: &Path) -> PathBuf {
-    let release = repo_root.join("target/release/brs");
+    let release = repo_root.join("target/release/carnage");
     if release.exists() {
         return release;
     }
-    let debug = repo_root.join("target/debug/brs");
+    let debug = repo_root.join("target/debug/carnage");
     if debug.exists() {
         return debug;
     }
-    PathBuf::from("brs")
+    PathBuf::from("carnage")
 }
 
 fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {
@@ -124,7 +124,7 @@ fn run() -> Result<(), String> {
     let repo_root = find_repo_root()?;
     let ws = repo_root.join("fixtures/bench-ws");
     let target = ws.join("crates/bench-core/src/lib.rs");
-    let brs = find_brs(&repo_root);
+    let carnage = find_brs(&repo_root);
 
     let guard = RestoreGuard::new(target.clone())?;
     let orig = String::from_utf8(guard.original.clone())
@@ -166,21 +166,21 @@ fn run() -> Result<(), String> {
     guard.restore()?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs state on the clean workspace before timing fallback edits.
+    // Warmup carnage state on the clean workspace before timing fallback edits.
     let brs_warm = run_capture(
-        Command::new(&brs)
+        Command::new(&carnage)
             .args(["check", "--workspace"])
             .arg(&ws)
             .arg("--json"),
     )?;
     if !brs_warm.ok {
         return Err(format!(
-            "warmup brs check failed:\n{}\n{}",
+            "warmup carnage check failed:\n{}\n{}",
             brs_warm.stdout, brs_warm.stderr
         ));
     }
 
-    // 2. Measure `brs check` on the same 1-line trait signature edits (must fall back honestly).
+    // 2. Measure `carnage check` on the same 1-line trait signature edits (must fall back honestly).
     let mut brs_times = Vec::with_capacity(iterations);
     let mut brs_fallback_count = 0usize;
     let mut brs_crates_checked = 0usize;
@@ -191,14 +191,14 @@ fn run() -> Result<(), String> {
         let mutated = must_replace(&orig, trait_needle, &replacement)?;
         fs::write(&target, &mutated).map_err(|e| format!("write failed: {e}"))?;
         let res = run_capture(
-            Command::new(&brs)
+            Command::new(&carnage)
                 .args(["check", "--workspace"])
                 .arg(&ws)
                 .arg("--json"),
         )?;
         if !res.ok {
             return Err(format!(
-                "brs check failed on iter {i}:\n{}\n{}",
+                "carnage check failed on iter {i}:\n{}\n{}",
                 res.stdout, res.stderr
             ));
         }
@@ -213,7 +213,7 @@ fn run() -> Result<(), String> {
 
     if brs_fallback_count != iterations {
         return Err(format!(
-            "expected brs fallback-full on all {iterations} interface edits, got {brs_fallback_count}"
+            "expected carnage fallback-full on all {iterations} interface edits, got {brs_fallback_count}"
         ));
     }
 
@@ -237,16 +237,16 @@ fn run() -> Result<(), String> {
             .current_dir(&ws),
     )?;
     let brs_fault = run_capture(
-        Command::new(&brs)
+        Command::new(&carnage)
             .args(["check", "--workspace"])
             .arg(&ws)
             .arg("--json"),
     )?;
     guard.restore()?;
 
-    // Re-sync brs cache on clean tree so subsequent runs start warm.
+    // Re-sync carnage cache on clean tree so subsequent runs start warm.
     let _ = run_capture(
-        Command::new(&brs)
+        Command::new(&carnage)
             .args(["check", "--workspace"])
             .arg(&ws)
             .arg("--json"),
@@ -259,7 +259,7 @@ fn run() -> Result<(), String> {
         return Err("SOUNDNESS FAILURE: cargo check --workspace accepted signature mismatch".to_string());
     }
     if brs_fault.ok {
-        return Err("SOUNDNESS FAILURE: brs check accepted downstream signature mismatch".to_string());
+        return Err("SOUNDNESS FAILURE: carnage check accepted downstream signature mismatch".to_string());
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
@@ -274,10 +274,10 @@ fn run() -> Result<(), String> {
         "  cargo check --workspace : p50={cargo_p50:7.2} ms  p95={cargo_p95:7.2} ms  (crates checked: {cargo_crates_checked}/6)"
     );
     println!(
-        "  brs check (fallback)    : p50={brs_p50:7.2} ms  p95={brs_p95:7.2} ms  (crates checked: {brs_crates_checked}/6, fallback={brs_fallback_count}/{iterations})"
+        "  carnage check (fallback)    : p50={brs_p50:7.2} ms  p95={brs_p95:7.2} ms  (crates checked: {brs_crates_checked}/6, fallback={brs_fallback_count}/{iterations})"
     );
     println!(
-        "  fault injection         : bench-core alone PASS, cargo --workspace FAIL, brs check FAIL (downstream caller in bench-engine caught)"
+        "  fault injection         : bench-core alone PASS, cargo --workspace FAIL, carnage check FAIL (downstream caller in bench-engine caught)"
     );
 
     Ok(())

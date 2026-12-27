@@ -8,11 +8,11 @@ In Rust, all four features leak function bodies across crate boundaries through 
 
 ---
 
-Concrete non-inline functions only publish their signatures in `.rmeta`, which is why [`brs`](../../crates/brs/) can check a body edit in **15.4 ms** without touching downstream crates. Generics, `const fn`, `async fn`, and RPIT break that boundary because `rustc` must expose MIR, hidden return types, or auto-trait proofs to callers in other crates.
+Concrete non-inline functions only publish their signatures in `.rmeta`, which is why [`carnage`](../../crates/brs/) can check a body edit in **15.4 ms** without touching downstream crates. Generics, `const fn`, `async fn`, and RPIT break that boundary because `rustc` must expose MIR, hidden return types, or auto-trait proofs to callers in other crates.
 
-Today, `brs` fails closed in [`gate.rs`](../../crates/brs/src/gate.rs): `check_sig_and_body_eligibility` rejects any function with generic parameters, a `where` clause, `const`, `async`, or `impl Trait`, hashing its entire body into `interface_hash` so any edit falls back to full `cargo`. [`stub.rs`](../../crates/brs-driver/src/stub.rs) applies the same fail-closed rule in `can_stub_fn` so sibling stubbing never hides an opaque type or CTFE body.
+Today, `carnage` fails closed in [`gate.rs`](../../crates/brs/src/gate.rs): `check_sig_and_body_eligibility` rejects any function with generic parameters, a `where` clause, `const`, `async`, or `impl Trait`, hashing its entire body into `interface_hash` so any edit falls back to full `cargo`. [`stub.rs`](../../crates/brs-driver/src/stub.rs) applies the same fail-closed rule in `can_stub_fn` so sibling stubbing never hides an opaque type or CTFE body.
 
-| Feature | Leaks into `.rmeta` | Downstream impact of a body edit | `brs` today |
+| Feature | Leaks into `.rmeta` | Downstream impact of a body edit | `carnage` today |
 |---|---|---|---|
 | **Concrete `pub fn`** | Signature only (`12.9 KB`) | None during `check` | Fast path (private) / fallback (`pub`) |
 | **Generic `fn<T>`** | Full MIR in `.rlib` (`407.5 KB`, **31.5x**) | Downstream re-monomorphizes codegen | Fail-closed fallback (`gate.rs`) |
