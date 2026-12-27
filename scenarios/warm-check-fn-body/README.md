@@ -1,4 +1,4 @@
-# Scenario 1: Warm `check` for a Function-Body-Only Edit
+# Warm `check` for a Function-Body-Only Edit
 
 On a **warm `check`** where you change one line inside a function body (`fn` body edit), its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms** private, **30.05 ms** `pub fn`), and its test runner executes only reachable tests (**202–222 ms**, `executed=8 cached=3`).
 
