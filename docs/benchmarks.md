@@ -90,7 +90,9 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 | **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/ladder`) | 11,460 ms | **69–129 ms** | **128.6×** (0 false greens) |
 | **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/label`, `#![forbid(unsafe_code)]`) | 404.9 ms | **51.5–66.8 ms** | **7.9×** (`rc=101` on bug) |
 | **`starlift`** (50+ crates, Bazel RBE) | `carnage header` `.rmeta` (`starlift-common`, `-Dwarnings`) | 180 ms *(hash changes)* | **130 ms** *(identical SHA-256)* | **1.38×** + **100% RBE early cutoff** (39 downstream crates skipped) |
-| **`starlift`** (RBE `linux_amd64_node`) | Bzlmod `@carnage//crates/carnage:carnage_header_test` | n/a | **15/15 PASS in 0.06 s** | Native RBE `linux_amd64` verified |
+| **`starlift`** (RBE `linux_amd64_node`) | Bzlmod `@carnage//crates/carnage:carnage_header_test` | n/a | **36/36 PASS in 0.4 s** | Hermetic Bazel sandbox verified |
+| **SVH Turbine (`a -> b -> c`)** | `CARNAGE_TURBINE_SVH=1 carnage_header -- carnage-driver` | Recompiles `b` (`E0460`) | **41.4 ms `liba.rlib`** *(0 `E0460`)* | Downstream `libb.rlib` untouched (`OUT=51 -> 75`); signature edit enforces `E0460` |
+| **`fixtures/bench-ws`** (6 crates, 11 tests) | Live `#[test]`-only edit (`daemon-test-only`) | 1,538.9 ms *(11 run)* | **353.7 ms** *(1 run, 10 cached)* | **4.35×**; injected assertion failure rejected in 343.9 ms |
 
 ### 5.3 Known Gaps & Holes (Honest Inventory)
 
@@ -98,8 +100,8 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 2. **Generics, `const fn`, `async fn`, `#[inline]`, `impl Trait`:** `carnage` intentionally fails closed to `cargo` (same speed as normal Rust) so it never produces false greens. Workaround: extract hot logic into concrete `*_inner` helpers.
 3. **Monolithic crates (`tokio`, 503 files):** Even with `carnage-driver` (`typeck + borrowck` = 5.30 ms), `rustc`'s serial parse + macro-expand + resolve phase costs ~183 ms. Workaround: split monolithic crates.
 4. **Cold builds (`target/` clean):** `carnage` adds ~5% one-time flag-capture overhead on the first cold run; real cold-build wins require `sccache`, `lld`/`mold`, or Bazel RBE.
-5. **Non-`pub` private items in `carnage header`:** Stripping `#[cfg(test)]` is shipped (`85ebe55`), but stripping unreferenced private `fn`/`mod` items is not yet implemented (would raise `starlift` overnight early-cutoff hit rate from 6.2% toward ~36%).
-6. **Warm `carnage test` on `ripgrep`/`clap`/`ratatui`/`tokio`:** `oss_bench` currently measures `cargo test --workspace --lib` as baseline; daemon `hot_runner` test numbers are measured on `bench-ws` (48.02 ms) and `bazel.rs` (51.5–129 ms), not yet across all 4 OSS repos.
+5. **Non-`pub` private items in `carnage header`:** Stripping `#[cfg(test)]`, unreferenced private `fn`s, and unreferenced private inline `mod`s is now shipped (`7e2ba38`, failing closed on `const _: () = { impl ... }`, proc-macro attrs, and TAITs). Interface-derived `CARNAGE_SVH_HEX` (hashing `.rs` interfaces, assets, flags, and `--extern` digests) and compiler `tcx` call-graph enrichment (`query_graph`) are also shipped.
+6. **Warm `carnage test` on `ripgrep`/`clap`/`ratatui`/`tokio`:** `oss_bench` currently measures `cargo test --workspace --lib` as baseline; daemon `hot_runner` test numbers are measured on `bench-ws` (48.02–56.50 ms) and `bazel.rs` (51.5–129 ms), not yet across all 4 OSS repos.
 
 ## Reproduce
 
