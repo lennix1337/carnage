@@ -154,6 +154,8 @@ pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), Strin
     let out = cmd
         .current_dir(root)
         .env("CARGO_TARGET_DIR", &capture_target)
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", &exe)
         .env("BRS_CAPTURE_DIR", &cap_dir)
         .output()

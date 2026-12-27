@@ -283,10 +283,15 @@ fn main() -> ExitCode {
             }
         },
         "check" => {
-            let report_res = match daemon::send_request(&ws_dir, &DaemonRequest::Check) {
-                Ok(DaemonResponse::Check(rep)) => Ok(rep),
-                Ok(DaemonResponse::Error(e)) => Err(e),
-                _ => check::run_check(&ws_dir),
+            let has_pkg_filter = env::var("CARNAGE_PACKAGE").is_ok_and(|p| !p.is_empty());
+            let report_res = if has_pkg_filter {
+                check::run_check(&ws_dir)
+            } else {
+                match daemon::send_request(&ws_dir, &DaemonRequest::Check) {
+                    Ok(DaemonResponse::Check(rep)) => Ok(rep),
+                    Ok(DaemonResponse::Error(e)) => Err(e),
+                    _ => check::run_check(&ws_dir),
+                }
             };
             match report_res {
                 Ok(report) => {

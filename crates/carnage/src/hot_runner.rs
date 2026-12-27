@@ -395,6 +395,8 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             }
             build_cmd
                 .env_remove("CARGO_TARGET_DIR")
+                .env("RUSTC_WRAPPER", "")
+                .env("CARGO_BUILD_RUSTC_WRAPPER", "")
                 .env("RUSTC_WORKSPACE_WRAPPER", &exe)
                 .env("CARNAGE_SHADOW_CFG_TEST", "1")
                 .current_dir(&shadow_root)
@@ -566,6 +568,8 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         }
         let out = cmd
             .env_remove("CARGO_TARGET_DIR")
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
             .env("RUSTC_WORKSPACE_WRAPPER", &exe)
             .env("CARNAGE_SHADOW_CFG_TEST", "1")
             .current_dir(&shadow_root)
