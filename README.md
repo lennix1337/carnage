@@ -30,6 +30,8 @@ Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes —
 - **`clap` & `ratatui`:** Run with nightly `carnage-driver` (resident RAM, zero `.rmeta` writes, sibling-body stubbing) instead of the stable one-shot `rustc` daemon.
 - **Any workspace (stay on the fast path):** Extract hot logic out of generic, `#[inline]`, `const`, `async`, or `impl Trait` functions into concrete `*_inner` helpers, and enable `lld`/`mold` + dev dynamic linking (`-C prefer-dynamic`) for sub-second relinks.
 
+`carnage ratchet --init` automates this: it ranks monolithic crates and `.rmeta` leaks by impact, scaffolds `.cargo/config.toml` (`sccache`, `lld`/`mold`, `-C prefer-dynamic`, Cranelift) and `clippy.toml` (sans-IO), and locks `.carnage/ratchet.json` in CI so velocity never regresses.
+
 ## Try It
 
 Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it will figure it out for you, or run it directly:
