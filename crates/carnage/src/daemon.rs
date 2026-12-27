@@ -173,9 +173,10 @@ struct ResidentWorker {
     hot_runner_error: Option<String>,
     driver: Option<DriverClient>,
     edits_handled: u64,
-    /// Set when `handle_check` advances stamps/fingerprints without running/patching tests.
-    /// Prevents a subsequent `carnage test` from returning a false-green `daemon-no-change`.
-    pending_test_edits: bool,
+    /// Tracks crates checked by `handle_check` without running/patching tests yet.
+    /// Prevents a subsequent `carnage test` from returning a false-green `daemon-no-change`
+    /// while scoping the fallback test run to only those crates + their impacted rdeps.
+    pending_test_crates: Vec<String>,
 }
 
 impl ResidentWorker {
@@ -217,7 +218,7 @@ impl ResidentWorker {
             hot_runner_error,
             driver,
             edits_handled: 0,
-            pending_test_edits: false,
+            pending_test_crates: Vec::new(),
         })
     }
 
@@ -344,7 +345,11 @@ impl ResidentWorker {
                 if ok {
                     self.symbols = new_symbols;
                     self.stamps = collect_stamps(&self.state);
-                    self.pending_test_edits = true;
+                    for c in &scoped {
+                        if !self.pending_test_crates.contains(c) {
+                            self.pending_test_crates.push(c.clone());
+                        }
+                    }
                 }
                 let skipped_rdeps: Vec<String> = self
                     .state
@@ -471,7 +476,11 @@ impl ResidentWorker {
             self.state.fingerprints.insert(p, fp);
         }
         self.edits_handled += 1;
-        self.pending_test_edits = true;
+        for c in &edited_crates {
+            if !self.pending_test_crates.contains(c) {
+                self.pending_test_crates.push(c.clone());
+            }
+        }
 
         Ok(CheckReport {
             mode: if used_driver {
@@ -502,11 +511,18 @@ impl ResidentWorker {
         }
 
         if edited_crates.is_empty() {
-            if self.pending_test_edits {
-                self.pending_test_edits = false;
+            if !self.pending_test_crates.is_empty() {
+                let mut scoped = std::mem::take(&mut self.pending_test_crates);
+                for cname in scoped.clone() {
+                    for rdep in self.state.transitive_rdeps(&cname) {
+                        if !scoped.contains(&rdep) {
+                            scoped.push(rdep);
+                        }
+                    }
+                }
                 return self.full_cargo_test(
                     "untested check edits pending".into(),
-                    &[],
+                    &scoped,
                     total_t0,
                     gate_ms,
                 );
@@ -639,7 +655,11 @@ impl ResidentWorker {
                     self.state.fingerprints.insert(p, fp);
                 }
                 self.edits_handled += 1;
-        self.pending_test_edits = true;
+        for c in &edited_crates {
+            if !self.pending_test_crates.contains(c) {
+                self.pending_test_crates.push(c.clone());
+            }
+        }
 
                 return Ok(TestReport {
                     mode: "daemon-hot-patch".into(),

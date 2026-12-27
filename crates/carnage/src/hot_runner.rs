@@ -25,6 +25,25 @@ pub struct HotRunner {
 
 unsafe impl Send for HotRunner {}
 
+/// Recursively copy non-`.rs` asset files (e.g. `flags.json` for `include_str!`) from `src_dir`
+/// into `dst_src_dir`, preserving subdirectory structure.
+fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let dst = dst_src_dir.join(&name);
+        if path.is_dir() {
+            let _ = fs::create_dir_all(&dst);
+            copy_src_assets(&path, &dst);
+        } else if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            let _ = fs::copy(&path, &dst);
+        }
+    }
+}
+
 /// Strip `[[example]]`, `[[bench]]`, `[[bin]]`, and `[[test]]` sections from a shadow
 /// member's `Cargo.toml` and disable Cargo's auto-discovery of non-lib targets so the
 /// shadow workspace only builds library targets for `__brs_harness`.
@@ -177,6 +196,8 @@ impl HotRunner {
                     }
                 }
             }
+            // Copy non-.rs assets (e.g. JSON/TOML/data files used by `include_str!` / `include_bytes!`).
+            copy_src_assets(src_dir, &dst_src_dir);
 
             member_paths.push(format!("    \"{rel_crate_dir}\","));
             harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
@@ -244,7 +265,8 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
         }
 
-        // Build the hot-runner cdylib
+        // Build the hot-runner cdylib with `--cfg test` so `#[cfg(test)]` fields/methods
+        // referenced by in-crate `mod tests` compile cleanly.
         let mut build_cmd = Command::new("cargo");
         build_cmd.args(["build", "-p", "__brs_harness"]);
         for flag in crate::check::cargo_lock_offline_flags(&state.root) {
@@ -252,7 +274,12 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
                 build_cmd.arg(flag);
             }
         }
+        let rustflags = match std::env::var("RUSTFLAGS") {
+            Ok(existing) if !existing.is_empty() => format!("{existing} --cfg test"),
+            _ => "--cfg test".to_string(),
+        };
         let out = build_cmd
+            .env("RUSTFLAGS", rustflags)
             .current_dir(&shadow_root)
             .output()
             .map_err(|e| format!("build hot_runner: {e}"))?;
@@ -522,5 +549,25 @@ label = { path = "../label" }
         assert!(!out.contains("[[test]]"));
         assert!(out.contains("[dependencies]"));
         assert!(out.contains("label = { path = \"../label\" }"));
+    }
+
+    #[test]
+    fn copy_src_assets_preserves_nested_json_files() {
+        let base = std::env::temp_dir().join(format!("carnage_assets_{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("flags.json"), "{}").unwrap();
+        fs::write(src.join("nested/data.txt"), "hello").unwrap();
+        fs::write(src.join("lib.rs"), "pub fn f() {}").unwrap();
+
+        copy_src_assets(&src, &dst);
+
+        assert!(dst.join("flags.json").exists());
+        assert!(dst.join("nested/data.txt").exists());
+        assert!(!dst.join("lib.rs").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
