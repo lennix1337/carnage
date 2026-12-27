@@ -35,24 +35,41 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
 **Result:** Costs **0.36 ms**, eliminates nearly **100%** of Cargo and cross-crate cascade overhead.
 
-### `expand + resolve` (`~34 ms` here, `164 ms` on `tokio`)
+### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
 **Fix:** Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
-**Result:** Costs **< 0.1 ms** on warm hits, saves **~20–40 ms**.
+**Result:** Costs **< 0.1 ms** on warm hits, cuts untouched-body parsing.
 
-### `.rmeta` (`~24 ms` here, `82 ms` on `tokio`)
+### `.rmeta` (`~24 ms`)
 **Waste:** Re-encodes crate metadata for downstream crates even though no interface changed.  
 **Fix:** Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)).  
-**Result:** Costs **0 ms**, saves **24–82 ms**.
+**Result:** Costs **0 ms**, eliminates **100%** of `.rmeta` encoding.
 
-### `lints` + coherence (`~14 ms` here, `112 ms` on `tokio`)
+### `lints` + coherence (`~14 ms`)
 **Waste:** Re-runs privacy checks, lints, and global trait-impl coherence across untouched items.  
 **Fix:** Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.  
-**Result:** Costs **0.8–5.3 ms**, saves **14–112 ms**.
+**Result:** Checks only the edited body, eliminates untouched-item analysis.
 
-### `incr` disk write (`~12 ms` here, `38 ms` on `tokio`)
+### `incr` disk write (`~12 ms`)
 **Waste:** Serializes the incremental dependency graph to disk on every exit.  
 **Fix:** Keep `rustc_driver` resident in RAM and stop before persistence.  
-**Result:** Costs **~15–32 MB** RSS, saves **12–38 ms** with **0 KB/edit** disk growth.
+**Result:** Costs **~15–32 MB** RSS, eliminates **100%** of incremental cache disk writes (**0 KB/edit**).
 
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
+
+---
+
+## Impact on Real Projects
+
+Warm 1-line `fn` body edit (p50, Apple M5 Ultra — [full benchmarks & methodology](docs/benchmarks.md)):
+
+| Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` | Speedup vs Cargo | In-Repo / Source |
+|---|---:|---:|---:|---:|---|
+| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/src/incremental.rs](examples/src/incremental.rs) · [incremental.blood](examples/blood/incremental.blood) |
+| **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) · [scripts/bench_all.py](scripts/bench_all.py) |
+| **BurntSushi/ripgrep** (`globset`, 10 crates) | 575.94 ms | n/a | **12.27 ms** | **46.9x** | [docs/benchmarks.md](docs/benchmarks.md) |
+| **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** | **9.4x** | [docs/benchmarks.md](docs/benchmarks.md) |
+| **ratatui/ratatui** (`ratatui-core`, 45 crates) | 1,195.90 ms | n/a | **177.82 ms** | **6.7x** | [docs/benchmarks.md](docs/benchmarks.md) |
+| **tokio-rs/tokio** (`tokio`, 503 files) | 1,022.99 ms | n/a | **188.13 ms** | **5.4x** | [docs/benchmarks.md](docs/benchmarks.md) |
+
+See all 12 official Blood examples in safe Rust in [examples/](examples/) ([3-way results](docs/blood-parity.md)).
