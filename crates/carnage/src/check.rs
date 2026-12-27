@@ -305,50 +305,56 @@ pub fn run_direct_rustc_check(
     cinfo: &CrateInfo,
     scratch_dir: &Path,
 ) -> Result<(bool, String), String> {
-    if let Some(cap) = state.captured_rustc_for(cinfo) {
-        let mut cmd = Command::new(&cap.rustc);
-        let mut i = 0;
-        while i < cap.args.len() {
-            let a = &cap.args[i];
-            if a == "--out-dir" || a == "-o" {
-                i += 2;
-                continue;
-            }
-            if a == "-C"
-                && let Some(next) = cap.args.get(i + 1)
-                    && (next.starts_with("incremental=") || next.starts_with("extra-filename=")) {
-                        i += 2;
-                        continue;
-                    }
-            if a.starts_with("--emit=")
-                || a.starts_with("--error-format=")
-                || a.starts_with("--json=")
-                || a.starts_with("-Cincremental=")
-                || a.starts_with("-Cextra-filename=")
-            {
+    let caps = state.captured_rustc_all_for(cinfo);
+    if !caps.is_empty() {
+        for (idx, cap) in caps.into_iter().enumerate() {
+            let mut cmd = Command::new(&cap.rustc);
+            let mut i = 0;
+            while i < cap.args.len() {
+                let a = &cap.args[i];
+                if a == "--out-dir" || a == "-o" {
+                    i += 2;
+                    continue;
+                }
+                if a == "-C"
+                    && let Some(next) = cap.args.get(i + 1)
+                        && (next.starts_with("incremental=") || next.starts_with("extra-filename=")) {
+                            i += 2;
+                            continue;
+                        }
+                if a.starts_with("--emit=")
+                    || a.starts_with("--error-format=")
+                    || a.starts_with("--json=")
+                    || a.starts_with("-Cincremental=")
+                    || a.starts_with("-Cextra-filename=")
+                {
+                    i += 1;
+                    continue;
+                }
+                cmd.arg(a);
                 i += 1;
-                continue;
             }
-            cmd.arg(a);
-            i += 1;
+            let incr_dir = scratch_dir.join("incr").join(format!("{}_{idx}", cinfo.lib_name));
+            let _ = fs::create_dir_all(&incr_dir);
+            cmd.arg("--emit=metadata")
+                .arg("-C")
+                .arg(format!("incremental={}", incr_dir.display()))
+                .arg("-o")
+                .arg(scratch_dir.join(format!("lib{}_{idx}.rmeta", cinfo.lib_name)))
+                .current_dir(&cap.cwd)
+                .env_remove("BRS_CAPTURE_DIR");
+            for (k, v) in &cap.env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().map_err(|e| format!("spawn captured rustc: {e}"))?;
+            if !out.status.success() {
+                return Ok((
+                    false,
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                ));
+            }
         }
-        let incr_dir = scratch_dir.join("incr").join(&cinfo.lib_name);
-        let _ = fs::create_dir_all(&incr_dir);
-        cmd.arg("--emit=metadata")
-            .arg("-C")
-            .arg(format!("incremental={}", incr_dir.display()))
-            .arg("-o")
-            .arg(scratch_dir.join(format!("lib{}.rmeta", cinfo.lib_name)))
-            .current_dir(&cap.cwd)
-            .env_remove("BRS_CAPTURE_DIR");
-        for (k, v) in &cap.env {
-            cmd.env(k, v);
-        }
-        let out = cmd.output().map_err(|e| format!("spawn captured rustc: {e}"))?;
-        return Ok((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
+        return Ok((true, String::new()));
     }
 
     // Fallback simple invocation when no captured args exist

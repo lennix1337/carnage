@@ -254,9 +254,8 @@ impl WorkspaceState {
         visited.into_iter().collect()
     }
 
-    /// Look up the captured `rustc` invocation for `cinfo`, matching `cinfo.lib_name` first
-    /// and falling back to `CARGO_PKG_NAME == cinfo.name` (handles `[[bin]]` targets whose
-    /// `--crate-name` differs from `[package].name`, e.g. `bazel-rs` inside package `cli`).
+    /// Look up the primary captured `rustc` invocation for `cinfo`, matching `cinfo.lib_name`
+    /// first and falling back to `CARGO_PKG_NAME == cinfo.name`.
     pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {
         if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
             return Some(cap);
@@ -264,6 +263,23 @@ impl WorkspaceState {
         self.rustc_invocations
             .values()
             .find(|cap| cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()))
+    }
+
+    /// Return ALL captured `rustc` invocations for `cinfo` (both `lib` and any `[[bin]]` targets
+    /// in the same package) so edits to `src/main.rs` in dual lib+bin crates are always checked.
+    pub fn captured_rustc_all_for(&self, cinfo: &CrateInfo) -> Vec<&CapturedRustc> {
+        let mut out = Vec::new();
+        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
+            out.push(cap);
+        }
+        for (k, cap) in &self.rustc_invocations {
+            if k != &cinfo.lib_name
+                && cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str())
+            {
+                out.push(cap);
+            }
+        }
+        out
     }
 }
 
