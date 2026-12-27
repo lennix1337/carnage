@@ -20,7 +20,7 @@ Spoiler: Rust does none of that.
   </picture>
 </p>
 
-[Runnable examples](examples/)
+[Runnable examples](examples/) · [3-way benchmark script](scripts/bench_3way.py)
 
 *This is only one narrow slice (warm `fn` body edits). We will cover the rest of the build and edit spectrum later. See [Rust vs Blood: full use-case map](docs/rust-vs-blood.md).*
 
@@ -40,7 +40,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
-**Fix:** Cache unchanged sibling files on disk with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
+**Fix:** Cache unchanged sibling files (on disk or in RAM) with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
 **Why it is safe:** `{ loop {} }` has the never type (`!`), which unifies with every return type, so stubbing unchanged concrete sibling bodies preserves every signature visible to the edited function.  
 **Impact:** Serves stubbed sibling files from the OS page cache (**~0.5–3 ms**), cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
 
@@ -88,7 +88,7 @@ Warm 1-line `fn` body edit (p50, Apple M5 Ultra — [full benchmarks & methodolo
 
 | Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` | Speedup vs Cargo | In-Repo / Source |
 |---|---:|---:|---:|---:|---|
-| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/src/incremental.rs](examples/src/incremental.rs) · [incremental.blood](examples/blood/incremental.blood) |
+| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/src/incremental.rs](examples/src/incremental.rs) · [incremental.blood](examples/blood/incremental.blood) · [bench_3way.py](scripts/bench_3way.py) |
 | **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) · [scripts/bench_all.py](scripts/bench_all.py) |
 | **BurntSushi/ripgrep** (`globset`, 10 crates) | 575.94 ms | n/a | **12.27 ms** | **46.9x** | [docs/benchmarks.md](docs/benchmarks.md) |
 | **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** | **9.4x** | [docs/benchmarks.md](docs/benchmarks.md) |
