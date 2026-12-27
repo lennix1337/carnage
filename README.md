@@ -14,6 +14,16 @@ Rust still pays crate-wide costs for small edits, and reaching hardware-floor ru
 
 **Why it is safe:** `rustc` has to handle 100% of Rust's whole-crate semantics (macros, generics, `#[inline]`, `const`, `async`, `impl Trait`). `carnage` only shortcuts the provably isolated concrete-body subset—always running real `rustc` `typeck` + `mir_borrowck`, never mutating `target/`, and failing closed to `cargo` or `bazel` on everything else ([why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md)).
 
+## Production Impact (In-Worktree + `git-mq` RBE)
+
+- **In-Worktree (`bazel.rs`, 17 crates, 281 files, 30-core Mac Studio, `cargo` -> `carnage`):**
+  - `check`: **2.8 s -> 60 ms** (**46x faster**)
+  - `test -p label`: **35.6 s -> 2.0 s** (**18x faster**, 4 tests vs 941 rdep tests)
+- **`git-mq` & Bazel RBE (`starlift`, 2.33M LOC, 80-core BuildBuddy RBE):**
+  - **38% of PRs** touch no `pub` signatures.
+  - Per body-only batch: **521 -> 6 remote compiles** (**98.8% less compute**), **120.3 s -> 28.7 s** wall (**4.2x faster**), 922 Linux + 377 Windows tests pass, **0 `E0460`**.
+  - Blended across all PRs: **~37% less RBE compute** and **~1.4x higher merge-queue throughput** (0 false greens).
+
 ## Real OSS Workspaces
 
 Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes — [bottleneck analysis & `rust-lang` prior art](docs/oss-workspaces.md)):
@@ -48,7 +58,7 @@ carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten ve
 **Bazel (Bzlmod):**
 ```starlark
 bazel_dep(name = "carnage", version = "0.1.0")
-git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "7e2ba38")
+git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "d9ef132")
 # Build/test `@carnage//crates/carnage:carnage_header` natively on any exec platform (macOS arm64, Linux x86_64 RBE)
 ```
 
