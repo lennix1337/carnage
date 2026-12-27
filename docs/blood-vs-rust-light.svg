@@ -16,7 +16,7 @@
   <rect x="0.5" y="0.5" width="1059" height="354" rx="14" fill="#ffffff" stroke="#d0d7de"/>
 
   <!-- Header -->
-  <text x="36" y="38" class="sans title" fill="#1f2328">1-Line Body Edit on Blood's Own `incremental` Example (p50 Check)</text>
+  <text x="36" y="38" class="sans title" fill="#1f2328">1-line body change, from Blood's own examples</text>
   <text x="36" y="58" class="sans sub" fill="#656d76">Same edit to `price(qty)` on Apple M5 Ultra. Green = required check. Red = repeated Cargo + rustc work.</text>
 
   <!-- Chart area: x=220..1020 (width=800px for 128ms => 6.25 px/ms) -->

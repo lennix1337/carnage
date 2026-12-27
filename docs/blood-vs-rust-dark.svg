@@ -16,7 +16,7 @@
   <rect x="0.5" y="0.5" width="1059" height="354" rx="14" fill="#0d1117" stroke="#30363d"/>
 
   <!-- Header -->
-  <text x="36" y="38" class="sans title" fill="#e6edf3">1-Line Body Edit on Blood's Own `incremental` Example (p50 Check)</text>
+  <text x="36" y="38" class="sans title" fill="#e6edf3">1-line body change, from Blood's own examples</text>
   <text x="36" y="58" class="sans sub" fill="#8b949e">Same edit to `price(qty)` on Apple M5 Ultra. Green = required check. Red = repeated Cargo + rustc work.</text>
 
   <!-- Row 1: bloody-rust (15.37 ms = 96px) -->

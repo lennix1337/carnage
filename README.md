@@ -30,9 +30,11 @@ When you change one line inside a private function, its signature, callers, and 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/blood-vs-rust-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/blood-vs-rust-light.svg">
-    <img alt="Apples-to-apples 1-line private body edit check latency on Blood's official incremental example (0 to 128 ms scale): bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Normal Rust cargo check takes 127.8 ms" src="docs/blood-vs-rust-light.svg" width="1060">
+    <img alt="1-line body change, from Blood's own examples: bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Normal Rust cargo check takes 127.8 ms" src="docs/blood-vs-rust-light.svg" width="1060">
   </picture>
 </p>
+
+*Reproduce this exact comparison on [examples/blood/incremental.blood](examples/blood/incremental.blood) vs [examples/src/incremental.rs](examples/src/incremental.rs) via `python3 scripts/bench_3way.py`.*
 
 Outside that single `rustc` run, Cargo also invalidates `.rmeta` (the crate's compiled type metadata) and cascades rebuilds and relinking across downstream crates (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit`, [full logs](docs/benchmarks.md)).
 
