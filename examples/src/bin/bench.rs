@@ -1,4 +1,4 @@
-//! Rust-native benchmark runner for warm 1-line `fn` body edits:
+//! Rust-native benchmark + anti-troll soundness verifier for warm 1-line `fn` body edits:
 //!   cargo run --release --bin bench -- check
 //!   cargo run --release --bin bench -- test
 //!   cargo run --release --bin bench -- all
@@ -17,7 +17,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
+fn run_status(cmd: &mut Command) -> Result<(bool, f64), String> {
     let t0 = Instant::now();
     let status = cmd
         .stdout(Stdio::null())
@@ -25,8 +25,13 @@ fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
         .status()
         .map_err(|e| format!("failed to spawn: {e}"))?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if !status.success() {
-        return Err(format!("command exited with {status}"));
+    Ok((status.success(), ms))
+}
+
+fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
+    let (ok, ms) = run_status(cmd)?;
+    if !ok {
+        return Err("command exited non-zero".to_string());
     }
     Ok(ms)
 }
@@ -69,11 +74,24 @@ fn bench_incremental_check(n: usize) -> Result<(), String> {
     fs::write(target, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
+    // Anti-troll check: inject a real type error and assert brs rejects it.
+    let broken = orig.replace("if qty >= 10 { 20 }", r#"if qty >= 10 { "not_a_u64" }"#);
+    fs::write(target, &broken).map_err(|e| e.to_string())?;
+    let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", "."]))?;
+    fs::write(target, &orig).map_err(|e| e.to_string())?;
+    if broken_ok {
+        return Err("SOUNDNESS FAILURE: brs check accepted a type error!".to_string());
+    }
+
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let brs_p50 = percentile(&brs_times, 0.50);
     println!("Warm 1-line fn body check (examples/src/incremental.rs, n={n}):");
     println!("  cargo check : {:7.2} ms (p50)", cargo_p50);
     println!("  brs check   : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    println!("  verified    : type-error fault rejected, speedup confirmed");
+    if brs_p50 >= cargo_p50 {
+        return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
+    }
     Ok(())
 }
 
@@ -116,11 +134,24 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
+    // Anti-troll check: inject a real logic bug and assert brs test fails (proving edit ran).
+    let broken = orig.replace("base * 2 + 1", "base * 2 + 999");
+    fs::write(&target, &broken).map_err(|e| e.to_string())?;
+    let (broken_ok, _) = run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
+    fs::write(&target, &orig).map_err(|e| e.to_string())?;
+    if broken_ok {
+        return Err("SOUNDNESS FAILURE: brs test passed with a broken body (edit was lost)!".to_string());
+    }
+
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let brs_p50 = percentile(&brs_times, 0.50);
     println!("Warm 1-line fn body test (fixtures/bench-ws, 6 crates, 11 tests, n={n}):");
     println!("  cargo test  : {:7.2} ms (p50)", cargo_p50);
     println!("  brs test    : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    println!("  verified    : logic-bug fault failed tests (edit applied), speedup confirmed");
+    if brs_p50 >= cargo_p50 {
+        return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
+    }
     Ok(())
 }
 

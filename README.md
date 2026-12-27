@@ -32,10 +32,10 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 This looked doable in Rust, so we built **[brs](crates/brs/)**. It did not just work: it beat Blood too.
 
-| Warm 1-line `fn` body edit | Rust 1.101.0 (`cargo`) | Blood 0.0.24 | `brs` | Runnable example |
+| Warm edit | Rust 1.101.0 | Blood 0.0.24 | `brs` | Bench |
 |---|---:|---:|---:|---|
-| **Check** (`incremental`) | 127.82 ms | 28.52 ms | **15.37 ms** | [bench.rs](examples/src/bin/bench.rs) (`cargo run --release --bin bench -- check`) |
-| **Test** (6-crate, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench.rs](examples/src/bin/bench.rs) (`cargo run --release --bin bench -- test`) |
+| **Check** | 127.82 ms | 28.52 ms | **15.37 ms** | [bench.rs](examples/src/bin/bench.rs) |
+| **Test** | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench.rs](examples/src/bin/bench.rs) |
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
