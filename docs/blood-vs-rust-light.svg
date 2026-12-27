@@ -1,69 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 280" width="1060" height="280" role="img" aria-label="Profiler flame-chart comparison on the same 0 to 401 ms scale: Blood 0.0.24 check takes 22.96 ms while single-crate rustc on 503-file tokio takes 401.3 ms, of which only 5.3 ms (1.3%) is required typeck and borrowck">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 310" width="1060" height="310" role="img" aria-label="1-line private body edit check latency on the same 0 to 401 ms scale: bloody-rust takes 12.3 ms, Blood 0.0.24 takes 23.0 ms, and single-crate rustc takes 401.3 ms (only 5.3 ms required typecheck and borrowcheck, 396 ms repeated work)">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
-      .ruler { font-size: 10.5px; font-weight: 500; }
-      .row-title { font-size: 13px; font-weight: 700; }
-      .flame-lbl { font-size: 11.5px; font-weight: 600; }
-      .leg-lbl { font-size: 12px; font-weight: 600; }
-      .leg-val { font-size: 11.5px; font-weight: 500; }
+      .title { font-size: 16px; font-weight: 700; }
+      .sub { font-size: 13px; font-weight: 400; }
+      .row-lbl { font-size: 15px; font-weight: 700; }
+      .row-val { font-size: 14px; font-weight: 700; }
+      .bar-txt { font-size: 13px; font-weight: 600; }
+      .ruler { font-size: 11.5px; font-weight: 500; }
     </style>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1059" height="279" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="0.5" y="0.5" width="1059" height="309" rx="14" fill="#ffffff" stroke="#d0d7de"/>
 
-  <!-- Header & shared 0..401ms ruler (x=32..1028, width=996px => 2.482 px/ms) -->
-  <text x="32" y="30" class="sans eyebrow" fill="#656d76">1-LINE PRIVATE BODY EDIT · SHARED 0–401 MS TIMELINE</text>
+  <!-- Header -->
+  <text x="36" y="38" class="sans title" fill="#1f2328">1-Line Private Body Edit: Where the Time Goes</text>
+  <text x="36" y="58" class="sans sub" fill="#656d76">Green = required work. Red = repeated work (re-parsing untouched files, unused .rmeta, lints, coherence, cache write).</text>
 
-  <line x1="32" y1="44" x2="1028" y2="44" stroke="#d0d7de" stroke-width="1"/>
-  <text x="32" y="57" class="mono ruler" fill="#848d97">0 ms</text>
-  <text x="280" y="57" text-anchor="middle" class="mono ruler" fill="#848d97">100 ms</text>
-  <text x="528" y="57" text-anchor="middle" class="mono ruler" fill="#848d97">200 ms</text>
-  <text x="777" y="57" text-anchor="middle" class="mono ruler" fill="#848d97">300 ms</text>
-  <text x="1028" y="57" text-anchor="end" class="mono ruler" fill="#848d97">401 ms</text>
+  <!-- Chart area: x=220..1020 (width=800px for 401ms => 1.995 px/ms) -->
+  <!-- Row 1: bloody-rust (12.3 ms = 25px) -->
+  <text x="36" y="114" class="sans row-lbl" fill="#116329">bloody-rust</text>
+  <rect x="220" y="90" width="25" height="36" rx="6" fill="#1a7f37"/>
+  <text x="258" y="114" class="mono row-val" fill="#116329">12.3 ms</text>
+  <text x="332" y="114" class="sans sub" fill="#656d76">(ripgrep · real rustc typeck + borrowck)</text>
 
-  <!-- ROW 1: BLOOD (22.96ms = 57px) -->
-  <text x="32" y="80" class="sans row-title" fill="#116329">Blood 0.0.24 (22.96 ms)</text>
-  <rect x="32" y="88" width="13" height="30" rx="3" fill="#8c959f"/>
-  <rect x="46" y="88" width="43" height="30" rx="4" fill="#1a7f37"/>
-  <rect x="92" y="88" width="936" height="30" rx="4" fill="#f6f8fa" stroke="#d0d7de" stroke-dasharray="5 4"/>
-  <text x="106" y="107" class="mono ruler" fill="#116329">5.3 ms spawn + 17.7 ms query-v2 body check (0 ms untouched files, 0 ms unused metadata)</text>
+  <!-- Row 2: Blood 0.0.24 (23.0 ms = 46px) -->
+  <text x="36" y="172" class="sans row-lbl" fill="#1f2328">Blood 0.0.24</text>
+  <rect x="220" y="148" width="46" height="36" rx="6" fill="#2da44e"/>
+  <text x="279" y="172" class="mono row-val" fill="#1f2328">23.0 ms</text>
+  <text x="353" y="172" class="sans sub" fill="#656d76">(query-v2 single-definition check)</text>
 
-  <!-- ROW 2: RUSTC (401.3ms = 996px) -->
-  <text x="32" y="146" class="sans row-title" fill="#1f2328">rustc on 503-file tokio (401.3 ms)</text>
-  <rect x="32" y="154" width="294" height="32" rx="4" fill="#0969da"/>
-  <text x="42" y="174" class="mono flame-lbl" fill="#ffffff">expand_crate 119ms</text>
+  <!-- Row 3: rustc (401.3 ms = 800px: 5.3ms = 11px green + 396ms = 787px soft red) -->
+  <text x="36" y="230" class="sans row-lbl" fill="#1f2328">rustc (tokio)</text>
+  <rect x="220" y="206" width="12" height="36" rx="4" fill="#1a7f37"/>
+  <rect x="235" y="206" width="785" height="36" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="627" y="229" text-anchor="middle" class="sans bar-txt" fill="#a40e26">396 ms repeated work (98.7%) — only 5.3 ms (1.3%) is required typecheck + borrowcheck</text>
 
-  <rect x="328" y="154" width="111" height="32" rx="4" fill="#cf222e"/>
-  <text x="336" y="174" class="mono flame-lbl" fill="#ffffff">resolve 45ms</text>
-
-  <rect x="441" y="154" width="93" height="32" rx="4" fill="#1b7c83"/>
-  <text x="449" y="174" class="mono flame-lbl" fill="#ffffff">coher. 38ms</text>
-
-  <rect x="536" y="154" width="13" height="32" rx="3" fill="#1a7f37"/>
-
-  <rect x="551" y="154" width="183" height="32" rx="4" fill="#8250df"/>
-  <text x="560" y="174" class="mono flame-lbl" fill="#ffffff">misc + lints 74ms</text>
-
-  <rect x="736" y="154" width="202" height="32" rx="4" fill="#bf8700"/>
-  <text x="746" y="174" class="mono flame-lbl" fill="#ffffff">metadata (.rmeta) 82ms</text>
-
-  <rect x="940" y="154" width="88" height="32" rx="4" fill="#6e7781"/>
-  <text x="947" y="174" class="mono flame-lbl" fill="#ffffff">incr 38ms</text>
-
-  <!-- Callout to 5.3ms green slice -->
-  <line x1="542" y1="186" x2="542" y2="203" stroke="#1a7f37" stroke-width="1.8"/>
-  <text x="550" y="206" class="mono ruler" fill="#116329">5.3 ms REQUIRED typeck + mir_borrowck (1.3% of 401 ms)</text>
-
-  <!-- Compact bottom legend -->
-  <line x1="32" y1="224" x2="1028" y2="224" stroke="#d0d7de" stroke-width="1"/>
-  <rect x="32" y="240" width="12" height="12" rx="3" fill="#1a7f37"/>
-  <text x="50" y="250" class="sans leg-lbl" fill="#116329">Required body check</text>
-  <text x="190" y="250" class="sans leg-val" fill="#656d76">(5.3 ms rustc / 17.7 ms Blood)</text>
-
-  <rect x="410" y="240" width="12" height="12" rx="3" fill="#0969da"/>
-  <text x="428" y="250" class="sans leg-lbl" fill="#1f2328">Eliminable repeated work in rustc</text>
-  <text x="648" y="250" class="sans leg-val" fill="#656d76">(396 ms = 98.7%, plus Cargo cross-crate cascades)</text>
+  <!-- Bottom ruler -->
+  <line x1="220" y1="266" x2="1020" y2="266" stroke="#d0d7de" stroke-width="1"/>
+  <text x="220" y="284" class="mono ruler" fill="#848d97">0 ms</text>
+  <text x="420" y="284" text-anchor="middle" class="mono ruler" fill="#848d97">100 ms</text>
+  <text x="620" y="284" text-anchor="middle" class="mono ruler" fill="#848d97">200 ms</text>
+  <text x="820" y="284" text-anchor="middle" class="mono ruler" fill="#848d97">300 ms</text>
+  <text x="1020" y="284" text-anchor="end" class="mono ruler" fill="#848d97">401 ms</text>
 </svg>
