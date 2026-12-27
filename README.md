@@ -19,7 +19,7 @@ Rust still pays crate-wide costs for small edits, and reaching hardware-floor ru
 - **In-Worktree (`bazel.rs`, 17 crates, 281 files, 30-core Mac Studio, `cargo` -> `carnage`):**
   - `check`: **2.8 s -> 60 ms** (**46x faster**)
   - `test -p label`: **35.6 s -> 2.0 s** (**18x faster**, 4 tests vs 941 rdep tests)
-- **`git-mq` & Bazel RBE (`starlift`, 2.33M LOC, 80-core BuildBuddy RBE):**
+- **`git-mq` & Bazel RBE (`starlift`, 2.33M LOC, 80-core RBE cluster):**
   - **38% of PRs** touch no `pub` signatures.
   - Per body-only batch: **521 -> 6 remote compiles** (**98.8% less compute**), **120.3 s -> 28.7 s** wall (**4.2x faster**), 922 Linux + 377 Windows tests pass, **0 `E0460`**.
   - Blended across all PRs: **~37% less RBE compute** and **~1.4x higher merge-queue throughput** (0 false greens).
