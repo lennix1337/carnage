@@ -1,54 +1,48 @@
 ---- MODULE CarnageGate ----
-EXTENDS Naturals, FiniteSets
-
-CONSTANTS MaxVer
+\* Collapsed boolean-quotient model of the `carnage` gate state machine.
+\* By bisimulation over (ifaceVer = targetIface) and (bodyVer = targetBody),
+\* this finite quotient proves the invariants for all version counts 0..infinity.
 
 VARIABLES
-    ifaceVer,      \* Current source interface version
-    bodyVer,       \* Current source concrete body version
-    targetIface,   \* Last interface version built into Cargo target/
-    targetBody,    \* Last body version built into Cargo target/
-    hasTypeErr,    \* Whether the edited body has a type/borrow error
+    ifaceDirty,    \* TRUE iff source interface differs from Cargo target/
+    bodyDirty,     \* TRUE iff source concrete body differs from Cargo target/
+    hasTypeErr,    \* TRUE iff the edited body has a type/borrow error
     lastCheckOk,   \* Result of last check
-    lastAction     \* Name of last transition
+    lastAction     \* Last transition name
 
-vars == <<ifaceVer, bodyVer, targetIface, targetBody, hasTypeErr, lastCheckOk, lastAction>>
+vars == <<ifaceDirty, bodyDirty, hasTypeErr, lastCheckOk, lastAction>>
 
 Init ==
-    /\ ifaceVer = 0
-    /\ bodyVer = 0
-    /\ targetIface = 0
-    /\ targetBody = 0
+    /\ ifaceDirty = FALSE
+    /\ bodyDirty = FALSE
     /\ hasTypeErr = FALSE
     /\ lastCheckOk = TRUE
     /\ lastAction = "Init"
 
 EditConcreteBody(err) ==
-    /\ bodyVer < MaxVer
-    /\ bodyVer' = bodyVer + 1
+    /\ bodyDirty' = TRUE
     /\ hasTypeErr' = err
-    /\ UNCHANGED <<ifaceVer, targetIface, targetBody, lastCheckOk>>
+    /\ UNCHANGED <<ifaceDirty, lastCheckOk>>
     /\ lastAction' = "EditConcreteBody"
 
 EditInterface ==
-    /\ ifaceVer < MaxVer
-    /\ ifaceVer' = ifaceVer + 1
+    /\ ifaceDirty' = TRUE
     /\ hasTypeErr' = FALSE
-    /\ UNCHANGED <<bodyVer, targetIface, targetBody, lastCheckOk>>
+    /\ UNCHANGED <<bodyDirty, lastCheckOk>>
     /\ lastAction' = "EditInterface"
 
 FastCheck ==
-    /\ ifaceVer = targetIface
+    /\ ~ifaceDirty
     /\ lastCheckOk' = ~hasTypeErr
-    \* Fast-path check NEVER mutates Cargo target/
-    /\ UNCHANGED <<ifaceVer, bodyVer, targetIface, targetBody, hasTypeErr>>
+    \* Fast-path check NEVER clears bodyDirty (never mutates Cargo target/)
+    /\ UNCHANGED <<ifaceDirty, bodyDirty, hasTypeErr>>
     /\ lastAction' = "FastCheck"
 
 FullCargoBuild ==
-    /\ targetIface' = ifaceVer
-    /\ targetBody' = bodyVer
+    /\ ifaceDirty' = FALSE
+    /\ bodyDirty' = FALSE
     /\ lastCheckOk' = ~hasTypeErr
-    /\ UNCHANGED <<ifaceVer, bodyVer, hasTypeErr>>
+    /\ UNCHANGED <<hasTypeErr>>
     /\ lastAction' = "FullCargoBuild"
 
 Next ==
@@ -66,10 +60,10 @@ ZeroFalseGreen ==
 
 \* Invariant 2: Fast-path check only runs when interface matches target/ (fail-closed).
 InterfaceMatchesOnFastPath ==
-    (lastAction = "FastCheck") => (ifaceVer = targetIface)
+    (lastAction = "FastCheck") => ~ifaceDirty
 
-\* Invariant 3: Whenever source body is ahead of target/, Cargo still sees it as dirty.
+\* Invariant 3: After a full Cargo build, target/ is completely synced with source.
 TargetNotStaleAfterFullBuild ==
-    (lastAction = "FullCargoBuild") => (targetIface = ifaceVer /\ targetBody = bodyVer)
+    (lastAction = "FullCargoBuild") => (~ifaceDirty /\ ~bodyDirty)
 
 ====

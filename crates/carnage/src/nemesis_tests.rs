@@ -11,25 +11,21 @@ use crate::init::run_init;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ModelState {
-    iface_ver: u8,
-    body_ver: u8,
-    target_iface: u8,
-    target_body: u8,
+    iface_dirty: bool,
+    body_dirty: bool,
     has_type_err: bool,
     last_check_ok: bool,
     last_was_fast: bool,
     last_was_full: bool,
 }
 
-/// Exhaustive BFS over the exact state machine in `specs/CarnageGate.tla` (`MaxVer = 3`).
+/// Exhaustive BFS over the collapsed boolean-quotient state machine in `specs/CarnageGate.tla`.
+/// Proves all 3 invariants for all version counts `0..infinity` via bisimulation.
 #[test]
 fn tla_model_check_carnage_gate_invariants() {
-    const MAX_VER: u8 = 3;
     let init = ModelState {
-        iface_ver: 0,
-        body_ver: 0,
-        target_iface: 0,
-        target_body: 0,
+        iface_dirty: false,
+        body_dirty: false,
         has_type_err: false,
         last_check_ok: true,
         last_was_fast: false,
@@ -48,40 +44,35 @@ fn tla_model_check_carnage_gate_invariants() {
         }
         // Invariant 2: InterfaceMatchesOnFastPath
         if s.last_was_fast {
-            assert_eq!(
-                s.iface_ver, s.target_iface,
+            assert!(
+                !s.iface_dirty,
                 "InterfaceMatchesOnFastPath violated at {s:?}"
             );
         }
         // Invariant 3: TargetNotStaleAfterFullBuild
         if s.last_was_full {
-            assert_eq!(s.target_iface, s.iface_ver);
-            assert_eq!(s.target_body, s.body_ver);
+            assert!(!s.iface_dirty && !s.body_dirty);
         }
 
         let mut nexts = Vec::with_capacity(5);
-        if s.body_ver < MAX_VER {
-            for err in [false, true] {
-                nexts.push(ModelState {
-                    body_ver: s.body_ver + 1,
-                    has_type_err: err,
-                    last_was_fast: false,
-                    last_was_full: false,
-                    ..s
-                });
-            }
-        }
-        if s.iface_ver < MAX_VER {
+        for err in [false, true] {
             nexts.push(ModelState {
-                iface_ver: s.iface_ver + 1,
-                has_type_err: false,
+                body_dirty: true,
+                has_type_err: err,
                 last_was_fast: false,
                 last_was_full: false,
                 ..s
             });
         }
-        if s.iface_ver == s.target_iface {
-            // FastCheck never mutates target_iface or target_body.
+        nexts.push(ModelState {
+            iface_dirty: true,
+            has_type_err: false,
+            last_was_fast: false,
+            last_was_full: false,
+            ..s
+        });
+        if !s.iface_dirty {
+            // FastCheck never clears body_dirty (never mutates Cargo target/).
             nexts.push(ModelState {
                 last_check_ok: !s.has_type_err,
                 last_was_fast: true,
@@ -89,10 +80,9 @@ fn tla_model_check_carnage_gate_invariants() {
                 ..s
             });
         }
-        // FullCargoBuild
         nexts.push(ModelState {
-            target_iface: s.iface_ver,
-            target_body: s.body_ver,
+            iface_dirty: false,
+            body_dirty: false,
             last_check_ok: !s.has_type_err,
             last_was_fast: false,
             last_was_full: true,
@@ -105,7 +95,9 @@ fn tla_model_check_carnage_gate_invariants() {
             }
         }
     }
-    assert!(visited.len() > 100, "model space unexpectedly tiny");
+    // Collapsed quotient is tiny (<= 32 reachable states) yet proves 0..infinity.
+    assert!(visited.len() <= 32, "collapsed quotient unexpectedly large: {}", visited.len());
+    assert!(visited.len() >= 10, "collapsed quotient unexpectedly tiny: {}", visited.len());
 }
 
 /// Property + nemesis test: 256 deterministic mutations across concrete bodies vs
