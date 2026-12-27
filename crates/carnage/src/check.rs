@@ -136,7 +136,18 @@ pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), Strin
     let capture_target = root.join(".brs").join("capture-target");
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new("cargo");
-    cmd.args(["check", "--workspace"]);
+    cmd.arg("check");
+    if let Ok(pkg) = env::var("CARNAGE_PACKAGE")
+        && !pkg.is_empty()
+    {
+        cmd.args(["-p", &pkg]);
+    } else {
+        let is_member_only = fs::read_to_string(root.join("Cargo.toml"))
+            .is_ok_and(|s| s.contains("[package]") && !s.contains("[workspace]"));
+        if !is_member_only {
+            cmd.arg("--workspace");
+        }
+    }
     for flag in cargo_lock_offline_flags(root) {
         cmd.arg(flag);
     }

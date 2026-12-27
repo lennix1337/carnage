@@ -20,7 +20,7 @@ use daemon::{DaemonRequest, DaemonResponse};
 fn print_usage() {
     eprintln!("carnage — sub-second Rust check, hot-patched test, and velocity ratchet");
     eprintln!();
-    eprintln!("Usage: carnage <command> [-w <dir>] [--json]");
+    eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [--json]");
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
@@ -85,6 +85,16 @@ fn main() -> ExitCode {
                     i += 2;
                 } else {
                     eprintln!("missing path for --workspace");
+                    return ExitCode::from(2);
+                }
+            }
+            "--package" | "-p" => {
+                if let Some(pkg) = args.get(i + 1) {
+                    // SAFETY: single-threaded CLI arg parsing before any threads spawn.
+                    unsafe { env::set_var("CARNAGE_PACKAGE", pkg) };
+                    i += 2;
+                } else {
+                    eprintln!("missing crate name for --package");
                     return ExitCode::from(2);
                 }
             }
