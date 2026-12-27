@@ -363,25 +363,40 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     }
 }
 
-fn is_i64_type(ty: &Type) -> bool {
+fn scalar_type_name(ty: &Type) -> Option<&'static str> {
     if let Type::Path(tp) = ty {
-        tp.path.is_ident("i64")
-    } else {
-        false
+        if tp.path.is_ident("i64") {
+            return Some("i64");
+        }
+        if tp.path.is_ident("i32") {
+            return Some("i32");
+        }
+        if tp.path.is_ident("u64") {
+            return Some("u64");
+        }
+        if tp.path.is_ident("bool") {
+            return Some("bool");
+        }
     }
+    None
 }
 
-fn i64_fn_params(item_fn: &ItemFn) -> Option<Vec<String>> {
-    match &item_fn.sig.output {
-        ReturnType::Type(_, ty) if is_i64_type(ty) => {}
-        _ => return None,
-    }
+/// Extract `(param_names, param_types, ret_type)` for any concrete scalar function
+/// supported by `cranelift_cache.rs` (`i64`, `i32`, `u64`, `bool`).
+fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'static str)> {
+    let ret_ty = match &item_fn.sig.output {
+        ReturnType::Type(_, ty) => scalar_type_name(ty)?,
+        ReturnType::Default => return None,
+    };
     let mut names = Vec::new();
+    let mut types = Vec::new();
     for input in &item_fn.sig.inputs {
         match input {
-            FnArg::Typed(pat_ty) if is_i64_type(&pat_ty.ty) => {
+            FnArg::Typed(pat_ty) => {
+                let ty_name = scalar_type_name(&pat_ty.ty)?;
                 if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
                     names.push(pi.ident.to_string());
+                    types.push(ty_name);
                 } else {
                     return None;
                 }
@@ -389,7 +404,7 @@ fn i64_fn_params(item_fn: &ItemFn) -> Option<Vec<String>> {
             _ => return None,
         }
     }
-    Some(names)
+    Some((names, types, ret_ty))
 }
 
 fn transform_crate_lib(
@@ -412,13 +427,13 @@ fn transform_crate_lib(
     for item in &file.items {
         match item {
             Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
-                if let Some(params) = i64_fn_params(item_fn) {
+                if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {
                     let fn_name = item_fn.sig.ident.to_string();
                     let slot_ident = format!("BRS_SLOT_{}__{}", lib_name, fn_name);
                     let qual_key = format!("{crate_name}::{fn_name}");
                     patchable_fns.insert(qual_key.clone());
 
-                    let arg_types = vec!["i64"; params.len()].join(", ");
+                    let arg_types = param_types.join(", ");
                     let arg_names = params.join(", ");
 
                     out.push_str(&format!(
@@ -428,6 +443,7 @@ fn transform_crate_lib(
                         out.push_str(&attr.to_token_stream().to_string());
                         out.push('\n');
                     }
+                    let vis_str = item_fn.vis.to_token_stream().to_string();
                     let sig_str = item_fn.sig.to_token_stream().to_string();
                     let body_stmts: String = item_fn
                         .block
@@ -438,11 +454,11 @@ fn transform_crate_lib(
                         .join("\n");
 
                     out.push_str(&format!(
-                        "{sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __brs_p != 0 {{\n        let __brs_f: extern \"C\" fn({arg_types}) -> i64 = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Acquire);\n    if __brs_p != 0 {{\n        let __brs_f: extern \"C\" fn({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
                     ));
 
                     patch_arms.push(format!(
-                        "        \"{qual_key}\" => {{ {lib_name}::{slot_ident}.store(fn_ptr, Ordering::Relaxed); 0 }}"
+                        "        \"{qual_key}\" => {{ {lib_name}::{slot_ident}.store(fn_ptr, Ordering::Release); 0 }}"
                     ));
                     continue;
                 }
@@ -569,5 +585,29 @@ label = { path = "../label" }
         assert!(dst.join("nested/data.txt").exists());
         assert!(!dst.join("lib.rs").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transform_instruments_u64_i32_bool_and_preserves_pub_vis() {
+        let src = "pub fn is_valid(x: u64, y: i32) -> bool { x > 0 && y >= 0 }\n";
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "demo",
+            "demo",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert!(patchable.contains("demo::is_valid"));
+        assert!(out.contains("pub fn is_valid"));
+        assert!(out.contains("extern \"C\" fn(u64, i32) -> bool"));
+        assert!(out.contains("Ordering::Acquire"));
+        assert!(patch_arms[0].contains("Ordering::Release"));
     }
 }

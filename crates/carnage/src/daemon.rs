@@ -685,17 +685,32 @@ impl ResidentWorker {
             }
         }
 
-        // Path B: Scoped cargo test --lib on impacted crates only (skip doc-tests & unimpacted)
+        // Path B: Categorical symbol-scoped test fallback (Salsa-style early cutoff for `test`):
+        // 1. Always include `edited_crates` (fail-fast local tests first).
+        // 2. Add ONLY downstream crates that have at least one call-graph-impacted test
+        //    (skipping unaffected transitive rdeps).
+        let plan = self.callgraph.impacted_tests(&changed_fn_names);
         let mut scoped = edited_crates.clone();
-        for cname in &edited_crates {
-            for rdep in self.state.transitive_rdeps(cname) {
-                if !scoped.contains(&rdep) {
-                    scoped.push(rdep);
-                }
+        for t in &plan.impacted_tests {
+            if !scoped.contains(&t.crate_name) {
+                scoped.push(t.crate_name.clone());
+            }
+        }
+        // Fail-fast: if there are downstream crates too, run `edited_crates` first (~1-2s)
+        // so local test failures report immediately without compiling/linking rdeps.
+        if scoped.len() > edited_crates.len() {
+            let local_res = self.full_cargo_test(
+                "fn body outside cranelift fast-path; fail-fast local crate test".into(),
+                &edited_crates,
+                total_t0,
+                gate_ms,
+            )?;
+            if !local_res.ok {
+                return Ok(local_res);
             }
         }
         self.full_cargo_test(
-            "fn body outside cranelift fast-path; ran scoped cargo test".into(),
+            "fn body outside cranelift fast-path; ran symbol-scoped cargo test".into(),
             &scoped,
             total_t0,
             gate_ms,
