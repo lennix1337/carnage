@@ -147,15 +147,24 @@ fn run_bench(n: usize) -> Result<(), String> {
     let brs_p50 = percentile(&brs_times, 0.50);
     let brs_p95 = percentile(&brs_times, 0.95);
 
+    // Optional 3-way: if `BLOOD_BIN` or `blood` is installed, time warm `blood test` too.
+    let blood_bin = env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".to_string());
+    let blood_stats = bench_blood_test(&blood_bin, &root, n).ok();
+
     println!("Warm 1-line fn body test (fixtures/bench-ws, 6 crates, 11 tests, n={n}):");
-    println!("  cargo test : {:7.2} ms (p50)  {:7.2} ms (p95)", cargo_p50, cargo_p95);
+    println!("  cargo test   : {:7.2} ms (p50)  {:7.2} ms (p95)", cargo_p50, cargo_p95);
+    if let Some((bp50, bp95)) = blood_stats {
+        println!("  blood test   : {:7.2} ms (p50)  {:7.2} ms (p95)", bp50, bp95);
+    } else {
+        println!("  blood test   : (skipped: set BLOOD_BIN or install `blood` on PATH)");
+    }
     println!(
-        "  carnage test   : {:7.2} ms (p50)  {:7.2} ms (p95)  [{:.2}x]",
+        "  carnage test : {:7.2} ms (p50)  {:7.2} ms (p95)  [{:.2}x vs cargo]",
         brs_p50,
         brs_p95,
         cargo_p50 / brs_p50
     );
-    println!("  verified   : logic-bug fault failed tests (hot-patched body executed)");
+    println!("  verified     : logic-bug fault failed tests (hot-patched body executed)");
 
     if brs_p50 >= cargo_p50 {
         return Err(format!(
@@ -163,6 +172,37 @@ fn run_bench(n: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn bench_blood_test(blood_bin: &str, root: &Path, n: usize) -> Result<(f64, f64), String> {
+    let src = fs::read_to_string(root.join("examples/blood/incremental.blood"))
+        .map_err(|e| e.to_string())?;
+    let tmp = env::temp_dir().join(format!("carnage_blood_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    fs::write(
+        tmp.join("package.blood"),
+        "Package {\n    name: \"order\"\n    version: \"0.1.0\"\n    entry: \"order.main\"\n}\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let main_f = tmp.join("main.blood");
+    fs::write(&main_f, &src).map_err(|e| e.to_string())?;
+
+    // Warmup
+    let warmup = time_cmd(Command::new(blood_bin).arg("test").current_dir(&tmp));
+    if warmup.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("blood not available".to_string());
+    }
+    let mut times = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut_src = src.replacen("{ 20 }", &format!("{{ {} - {} }}", 20 + i + 1, i + 1), 1);
+        fs::write(&main_f, &mut_src).map_err(|e| e.to_string())?;
+        times.push(time_cmd(Command::new(blood_bin).arg("test").current_dir(&tmp))?);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok((percentile(&times, 0.50), percentile(&times, 0.95)))
 }
 
 fn main() {

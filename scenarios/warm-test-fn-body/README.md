@@ -14,7 +14,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 |---|---:|---:|---:|---:|---|
 | `cargo test --workspace` (Rust 1.101.0) | 1,321.12 ms | 1,338.48 ms | +3,130 KB | 1.0x | [bench.rs](./bench.rs) |
 | `cargo test --workspace --lib` (Rust 1.101.0) | 1,006.17 ms | 1,039.89 ms | +2,999 KB | 1.3x | [bench.rs](./bench.rs) |
-| Blood 0.0.24 (`executed=8 cached=3`) | 202.09 ms | 1,824.52 ms | n/a | 6.5x | [benchmarks.md](../../docs/benchmarks.md) |
+| Blood 0.0.24 (`executed=8 cached=3`) | 202.09 ms | 1,824.52 ms | n/a | 6.5x | [bench.rs](./bench.rs) |
 | **`carnage test`** (daemon + Cranelift hot-patch) | **48.02 ms** | **50.40 ms** | **0 KB** | **27.5x** | [bench.rs](./bench.rs) |
 
 Here's how,
