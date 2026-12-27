@@ -4,7 +4,7 @@ Blood ships a built-in **deterministic test VM** (`--engine vm`) for `blood test
 
 Rust does not ship a built-in test VM, but its trait system and zero-cost abstractions let you run the exact same deterministic tests natively at microsecond and nanosecond speed.
 
-[Runnable examples](../../examples/) · [divan benchmark](../../examples/benches/release_runtime.rs)
+[Dedicated `divan` benchmark](../../examples/benches/deterministic_testing.rs)
 
 ---
 
@@ -92,5 +92,5 @@ assert!(matches!(airlock::explore(Airlock { interlock: false }), Verdict::Counte
 
 ```bash
 cargo test -p blood-examples
-cargo bench -p blood-examples --bench release_runtime
+cargo bench -p blood-examples --bench deterministic_testing
 ```
