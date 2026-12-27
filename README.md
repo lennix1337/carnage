@@ -32,10 +32,10 @@ Blood's `query-v2` engine checks and caches individual definitions (**22.96 ms**
 
 ### Cargo vs `rustc`
 
-Rust splits compilation across two tools: **Cargo** manages the workspace dependency graph and invokes **`rustc`** once per crate.
+**Cargo** manages the workspace graph and runs **`rustc`** once per crate.
 
-- **Cargo** invalidates a crate's `.rmeta` (the compiled crate metadata of types, signatures, and trait impls that downstream crates read) on any edit, cascading rebuilds and relinking across downstream crates.
-- **`rustc`** caches `typeck` and `mir_borrowck`, but still re-parses every file in the crate, re-encodes `.rmeta`, and writes its dependency graph on every run.
+- **Cargo** invalidates `.rmeta` (the crate's compiled type metadata) on any edit and rebuilds downstream crates.
+- **`rustc`** caches `typeck` and `mir_borrowck`, but still re-parses every file, re-encodes `.rmeta`, and writes its dep-graph.
 
 On an Apple M5 Ultra (6-crate workspace, 11 tests, [full logs](docs/benchmarks.md)):
 
