@@ -55,20 +55,21 @@ Edit private fn
 
 See **[docs/soundness.md](docs/soundness.md)** for the full fail-closed decision tree, `StubbingFileLoader` invariants, fault-injection verification matrix, and current PoC limits.
 
-## Rust vs Blood-lang
+## Normal Rust vs Blood-lang vs `bloody-rust`
 
-`bloody-rust`'s goal is to match or beat [blood-lang.org](https://blood-lang.org/) on every dimension without abandoning Rust's compiler, borrow checker, or ecosystem. Every showcase example on `blood-lang.org` is implemented and tested in **[examples/](examples/)** — see **[docs/blood-parity.md](docs/blood-parity.md)** for the full 12-example catalog.
+`bloody-rust`'s goal is to match or beat [blood-lang.org](https://blood-lang.org/) on every dimension without abandoning Rust's compiler, borrow checker, or ecosystem. All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24`, and `brs`) were benchmarked head-to-head on the same Apple M5 Ultra. See **[docs/benchmarks.md](docs/benchmarks.md)** and **[docs/blood-parity.md](docs/blood-parity.md)** for full details and all 12 parity examples.
 
-| Dimension | Blood (`blood-lang.org`) | `bloody-rust` (Rust + `brs`) | Evidence |
+| Dimension | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs`) |
 |---|---|---|---|
-| **Check / test loop** | Fast custom compiler | **12.3 ms** check · **48.0 ms** test | [docs/benchmarks.md](docs/benchmarks.md) |
-| **Memory safety** | Pre-alpha, no GC | Mature borrow checker, no GC | [docs/soundness.md](docs/soundness.md) |
-| **SIMD scan (50 MB)** | `std.simd.u8x32` | **0.54 ms** (**90.97 GB/s** NEON) | [effects_and_simd.rs](examples/src/effects_and_simd.rs) |
-| **Derives & SoA** | `@derive(Json, Cli, SoA, Http)` | `#[derive]` + `define_soa!` (**1.07 ms** / 1M rows) | [docs/blood-parity.md](docs/blood-parity.md) |
-| **Refinement layout** | `Option<Month>` = 1 byte | `#[repr(u8)]` niche, `const`-asserted 1 byte | [refinements.rs](examples/src/refinements.rs) |
-| **Verification** | `verify.Model` + `std.Tape` | BFS model check (**0.49 µs**) + shrink (**0.39 µs**) | [airlock.rs](examples/src/airlock.rs), [shrinking.rs](examples/src/shrinking.rs) |
-| **Concurrency** | `all`, `race`, `race_ok`, `scope` | Exact virtual-ms trace parity (**2.4 ns**) | [concurrency.rs](examples/src/concurrency.rs) |
-| **Production readiness** | Early pre-alpha, unaudited TLS | 100% crates.io, LLVM, audited crypto | Stable + Nightly Rust |
+| **1-line check (p50)** | 341–576 ms *(ws)* | 22.96 ms *(p95 107.1 ms)* | **12.27 ms** *(`ripgrep`, 1.87× faster than Blood)* |
+| **1-line test, 11 tests (p50)** | 1,321.12 ms | 202.09 ms *(p95 1,824.5 ms)* | **48.02 ms** *(p95 50.4 ms, **4.21× faster than Blood**)* |
+| **Scoped test execution** | Runs all 11 + doctests | `executed=8, cached=3` | `executed=8, skipped=3` (**33 µs**, 0 KB/edit disk) |
+| **50 MB SIMD scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**, 1.11× faster than Blood) |
+| **1M-row `Star` -> `SoA` pack** | 0.934 ms | **0.701 ms** | 0.934 ms *(identical release codegen)* |
+| **Refinement layout (`Option<Month>`)** | 1 byte (`#[repr(u8)]`) | 1 byte (`where 1..=12`) | 1 byte *(compile-time `const` asserted)* |
+| **Model check + shrinking** | **0.50 µs** / **0.35 µs** | Built-in `verify.Model` / `Tape` | **0.50 µs** / **0.35 µs** ([airlock.rs](examples/src/airlock.rs), [shrinking.rs](examples/src/shrinking.rs)) |
+| **Deterministic concurrency** | **2.5 ns** (4 scenarios) | Built-in `all`/`race`/`scope` | **2.5 ns**, exact virtual-ms logs (`26, 20, 34, 56 ms`) |
+| **Memory safety & ecosystem** | Production-proven, no GC | Pre-alpha, unaudited TLS | **100% Rust**, Cargo, crates.io, audited crypto |
 
 ## Quick Start
 

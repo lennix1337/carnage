@@ -23,6 +23,12 @@ macro_rules! define_soa {
                 Self::default()
             }
 
+            pub fn with_capacity(cap: usize) -> Self {
+                Self {
+                    $($field: Vec::with_capacity(cap),)*
+                }
+            }
+
             pub fn push(&mut self, row: $name) {
                 $(self.$field.push(row.$field);)*
             }
@@ -47,7 +53,7 @@ define_soa! {
 }
 
 pub fn pack(rows: &[Star]) -> StarSoA {
-    let mut stars = StarSoA::new();
+    let mut stars = StarSoA::with_capacity(rows.len());
     for &row in rows {
         stars.push(row);
     }

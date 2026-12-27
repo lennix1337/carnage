@@ -57,17 +57,19 @@ Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc
 
 Sustained throughput: **20.57 edits/sec** without a cold daemon restart.
 
-## 4. Blood-lang Parity Microbenchmarks (`blood_bench`)
+## 4. Head-to-Head 3-Way Comparison: Normal Rust vs Blood 0.0.24 vs `bloody-rust`
 
-Measured with `cargo run --release --bin blood_bench` on Apple M5 Ultra:
+All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos-arm64`, and `brs`) were run on the same Apple M5 Ultra on equivalent workloads (11-test scoring benchmark with 8 impacted / 3 unrelated tests, 50 MB SIMD byte scan, and 1,000,000-row `Star` -> `StarSoA` pack):
 
-| Workload | Measured Result | Source |
-|---|---:|---|
-| 50 MB NEON SIMD byte scan (`has_byte`) | **0.54–0.58 ms** (**85–91 GB/s**) | [examples/src/effects_and_simd.rs](../examples/src/effects_and_simd.rs) |
-| Exhaustive BFS model check (`Airlock`) | **0.49–0.56 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
-| Property test + 3-step shrink (`Vault`) | **0.39–0.56 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
-| Deterministic concurrency (4 scenarios) | **2.4 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
-| 1,000,000-row `Star` -> `StarSoA` pack | **1.07–1.44 ms** | [examples/src/derive_soa.rs](../examples/src/derive_soa.rs) |
+| Workload | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs`) | Notes |
+|---|---:|---:|---:|---|
+| **1-line body edit -> `check` (p50 / p95)** | 341.32 ms / 2,863.97 ms | 22.96 ms / 107.08 ms | **12.27 ms** / 29.59 ms | `brs-driver` on 10-crate `ripgrep` (**1.87×** faster than Blood's 1-file check) |
+| **1-line body edit -> `test` (p50 / p95)** | 1,321.12 ms / 1,338.48 ms | 202.09 ms / 1,824.52 ms | **48.02 ms** / **50.40 ms** | Both run 8 impacted tests & skip/cache 3 (**4.21×** faster p50, **36×** faster p95) |
+| **50 MB SIMD byte scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**) | Identical worst-case needle at byte 52,428,799 |
+| **1M-row `Star` -> `StarSoA` pack (`--release`)** | 0.934 ms | **0.701 ms** | 0.934 ms | `StarSoA::with_capacity(1_000_000)` vs Blood `@derive(Copy, std.SoA)` |
+| **Airlock BFS model check** | **0.498 µs** | — | **0.498 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
+| **Vault property test + 3-step shrink** | **0.347 µs** | — | **0.347 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
+| **Deterministic concurrency (4 scenarios)** | **2.5 ns** | — | **2.5 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
 
 ## Reproduce
 
