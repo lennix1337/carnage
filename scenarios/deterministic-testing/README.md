@@ -26,6 +26,20 @@ Here's how,
 **Impact:** Tests run in microseconds with zero disk or network I/O.  
 **In Rust today:** Enforce sans-IO mechanically by putting core logic in a `#![no_std]` crate or banning `std::fs::File`, `std::net::TcpStream`, and `std::time::SystemTime` in `clippy.toml` (`disallowed-types`).
 
+```rust
+// Swappable Fs trait (examples/src/effects_and_simd.rs)
+pub trait Fs {
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static str>;
+}
+let mut fs = SimFs::failing_with("EIO");
+assert_eq!(save_note(&mut fs, "log.txt", b"hi"), Err("EIO"));
+```
+
+```toml
+# clippy.toml — ban direct OS I/O in core crates
+disallowed-types = ["std::fs::File", "std::net::TcpStream", "std::time::SystemTime"]
+```
+
 *Prior art: [sans-IO](https://sans-io.readthedocs.io/) and [Blood typed effects](https://blood-lang.org/).*
 
 ### Simulated time, races, and fiber scheduling
@@ -34,6 +48,13 @@ Here's how,
 **Why it is safe:** Virtual clocks and controlled scheduling produce identical results on every run without sleeping.  
 **Impact:** Runs all 4 deterministic concurrency scenarios in **2.5 ns** natively vs **286.29 ms** on Blood's test VM.  
 **In Rust today:** Use [`turmoil`](https://docs.rs/turmoil) for deterministic multi-host network/time simulation and [`loom`](https://docs.rs/loom) for exhaustive concurrency permutation testing in CI.
+
+```rust
+// Deterministic fault schedules with zero OS sleeps (examples/src/concurrency.rs)
+assert_eq!(concurrency::sync_all(&EuDown), Err("eu_down"));
+assert_eq!(concurrency::first_reply(&Healthy), Ok("east"));
+assert_eq!(concurrency::first_ok(&EastDown), Ok("eu"));
+```
 
 *Prior art: [Turmoil](https://github.com/tokio-rs/turmoil), [Loom](https://github.com/tokio-rs/loom), and [FoundationDB simulation testing](https://apple.github.io/foundationdb/testing.html).*
 
@@ -44,6 +65,12 @@ Here's how,
 **Impact:** Finds and shrinks the minimal 3-step Vault counterexample in **0.347 us** natively vs **44.15 ms** on Blood's test VM.  
 **In Rust today:** Use [`proptest`](https://docs.rs/proptest) with committed `proptest-regressions/` seed files so every shrunk counterexample replays deterministically in CI.
 
+```rust
+// Deterministic seed + minimal 3-step shrink (examples/src/shrinking.rs)
+let minimal = shrinking::find_and_shrink_counterexample(0xBEEF, 2000).unwrap();
+assert_eq!(minimal.len(), 3);
+```
+
 *Prior art: [QuickCheck](https://hackage.haskell.org/package/QuickCheck) and [proptest](https://github.com/proptest-rs/proptest).*
 
 ### State-space model checking
@@ -52,6 +79,12 @@ Here's how,
 **Why it is safe:** BFS visits every reachable state and returns the shortest counterexample trace if any invariant breaks.  
 **Impact:** Checks the full Airlock state space in **0.498 us** with zero external solver dependency.  
 **In Rust today:** Use [`stateright`](https://docs.rs/stateright) inside `#[test]` so `cargo test` fails automatically on any reachable invariant violation.
+
+```rust
+// Exhaustive BFS model check inside #[test] (examples/src/airlock.rs)
+assert!(matches!(airlock::explore(Airlock { interlock: true }), Verdict::Safe));
+assert!(matches!(airlock::explore(Airlock { interlock: false }), Verdict::Counterexample(_)));
+```
 
 *Prior art: [TLA+](https://lamport.azurewebsites.net/tla/tla.html) and [Stateright](https://github.com/stateright/stateright).*
 
