@@ -3,54 +3,54 @@
     <linearGradient id="fadeL" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
       <stop offset="22%" stop-color="#64748b" stop-opacity="0.35"/>
-      <stop offset="68%" stop-color="#c2410c" stop-opacity="0.75"/>
-      <stop offset="100%" stop-color="#be123c" stop-opacity="0.95"/>
+      <stop offset="68%" stop-color="#be123c" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#c2410c" stop-opacity="0.95"/>
     </linearGradient>
     <linearGradient id="fadeR" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#be123c" stop-opacity="0.95"/>
-      <stop offset="32%" stop-color="#c2410c" stop-opacity="0.75"/>
+      <stop offset="0%" stop-color="#c2410c" stop-opacity="0.95"/>
+      <stop offset="32%" stop-color="#be123c" stop-opacity="0.75"/>
       <stop offset="78%" stop-color="#64748b" stop-opacity="0.35"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
     <linearGradient id="fadeLSub" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
       <stop offset="35%" stop-color="#94a3b8" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#c2410c" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#be123c" stop-opacity="0.75"/>
     </linearGradient>
     <linearGradient id="fadeRSub" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#c2410c" stop-opacity="0.8"/>
+      <stop offset="0%" stop-color="#be123c" stop-opacity="0.75"/>
       <stop offset="65%" stop-color="#94a3b8" stop-opacity="0.45"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="emblemGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#e11d48"/>
-      <stop offset="50%" stop-color="#be123c"/>
-      <stop offset="100%" stop-color="#c2410c"/>
+    <linearGradient id="gearGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="48%" stop-color="#c2410c"/>
+      <stop offset="100%" stop-color="#be123c"/>
     </linearGradient>
     <linearGradient id="dropGrad" x1="50%" y1="0%" x2="50%" y2="100%">
-      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.95"/>
-      <stop offset="45%" stop-color="#be123c" stop-opacity="0.95"/>
-      <stop offset="100%" stop-color="#9f1239" stop-opacity="0.95"/>
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="42%" stop-color="#be123c"/>
+      <stop offset="100%" stop-color="#9f1239"/>
     </linearGradient>
   </defs>
   <rect width="1344" height="336" fill="#ffffff"/>
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 790,168 L 867,168 L 897,150 L 1017,150 L 1042,168 L 1212,168" stroke="url(#fadeR)" stroke-width="1.6"/>
-    <path d="M 554,168 L 477,168 L 447,150 L 327,150 L 302,168 L 132,168" stroke="url(#fadeL)" stroke-width="1.6"/>
-    <path d="M 790,168 L 867,168 L 897,186 L 1017,186 L 1042,168 L 1172,168" stroke="url(#fadeRSub)" stroke-width="1.2"/>
-    <path d="M 554,168 L 477,168 L 447,186 L 327,186 L 302,168 L 172,168" stroke="url(#fadeLSub)" stroke-width="1.2"/>
-    <path d="M 774,136 L 837,136 L 867,112 L 982,112 L 1008,134 L 1142,134" stroke="url(#fadeR)" stroke-width="1.4"/>
-    <path d="M 570,136 L 507,136 L 477,112 L 362,112 L 336,134 L 202,134" stroke="url(#fadeL)" stroke-width="1.4"/>
-    <path d="M 774,200 L 837,200 L 867,224 L 982,224 L 1008,202 L 1142,202" stroke="url(#fadeR)" stroke-width="1.4"/>
-    <path d="M 570,200 L 507,200 L 477,224 L 362,224 L 336,202 L 202,202" stroke="url(#fadeL)" stroke-width="1.4"/>
-    <path d="M 756,104 L 814,104 L 842,82 L 947,82 L 970,100 L 1087,100" stroke="url(#fadeRSub)" stroke-width="1.0"/>
-    <path d="M 588,104 L 530,104 L 502,82 L 397,82 L 374,100 L 257,100" stroke="url(#fadeLSub)" stroke-width="1.0"/>
-    <path d="M 756,232 L 814,232 L 842,254 L 947,254 L 970,236 L 1087,236" stroke="url(#fadeRSub)" stroke-width="1.0"/>
-    <path d="M 588,232 L 530,232 L 502,254 L 397,254 L 374,236 L 257,236" stroke="url(#fadeLSub)" stroke-width="1.0"/>
-    <path d="M 812,154 L 877,154 L 894,136 L 957,136" stroke="url(#fadeRSub)" stroke-width="0.9"/>
-    <path d="M 532,154 L 467,154 L 450,136 L 387,136" stroke="url(#fadeLSub)" stroke-width="0.9"/>
-    <path d="M 812,182 L 877,182 L 894,200 L 957,200" stroke="url(#fadeRSub)" stroke-width="0.9"/>
-    <path d="M 532,182 L 467,182 L 450,200 L 387,200" stroke="url(#fadeLSub)" stroke-width="0.9"/>
+    <path d="M 794,168 L 867,168 L 897,150 L 1017,150 L 1042,168 L 1212,168" stroke="url(#fadeR)" stroke-width="1.6"/>
+    <path d="M 550,168 L 477,168 L 447,150 L 327,150 L 302,168 L 132,168" stroke="url(#fadeL)" stroke-width="1.6"/>
+    <path d="M 794,168 L 867,168 L 897,186 L 1017,186 L 1042,168 L 1172,168" stroke="url(#fadeRSub)" stroke-width="1.2"/>
+    <path d="M 550,168 L 477,168 L 447,186 L 327,186 L 302,168 L 172,168" stroke="url(#fadeLSub)" stroke-width="1.2"/>
+    <path d="M 786,134 L 842,134 L 870,112 L 982,112 L 1008,134 L 1142,134" stroke="url(#fadeR)" stroke-width="1.4"/>
+    <path d="M 558,134 L 502,134 L 474,112 L 362,112 L 336,134 L 202,134" stroke="url(#fadeL)" stroke-width="1.4"/>
+    <path d="M 786,202 L 842,202 L 870,224 L 982,224 L 1008,202 L 1142,202" stroke="url(#fadeR)" stroke-width="1.4"/>
+    <path d="M 558,202 L 502,202 L 474,224 L 362,224 L 336,202 L 202,202" stroke="url(#fadeL)" stroke-width="1.4"/>
+    <path d="M 768,102 L 820,102 L 846,82 L 947,82 L 970,100 L 1087,100" stroke="url(#fadeRSub)" stroke-width="1.0"/>
+    <path d="M 576,102 L 524,102 L 498,82 L 397,82 L 374,100 L 257,100" stroke="url(#fadeLSub)" stroke-width="1.0"/>
+    <path d="M 768,234 L 820,234 L 846,254 L 947,254 L 970,236 L 1087,236" stroke="url(#fadeRSub)" stroke-width="1.0"/>
+    <path d="M 576,234 L 524,234 L 498,254 L 397,254 L 374,236 L 257,236" stroke="url(#fadeLSub)" stroke-width="1.0"/>
+    <path d="M 816,154 L 877,154 L 894,136 L 957,136" stroke="url(#fadeRSub)" stroke-width="0.9"/>
+    <path d="M 528,154 L 467,154 L 450,136 L 387,136" stroke="url(#fadeLSub)" stroke-width="0.9"/>
+    <path d="M 816,182 L 877,182 L 894,200 L 957,200" stroke="url(#fadeRSub)" stroke-width="0.9"/>
+    <path d="M 528,182 L 467,182 L 450,200 L 387,200" stroke="url(#fadeLSub)" stroke-width="0.9"/>
     <path d="M 922,123 L 1062,123 L 1082,144 L 1232,144" stroke="url(#fadeRSub)" stroke-width="0.8"/>
     <path d="M 422,123 L 282,123 L 262,144 L 112,144" stroke="url(#fadeLSub)" stroke-width="0.8"/>
     <path d="M 922,213 L 1062,213 L 1082,192 L 1232,192" stroke="url(#fadeRSub)" stroke-width="0.8"/>
@@ -58,75 +58,75 @@
   </g>
   <g stroke="#94a3b8" stroke-width="0.9" opacity="0.55">
     <line x1="446" y1="98" x2="446" y2="90"/>
-    <line x1="439" y1="98" x2="439" y2="93.5"/>
-    <line x1="432" y1="98" x2="432" y2="93.5"/>
-    <line x1="425" y1="98" x2="425" y2="93.5"/>
-    <line x1="418" y1="98" x2="418" y2="90"/>
-    <line x1="411" y1="98" x2="411" y2="93.5"/>
-    <line x1="404" y1="98" x2="404" y2="93.5"/>
-    <line x1="397" y1="98" x2="397" y2="93.5"/>
-    <line x1="390" y1="98" x2="390" y2="90"/>
-    <line x1="383" y1="98" x2="383" y2="93.5"/>
-    <line x1="376" y1="98" x2="376" y2="93.5"/>
-    <line x1="369" y1="98" x2="369" y2="93.5"/>
-    <line x1="362" y1="98" x2="362" y2="90"/>
     <line x1="446" y1="238" x2="446" y2="246"/>
+    <line x1="439" y1="98" x2="439" y2="93.5"/>
     <line x1="439" y1="238" x2="439" y2="242.5"/>
+    <line x1="432" y1="98" x2="432" y2="93.5"/>
     <line x1="432" y1="238" x2="432" y2="242.5"/>
+    <line x1="425" y1="98" x2="425" y2="93.5"/>
     <line x1="425" y1="238" x2="425" y2="242.5"/>
+    <line x1="418" y1="98" x2="418" y2="90"/>
     <line x1="418" y1="238" x2="418" y2="246"/>
+    <line x1="411" y1="98" x2="411" y2="93.5"/>
     <line x1="411" y1="238" x2="411" y2="242.5"/>
+    <line x1="404" y1="98" x2="404" y2="93.5"/>
     <line x1="404" y1="238" x2="404" y2="242.5"/>
+    <line x1="397" y1="98" x2="397" y2="93.5"/>
     <line x1="397" y1="238" x2="397" y2="242.5"/>
+    <line x1="390" y1="98" x2="390" y2="90"/>
     <line x1="390" y1="238" x2="390" y2="246"/>
+    <line x1="383" y1="98" x2="383" y2="93.5"/>
     <line x1="383" y1="238" x2="383" y2="242.5"/>
+    <line x1="376" y1="98" x2="376" y2="93.5"/>
     <line x1="376" y1="238" x2="376" y2="242.5"/>
+    <line x1="369" y1="98" x2="369" y2="93.5"/>
     <line x1="369" y1="238" x2="369" y2="242.5"/>
+    <line x1="362" y1="98" x2="362" y2="90"/>
     <line x1="362" y1="238" x2="362" y2="246"/>
     <line x1="306" y1="156" x2="306" y2="180"/>
     <line x1="298" y1="156" x2="298" y2="180"/>
     <line x1="898" y1="98" x2="898" y2="90"/>
-    <line x1="905" y1="98" x2="905" y2="93.5"/>
-    <line x1="912" y1="98" x2="912" y2="93.5"/>
-    <line x1="919" y1="98" x2="919" y2="93.5"/>
-    <line x1="926" y1="98" x2="926" y2="90"/>
-    <line x1="933" y1="98" x2="933" y2="93.5"/>
-    <line x1="940" y1="98" x2="940" y2="93.5"/>
-    <line x1="947" y1="98" x2="947" y2="93.5"/>
-    <line x1="954" y1="98" x2="954" y2="90"/>
-    <line x1="961" y1="98" x2="961" y2="93.5"/>
-    <line x1="968" y1="98" x2="968" y2="93.5"/>
-    <line x1="975" y1="98" x2="975" y2="93.5"/>
-    <line x1="982" y1="98" x2="982" y2="90"/>
     <line x1="898" y1="238" x2="898" y2="246"/>
+    <line x1="905" y1="98" x2="905" y2="93.5"/>
     <line x1="905" y1="238" x2="905" y2="242.5"/>
+    <line x1="912" y1="98" x2="912" y2="93.5"/>
     <line x1="912" y1="238" x2="912" y2="242.5"/>
+    <line x1="919" y1="98" x2="919" y2="93.5"/>
     <line x1="919" y1="238" x2="919" y2="242.5"/>
+    <line x1="926" y1="98" x2="926" y2="90"/>
     <line x1="926" y1="238" x2="926" y2="246"/>
+    <line x1="933" y1="98" x2="933" y2="93.5"/>
     <line x1="933" y1="238" x2="933" y2="242.5"/>
+    <line x1="940" y1="98" x2="940" y2="93.5"/>
     <line x1="940" y1="238" x2="940" y2="242.5"/>
+    <line x1="947" y1="98" x2="947" y2="93.5"/>
     <line x1="947" y1="238" x2="947" y2="242.5"/>
+    <line x1="954" y1="98" x2="954" y2="90"/>
     <line x1="954" y1="238" x2="954" y2="246"/>
+    <line x1="961" y1="98" x2="961" y2="93.5"/>
     <line x1="961" y1="238" x2="961" y2="242.5"/>
+    <line x1="968" y1="98" x2="968" y2="93.5"/>
     <line x1="968" y1="238" x2="968" y2="242.5"/>
+    <line x1="975" y1="98" x2="975" y2="93.5"/>
     <line x1="975" y1="238" x2="975" y2="242.5"/>
+    <line x1="982" y1="98" x2="982" y2="90"/>
     <line x1="982" y1="238" x2="982" y2="246"/>
     <line x1="1038" y1="156" x2="1038" y2="180"/>
     <line x1="1046" y1="156" x2="1046" y2="180"/>
   </g>
   <g>
-    <circle cx="514" cy="168" r="3.2" fill="#d97706"/>
-    <circle cx="830" cy="168" r="3.2" fill="#d97706"/>
-    <circle cx="477" cy="168" r="2.5" fill="#be123c"/>
-    <circle cx="867" cy="168" r="2.5" fill="#be123c"/>
-    <circle cx="362" cy="112" r="2.2" fill="#c2410c"/>
-    <circle cx="982" cy="112" r="2.2" fill="#c2410c"/>
-    <circle cx="362" cy="224" r="2.2" fill="#c2410c"/>
-    <circle cx="982" cy="224" r="2.2" fill="#c2410c"/>
-    <circle cx="387" cy="136" r="2.0" fill="#be123c"/>
-    <circle cx="957" cy="136" r="2.0" fill="#be123c"/>
-    <circle cx="387" cy="200" r="2.0" fill="#be123c"/>
-    <circle cx="957" cy="200" r="2.0" fill="#be123c"/>
+    <circle cx="512" cy="168" r="3.2" fill="#d97706"/>
+    <circle cx="832" cy="168" r="3.2" fill="#d97706"/>
+    <circle cx="477" cy="168" r="2.5" fill="#c2410c"/>
+    <circle cx="867" cy="168" r="2.5" fill="#c2410c"/>
+    <circle cx="362" cy="112" r="2.2" fill="#be123c"/>
+    <circle cx="982" cy="112" r="2.2" fill="#be123c"/>
+    <circle cx="362" cy="224" r="2.2" fill="#be123c"/>
+    <circle cx="982" cy="224" r="2.2" fill="#be123c"/>
+    <circle cx="387" cy="136" r="2.0" fill="#c2410c"/>
+    <circle cx="957" cy="136" r="2.0" fill="#c2410c"/>
+    <circle cx="387" cy="200" r="2.0" fill="#c2410c"/>
+    <circle cx="957" cy="200" r="2.0" fill="#c2410c"/>
     <circle cx="202" cy="134" r="2.0" fill="#64748b"/>
     <circle cx="1142" cy="134" r="2.0" fill="#64748b"/>
     <circle cx="202" cy="202" r="2.0" fill="#64748b"/>
@@ -136,79 +136,58 @@
     <circle cx="257" cy="236" r="1.8" fill="#64748b"/>
     <circle cx="1087" cy="236" r="1.8" fill="#64748b"/>
   </g>
-  <g fill="none" stroke="#94a3b8" stroke-width="0.9" opacity="0.55">
-    <circle cx="672.0" cy="168.0" r="118" stroke-dasharray="6 4"/>
-    <line x1="672" y1="54" x2="672" y2="44" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="729" y1="69.27" x2="734" y2="60.61" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="770.73" y1="111" x2="779.39" y2="106" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="786" y1="168" x2="796" y2="168" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="770.73" y1="225" x2="779.39" y2="230" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="729" y1="266.73" x2="734" y2="275.39" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="672" y1="282" x2="672" y2="292" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="615" y1="266.73" x2="610" y2="275.39" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="573.27" y1="225" x2="564.61" y2="230" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="558" y1="168" x2="548" y2="168" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="573.27" y1="111" x2="564.61" y2="106" stroke="#c2410c" stroke-width="1.6"/>
-    <line x1="615" y1="69.27" x2="610" y2="60.61" stroke="#c2410c" stroke-width="1.6"/>
-  </g>
-  <g stroke="none">
-    <polygon points="672,62 763.8,115 709,103.91" fill="rgba(225,29,72,0.16)"/>
-    <polygon points="672,62 580.2,115 635,103.91" fill="rgba(234,88,12,0.10)"/>
-    <polygon points="672,274 763.8,221 709,232.09" fill="rgba(234,88,12,0.10)"/>
-    <polygon points="672,274 580.2,221 635,232.09" fill="rgba(225,29,72,0.16)"/>
-    <polygon points="763.8,115 763.8,221 746,168" fill="rgba(234,88,12,0.10)"/>
-    <polygon points="580.2,221 580.2,115 598,168" fill="rgba(234,88,12,0.10)"/>
-  </g>
-  <g fill="none" stroke-linejoin="round" stroke-linecap="round">
-    <polygon points="672,62 763.8,115 763.8,221 672,274 580.2,221 580.2,115" stroke="url(#emblemGrad)" stroke-width="2.4"/>
-    <polygon points="709,103.91 746,168 709,232.09 635,232.09 598,168 635,103.91" stroke="#c2410c" stroke-width="1.4" opacity="0.85"/>
-    <polygon points="672,126 708.37,147 708.37,189 672,210 635.63,189 635.63,147" stroke="#be123c" stroke-width="1.3" opacity="0.9"/>
-    <line x1="672" y1="62" x2="709" y2="103.91" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="672" y1="62" x2="635" y2="103.91" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="672" y1="62" x2="672" y2="126" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="709" y1="103.91" x2="672" y2="126" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-    <line x1="763.8" y1="115" x2="746" y2="168" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="763.8" y1="115" x2="709" y2="103.91" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="763.8" y1="115" x2="708.37" y2="147" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="746" y1="168" x2="708.37" y2="147" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-    <line x1="763.8" y1="221" x2="709" y2="232.09" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="763.8" y1="221" x2="746" y2="168" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="763.8" y1="221" x2="708.37" y2="189" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="709" y1="232.09" x2="708.37" y2="189" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-    <line x1="672" y1="274" x2="635" y2="232.09" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="672" y1="274" x2="709" y2="232.09" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="672" y1="274" x2="672" y2="210" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="635" y1="232.09" x2="672" y2="210" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-    <line x1="580.2" y1="221" x2="598" y2="168" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="580.2" y1="221" x2="635" y2="232.09" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="580.2" y1="221" x2="635.63" y2="189" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="598" y1="168" x2="635.63" y2="189" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-    <line x1="580.2" y1="115" x2="635" y2="103.91" stroke="#be123c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="580.2" y1="115" x2="598" y2="168" stroke="#c2410c" stroke-width="1.0" opacity="0.7"/>
-    <line x1="580.2" y1="115" x2="635.63" y2="147" stroke="#e11d48" stroke-width="0.9" opacity="0.55"/>
-    <line x1="635" y1="103.91" x2="635.63" y2="147" stroke="#d97706" stroke-width="0.85" opacity="0.6"/>
-  </g>
-  <g stroke-linejoin="round">
-    <polygon points="672,134 650,174 672,170" fill="rgba(190,18,60,0.24)" stroke="#e11d48" stroke-width="1.4"/>
-    <polygon points="672,134 694,174 672,170" fill="rgba(225,29,72,0.16)" stroke="#be123c" stroke-width="1.4"/>
-    <polygon points="650,174 672,200 672,170" fill="rgba(225,29,72,0.16)" stroke="#c2410c" stroke-width="1.4"/>
-    <polygon points="694,174 672,200 672,170" fill="rgba(190,18,60,0.24)" stroke="#9f1239" stroke-width="1.4"/>
-    <polygon points="672,134 694,174 672,200 650,174" fill="none" stroke="url(#dropGrad)" stroke-width="2.2"/>
-    <circle cx="672" cy="170" r="4.2" fill="#be123c"/>
-    <circle cx="672" cy="170" r="2.0" fill="#ffffff"/>
+  <g>
+    <path d="M 673.87,64.02 L 678.3,51.17 L 685.62,51.8 L 687.81,65.21 L 696.96,67.04 L 704.14,55.5 L 711.14,57.74 L 710.28,71.3 L 718.8,75.12 L 728.37,65.47 L 734.69,69.21 L 730.84,82.25 L 738.29,87.87 L 749.77,80.59 L 755.1,85.64 L 748.45,97.49 L 754.46,104.63 L 767.27,100.08 L 771.35,106.2 L 762.22,116.27 L 766.5,124.57 L 779.99,122.98 L 782.61,129.85 L 771.47,137.64 L 773.79,146.68 L 787.3,148.14 L 788.32,155.42 L 775.73,160.54 L 775.98,169.87 L 788.83,174.3 L 788.2,181.62 L 774.79,183.81 L 772.96,192.96 L 784.5,200.14 L 782.26,207.14 L 768.7,206.28 L 764.88,214.8 L 774.53,224.37 L 770.79,230.69 L 757.75,226.84 L 752.13,234.29 L 759.41,245.77 L 754.36,251.1 L 742.51,244.45 L 735.37,250.46 L 739.92,263.27 L 733.8,267.35 L 723.73,258.22 L 715.43,262.5 L 717.02,275.99 L 710.15,278.61 L 702.36,267.47 L 693.32,269.79 L 691.86,283.3 L 684.58,284.32 L 679.46,271.73 L 670.13,271.98 L 665.7,284.83 L 658.38,284.2 L 656.19,270.79 L 647.04,268.96 L 639.86,280.5 L 632.86,278.26 L 633.72,264.7 L 625.2,260.88 L 615.63,270.53 L 609.31,266.79 L 613.16,253.75 L 605.71,248.13 L 594.23,255.41 L 588.9,250.36 L 595.55,238.51 L 589.54,231.37 L 576.73,235.92 L 572.65,229.8 L 581.78,219.73 L 577.5,211.43 L 564.01,213.02 L 561.39,206.15 L 572.53,198.36 L 570.21,189.32 L 556.7,187.86 L 555.68,180.58 L 568.27,175.46 L 568.02,166.13 L 555.17,161.7 L 555.8,154.38 L 569.21,152.19 L 571.04,143.04 L 559.5,135.86 L 561.74,128.86 L 575.3,129.72 L 579.12,121.2 L 569.47,111.63 L 573.21,105.31 L 586.25,109.16 L 591.87,101.71 L 584.59,90.23 L 589.64,84.9 L 601.49,91.55 L 608.63,85.54 L 604.08,72.73 L 610.2,68.65 L 620.27,77.78 L 628.57,73.5 L 626.98,60.01 L 633.85,57.39 L 641.64,68.53 L 650.68,66.21 L 652.14,52.7 L 659.42,51.68 L 664.54,64.27 Z" fill="rgba(194,65,12,0.09)" stroke="url(#gearGrad)" stroke-width="2.2" stroke-linejoin="round"/>
+    <circle cx="672.0" cy="168.0" r="82" fill="#ffffff" stroke="#c2410c" stroke-width="2.0"/>
+    <circle cx="672.0" cy="168.0" r="76" fill="none" stroke="#94a3b8" stroke-width="0.8" stroke-dasharray="4 4" opacity="0.6"/>
   </g>
   <g>
-    <circle cx="672" cy="62" r="4.5" fill="#ffffff" stroke="#be123c" stroke-width="2"/>
-    <circle cx="763.8" cy="115" r="4.5" fill="#ffffff" stroke="#c2410c" stroke-width="2"/>
-    <circle cx="763.8" cy="221" r="4.5" fill="#ffffff" stroke="#be123c" stroke-width="2"/>
-    <circle cx="672" cy="274" r="4.5" fill="#ffffff" stroke="#c2410c" stroke-width="2"/>
-    <circle cx="580.2" cy="221" r="4.5" fill="#ffffff" stroke="#be123c" stroke-width="2"/>
-    <circle cx="580.2" cy="115" r="4.5" fill="#ffffff" stroke="#c2410c" stroke-width="2"/>
-    <circle cx="709" cy="103.91" r="3.0" fill="#d97706"/>
-    <circle cx="746" cy="168" r="3.0" fill="#be123c"/>
-    <circle cx="709" cy="232.09" r="3.0" fill="#d97706"/>
-    <circle cx="635" cy="232.09" r="3.0" fill="#be123c"/>
-    <circle cx="598" cy="168" r="3.0" fill="#d97706"/>
-    <circle cx="635" cy="103.91" r="3.0" fill="#be123c"/>
+    <circle cx="672" cy="75" r="6.2" fill="#ffffff" stroke="#c2410c" stroke-width="1.8"/>
+    <circle cx="672" cy="75" r="2.2" fill="#be123c"/>
+    <circle cx="760.45" cy="139.26" r="6.2" fill="#ffffff" stroke="#c2410c" stroke-width="1.8"/>
+    <circle cx="760.45" cy="139.26" r="2.2" fill="#be123c"/>
+    <circle cx="726.66" cy="243.24" r="6.2" fill="#ffffff" stroke="#c2410c" stroke-width="1.8"/>
+    <circle cx="726.66" cy="243.24" r="2.2" fill="#be123c"/>
+    <circle cx="617.34" cy="243.24" r="6.2" fill="#ffffff" stroke="#c2410c" stroke-width="1.8"/>
+    <circle cx="617.34" cy="243.24" r="2.2" fill="#be123c"/>
+    <circle cx="583.55" cy="139.26" r="6.2" fill="#ffffff" stroke="#c2410c" stroke-width="1.8"/>
+    <circle cx="583.55" cy="139.26" r="2.2" fill="#be123c"/>
+  </g>
+  <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <polygon points="672,92 744.28,144.51 716.67,229.49 627.33,229.49 599.72,144.51" stroke="#c2410c" stroke-width="1.1" opacity="0.65"/>
+    <polygon points="702.56,125.93 721.45,184.07 672,220 622.55,184.07 641.44,125.93" stroke="#be123c" stroke-width="1.1" opacity="0.75"/>
+    <line x1="672" y1="92" x2="702.56" y2="125.93" stroke="#be123c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="672" y1="92" x2="641.44" y2="125.93" stroke="#c2410c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="702.56" y1="125.93" x2="672" y2="172" stroke="#d97706" stroke-width="0.8" opacity="0.45"/>
+    <line x1="744.28" y1="144.51" x2="721.45" y2="184.07" stroke="#be123c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="744.28" y1="144.51" x2="702.56" y2="125.93" stroke="#c2410c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="721.45" y1="184.07" x2="672" y2="172" stroke="#d97706" stroke-width="0.8" opacity="0.45"/>
+    <line x1="716.67" y1="229.49" x2="672" y2="220" stroke="#be123c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="716.67" y1="229.49" x2="721.45" y2="184.07" stroke="#c2410c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="672" y1="220" x2="672" y2="172" stroke="#d97706" stroke-width="0.8" opacity="0.45"/>
+    <line x1="627.33" y1="229.49" x2="622.55" y2="184.07" stroke="#be123c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="627.33" y1="229.49" x2="672" y2="220" stroke="#c2410c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="622.55" y1="184.07" x2="672" y2="172" stroke="#d97706" stroke-width="0.8" opacity="0.45"/>
+    <line x1="599.72" y1="144.51" x2="641.44" y2="125.93" stroke="#be123c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="599.72" y1="144.51" x2="622.55" y2="184.07" stroke="#c2410c" stroke-width="0.95" opacity="0.6"/>
+    <line x1="641.44" y1="125.93" x2="672" y2="172" stroke="#d97706" stroke-width="0.8" opacity="0.45"/>
+  </g>
+  <g>
+    <circle cx="702.56" cy="125.93" r="2.8" fill="#be123c"/>
+    <circle cx="721.45" cy="184.07" r="2.8" fill="#be123c"/>
+    <circle cx="672" cy="220" r="2.8" fill="#be123c"/>
+    <circle cx="622.55" cy="184.07" r="2.8" fill="#be123c"/>
+    <circle cx="641.44" cy="125.93" r="2.8" fill="#be123c"/>
+  </g>
+  <g stroke-linejoin="round">
+    <polygon points="672,124 654,162 672,174" fill="rgba(225,29,72,0.18)" stroke="#e11d48" stroke-width="1.3"/>
+    <polygon points="672,124 690,162 672,174" fill="rgba(190,18,60,0.28)" stroke="#be123c" stroke-width="1.3"/>
+    <polygon points="654,162 646,184 672,174" fill="rgba(190,18,60,0.28)" stroke="#be123c" stroke-width="1.3"/>
+    <polygon points="690,162 698,184 672,174" fill="rgba(194,65,12,0.12)" stroke="#c2410c" stroke-width="1.3"/>
+    <polygon points="646,184 672,208 672,174" fill="rgba(225,29,72,0.18)" stroke="#9f1239" stroke-width="1.3"/>
+    <polygon points="698,184 672,208 672,174" fill="rgba(190,18,60,0.28)" stroke="#9f1239" stroke-width="1.3"/>
+    <polygon points="672,124 690,162 698,184 672,208 646,184 654,162" fill="none" stroke="url(#dropGrad)" stroke-width="2.2"/>
+    <circle cx="672" cy="174" r="4.5" fill="#be123c"/>
+    <circle cx="672" cy="174" r="2.0" fill="#ffffff"/>
   </g>
 </svg>
