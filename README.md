@@ -84,16 +84,20 @@ Profiling 503-file `tokio` with `rustc -Z time-passes` revealed why subprocess `
 
 ## Bringing Blood's Language Patterns Back to Rust
 
-Beyond compiler speed, I ported all 12 showcase examples from [blood-lang.org](https://blood-lang.org/) into plain, safe, zero-warning Rust ([examples/](examples/) · full catalog in **[docs/blood-parity.md](docs/blood-parity.md)**) and benchmarked them side-by-side:
+Beyond compiler speed, I lifted all 11 official `.blood` examples from [blood-lang.org](https://blood-lang.org/) into [examples/blood/](examples/blood/), wrote safe Rust counterparts in [examples/src/](examples/src/), and ran an executable 3-way benchmark ([scripts/bench_3way.py](scripts/bench_3way.py)) on every runnable example (**[docs/blood-parity.md](docs/blood-parity.md)**):
 
-| Dimension | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs`) |
-|---|---|---|---|
-| **50 MB SIMD scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**, 1.11× vs Blood) |
-| **1M-row `Star` -> `SoA` pack** | 0.934 ms | **0.701 ms** | 0.934 ms ([derive_soa.rs](examples/src/derive_soa.rs)) |
-| **Refinement layout (`Option<Month>`)** | 1 byte (`#[repr(u8)]`) | 1 byte (`where 1..=12`) | 1 byte, `const`-asserted ([refinements.rs](examples/src/refinements.rs)) |
-| **Model check (`Airlock`) & shrink (`Vault`)** | **0.50 µs** / **0.35 µs** | Built-in `verify.Model` / `Tape` | **0.50 µs** / **0.35 µs** ([airlock.rs](examples/src/airlock.rs), [shrinking.rs](examples/src/shrinking.rs)) |
-| **Deterministic concurrency (4 scenarios)** | **2.5 ns** | Built-in `all`/`race`/`scope` | **2.5 ns**, exact virtual-ms logs (`26, 20, 34, 56 ms`) |
-| **Memory safety & ecosystem** | Production-proven, no GC | Pre-alpha, unaudited TLS | **100% Rust**, Cargo, crates.io, audited crypto |
+| Official `blood-lang.org` Example (1-line edit -> `check`) | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs-driver`) | vs Blood |
+|---|---:|---:|---:|---:|
+| **`orbit`** (CLI + `Stdio`/`Env` effects) | 122.13 ms | 36.20 ms | **11.57 ms** | **3.13×** |
+| **`derive-soa`** (`Star` -> `StarSoA` columns) | 123.87 ms | 24.44 ms | **11.03 ms** | **2.22×** |
+| **`derive-json`** (`rename` + `omit_empty`) | 121.73 ms | 24.47 ms | **12.57 ms** | **1.95×** |
+| **`derive-cli`** (short/long/default flags) | 126.94 ms | 42.14 ms | **12.79 ms** | **3.29×** |
+| **`examples`** (`SimFs` EIO + **91.4 GB/s** NEON SIMD) | 127.09 ms | 29.39 ms | **12.53 ms** | **2.35×** |
+| **`concurrency`** (`all`/`race`/`race_ok`/`scope`) | 168.66 ms | 30.23 ms | **15.64 ms** | **1.93×** |
+| **`incremental`** (call-graph pricing tests) | 127.82 ms | 28.52 ms | **15.37 ms** | **1.86×** |
+| **`refinements`** (1-byte `Option<Month>` niche) | 157.54 ms | 23.63 ms | **13.09 ms** | **1.81×** |
+
+And on runtime compute (`--release`, Apple M5 Ultra): **50 MB SIMD scan** runs in **0.534 ms** (**91.4 GB/s**) in Rust vs **0.592 ms** (82.5 GB/s) in Blood; **1M-row `Star` -> `SoA` pack** runs in **0.934 ms** in Rust vs **0.701 ms** in Blood; `Airlock` BFS model check runs in **0.50 µs** and `Vault` property shrinking runs in **0.35 µs**.
 
 ---
 
@@ -137,6 +141,7 @@ Reproduce every test and benchmark:
 ```bash
 cargo test --workspace               # 38 unit tests (brs + all 12 Blood parity examples)
 python3 scripts/bench_all.py         # T0-T3 latency & soundness matrix on fixtures/bench-ws
+python3 scripts/bench_3way.py        # 8-example 3-way Rust vs Blood vs bloody-rust benchmark
 cargo run --release --bin blood_bench
 ```
 

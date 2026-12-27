@@ -1,0 +1,22 @@
+namespace derived
+
+@derive(std.Json)
+struct Observation {
+    @std.Json(rename: "target")
+    name: str,
+    @std.Json(omit_empty: true)
+    crater: Option<str>,
+}
+
+fn record(o: Observation) -> str {
+    std.json.encode(o)
+}
+
+test "a missing crater is absent from the encoded observation" {
+    let o = Observation { name: "Mimas", crater: .None }
+    assert record(o) == r#"{"target":"Mimas"}"#
+    let tagged = Observation { name: "Mimas", crater: .Some("Herschel") }
+    assert record(tagged) == r#"{"target":"Mimas","crater":"Herschel"}"#
+    let again = std.json.decode<Observation>(record(tagged))?
+    assert again.crater == .Some("Herschel")
+}

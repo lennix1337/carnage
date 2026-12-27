@@ -1,0 +1,18 @@
+namespace derived
+
+@derive(http.Api)
+pub service Sky {
+    @http.get(path: "/charts/{name}")
+    fn chart(name: str) -> str
+}
+
+fn link(name: str) -> str {
+    let url = Sky.Http.Url {}
+    url.chart(name)
+}
+
+test "a chart name stays in one path segment" {
+    assert link("Lyra") == "/charts/Lyra"
+    assert link("Ursa Major") == "/charts/Ursa%20Major"
+    assert link("Orion") == "/charts/Orion"
+}

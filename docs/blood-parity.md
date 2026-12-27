@@ -1,13 +1,31 @@
 # Blood-lang Parity Examples
 
-Every checked example on [blood-lang.org/llms.txt](https://blood-lang.org/llms.txt) and the [blood-lang.org](https://blood-lang.org/) homepage is implemented in idiomatic, GC-free, memory-safe Rust under [examples/](../examples/).
+Every checked example on [blood-lang.org/llms.txt](https://blood-lang.org/llms.txt) and the [blood-lang.org](https://blood-lang.org/) homepage is saved verbatim in [examples/blood/](../examples/blood/) alongside its idiomatic, GC-free, memory-safe Rust counterpart in [examples/src/](../examples/src/).
 
-Run all 24 parity tests and release microbenchmarks:
+Run all 24 parity tests, microbenchmarks, and the live 3-way example-by-example benchmark:
 
 ```bash
 cargo test -p blood-examples
 cargo run --release --bin blood_bench
+BLOOD_BIN=/path/to/blood python3 scripts/bench_3way.py
 ```
+
+## Live Example-by-Example 3-Way Check Benchmark (Apple M5 Ultra)
+
+Every runnable official `blood-lang.org` example (`blood 0.0.24` vs `cargo check -p blood-examples` vs resident `brs-driver` on a 1-line body edit):
+
+| Official `blood-lang.org` Example | Normal Rust (`cargo check`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs-driver`) | Speedup vs Blood / Cargo |
+|---|---:|---:|---:|---:|
+| **`orbit`** ([.blood](../examples/blood/orbit.blood) · [.rs](../examples/src/orbit.rs)) | 122.13 ms | 36.20 ms | **11.57 ms** | **3.13×** / **10.6×** |
+| **`derive-soa`** ([.blood](../examples/blood/derive-soa.blood) · [.rs](../examples/src/derive_soa.rs)) | 123.87 ms | 24.44 ms | **11.03 ms** | **2.22×** / **11.2×** |
+| **`derive-json`** ([.blood](../examples/blood/derive-json.blood) · [.rs](../examples/src/derive_json.rs)) | 121.73 ms | 24.47 ms | **12.57 ms** | **1.95×** / **9.7×** |
+| **`derive-cli`** ([.blood](../examples/blood/derive-cli.blood) · [.rs](../examples/src/derive_cli.rs)) | 126.94 ms | 42.14 ms | **12.79 ms** | **3.29×** / **9.9×** |
+| **`examples` (effects + SIMD)** ([.blood](../examples/blood/examples.blood) · [.rs](../examples/src/effects_and_simd.rs)) | 127.09 ms | 29.39 ms | **12.53 ms** | **2.35×** / **10.1×** |
+| **`concurrency`** ([.blood](../examples/blood/concurrency.blood) · [.rs](../examples/src/concurrency.rs)) | 168.66 ms | 30.23 ms | **15.64 ms** | **1.93×** / **10.8×** |
+| **`incremental`** ([.blood](../examples/blood/incremental.blood) · [.rs](../examples/src/incremental.rs)) | 127.82 ms | 28.52 ms | **15.37 ms** | **1.86×** / **8.3×** |
+| **`refinements`** ([.blood](../examples/blood/refinements.blood) · [.rs](../examples/src/refinements.rs)) | 157.54 ms | 23.63 ms | **13.09 ms** | **1.81×** / **12.0×** |
+
+*Note: `derive-http.blood` and `airlock.blood` require external Blood packages (`http`, `verify`) per `blood-lang.org/llms.txt`; `shrinking.blood` fails `blood test` on purpose to demonstrate counterexample shrinking. All 12 Rust counterparts run with zero external frameworks via `cargo test -p blood-examples`.*
 
 ## Example Catalog
 

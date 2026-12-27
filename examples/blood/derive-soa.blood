@@ -1,0 +1,19 @@
+namespace derived
+
+@derive(Copy, std.SoA)
+struct Star { x: u8, y: u8 }
+
+fn pack(rows: [Star]) -> Star.SoA {
+    let stars = Star.SoA.new()
+    for row in rows {
+        stars.push(row)
+    }
+    stars
+}
+
+test "generated star columns keep row order" {
+    let rows = [Star { x: 3, y: 8 }, Star { x: 6, y: 1 }]
+    let stars = pack(rows)
+    assert stars.x[0] == 3 && stars.x[1] == 6
+    assert stars.y[0] == 8 && stars.y[1] == 1
+}
