@@ -19,6 +19,7 @@ Blood feels instant because it isolates work per definition and encourages fast 
 | **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)** | 121–127 ms | 24–42 ms | **11–13 ms** |
 | **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
 | **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)** | **0.534 ms** *(91.4 GiB/s)* | 0.592 ms *(82.5 GiB/s)* | **0.534 ms** *(91.4 GiB/s)* |
+| **[Deterministic testing, property shrinking, and model checking](scenarios/deterministic-testing/)** | **0.35–0.50 us** | 44.2–286.3 ms *(test VM)* | **0.35–0.50 us** |
 
 ## Try It
 
