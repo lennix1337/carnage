@@ -630,10 +630,28 @@ impl ResidentWorker {
             let mut compiled_patches = Vec::new();
             let mut clif_ok = true;
             for (qual, path, body_hash) in &changed_fn_details {
-                match find_item_fn_in_file(path, qual)
+                // Tier 1 (0.41 ms): in-process Cranelift scalar JIT.
+                let tier1 = find_item_fn_in_file(path, qual)
                     .and_then(|item_fn| self.clif.compile_or_get(qual, body_hash, &item_fn))
-                {
-                    Ok(outcome) => compiled_patches.push((qual.clone(), outcome.entry.ptr)),
+                    .map(|o| o.entry.ptr);
+                let ptr_res = match tier1 {
+                    Ok(ptr) => Ok(ptr),
+                    Err(_) => {
+                        // Tier 2 (Path B): real rustc / rustc_codegen_cranelift single-crate dylib.
+                        let cname = self
+                            .state
+                            .file_to_crate
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_default();
+                        self.hot_runner
+                            .as_mut()
+                            .ok_or_else(|| "hot_runner unavailable".to_string())
+                            .and_then(|hr| hr.compile_rustc_patch(&self.state, &cname, qual))
+                    }
+                };
+                match ptr_res {
+                    Ok(ptr) => compiled_patches.push((qual.clone(), ptr)),
                     Err(_) => {
                         clif_ok = false;
                         break;

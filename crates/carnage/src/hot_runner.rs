@@ -17,6 +17,9 @@ type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 /// and call-graph-scoped test execution on darwin_arm64 / Linux.
 pub struct HotRunner {
     handle: *mut libc::c_void,
+    patch_handles: Vec<*mut libc::c_void>,
+    patch_seq: u64,
+    has_cranelift_backend: bool,
     patch_slot: PatchSlotFn,
     run_test: RunTestFn,
     pub patchable_fns: BTreeSet<String>,
@@ -208,6 +211,13 @@ fn extract_root_workspace_sections(root: &Path) -> String {
 
 impl Drop for HotRunner {
     fn drop(&mut self) {
+        for h in self.patch_handles.drain(..) {
+            if !h.is_null() {
+                unsafe {
+                    libc::dlclose(h);
+                }
+            }
+        }
         if !self.handle.is_null() {
             unsafe {
                 libc::dlclose(self.handle);
@@ -435,13 +445,154 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
         let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
 
+        let has_cranelift_backend = Command::new("rustc")
+            .args(["-Z", "codegen-backend=cranelift", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
         Ok(Self {
             handle,
+            patch_handles: Vec::new(),
+            patch_seq: 0,
+            has_cranelift_backend,
             patch_slot,
             run_test,
             patchable_fns,
             registered_tests,
         })
+    }
+
+    /// Path B: Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs) with real
+    /// `rustc` (using `-Z codegen-backend=cranelift` when available) into a tiny single-crate
+    /// patch dylib, `dlopen` it, and return the exact `rustc`-ABI function pointer as `usize`.
+    pub fn compile_rustc_patch(
+        &mut self,
+        state: &WorkspaceState,
+        crate_name: &str,
+        qual_fn: &str,
+    ) -> Result<usize, String> {
+        let cinfo = state
+            .crates
+            .get(crate_name)
+            .ok_or_else(|| format!("unknown crate {crate_name}"))?;
+        let bare_fn = qual_fn.rsplit("::").next().unwrap_or(qual_fn);
+        let shadow_root = state.root.join(".brs").join("hot_runner");
+        let dst_crate_dir = shadow_root.join("crates").join(crate_name);
+        let dst_src_dir = dst_crate_dir.join("src");
+        fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;
+
+        self.patch_seq += 1;
+        let seq = self.patch_seq;
+        let sym_name = format!("__brs_patch_addr_{seq}");
+
+        // Write the un-instrumented edited lib.rs plus a tiny C-ABI getter returning the fn ptr.
+        let lib_src = fs::read_to_string(&cinfo.src_root)
+            .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
+        let patched_lib = format!(
+            "{lib_src}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {bare_fn} as usize\n}}\n"
+        );
+        fs::write(dst_src_dir.join("lib.rs"), patched_lib)
+            .map_err(|e| format!("write patch lib.rs: {e}"))?;
+
+        // Copy any sibling .rs files so multi-file crates stay in sync.
+        let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
+        for rs in &cinfo.rs_files {
+            if rs != &cinfo.src_root
+                && let Ok(rel) = rs.strip_prefix(src_dir)
+            {
+                let dst_file = dst_src_dir.join(rel);
+                if let Some(parent) = dst_file.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(rs, dst_file);
+            }
+        }
+
+        // Write a minimal cdylib wrapper crate `__brs_patch` depending only on `crate_name`.
+        let patch_crate_dir = shadow_root.join("crates").join("__brs_patch");
+        let patch_src_dir = patch_crate_dir.join("src");
+        fs::create_dir_all(&patch_src_dir).map_err(|e| format!("create __brs_patch: {e}"))?;
+        let patch_toml = format!(
+            "[package]\nname = \"__brs_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
+        );
+        fs::write(patch_crate_dir.join("Cargo.toml"), patch_toml)
+            .map_err(|e| format!("write __brs_patch Cargo.toml: {e}"))?;
+        fs::write(
+            patch_src_dir.join("lib.rs"),
+            format!("pub use {}::{sym_name};\n", cinfo.lib_name),
+        )
+        .map_err(|e| format!("write __brs_patch lib.rs: {e}"))?;
+
+        // Ensure `__brs_patch` is listed in shadow workspace members.
+        let ws_toml_path = shadow_root.join("Cargo.toml");
+        let ws_toml = fs::read_to_string(&ws_toml_path)
+            .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
+        if !ws_toml.contains("\"crates/__brs_patch\"") {
+            let updated = ws_toml.replace(
+                "\"crates/__brs_harness\",",
+                "\"crates/__brs_harness\",\n    \"crates/__brs_patch\",",
+            );
+            fs::write(&ws_toml_path, updated)
+                .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "-p", "__brs_patch"]);
+        for flag in crate::check::cargo_lock_offline_flags(&state.root) {
+            if flag != "--locked" {
+                cmd.arg(flag);
+            }
+        }
+        if cfg!(target_os = "macos")
+            && std::env::var_os("CC").is_none()
+            && Path::new("/usr/bin/clang").exists()
+        {
+            cmd.env("CC", "/usr/bin/clang");
+        }
+        if self.has_cranelift_backend {
+            cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
+        }
+        let out = cmd
+            .env("RUSTC_WORKSPACE_WRAPPER", &exe)
+            .env("CARNAGE_SHADOW_CFG_TEST", "1")
+            .current_dir(&shadow_root)
+            .output()
+            .map_err(|e| format!("build __brs_patch: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "__brs_patch build failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        let built_path = shadow_root
+            .join("target")
+            .join("debug")
+            .join(format!("lib__brs_patch.{ext}"));
+        let unique_path = shadow_root
+            .join("target")
+            .join("debug")
+            .join(format!("lib__brs_patch_{seq}.{ext}"));
+        fs::copy(&built_path, &unique_path)
+            .map_err(|e| format!("copy patch dylib: {e}"))?;
+
+        let cpath = CString::new(unique_path.to_string_lossy().as_bytes())
+            .map_err(|e| format!("patch dylib cstr: {e}"))?;
+        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err("dlopen __brs_patch failed".into());
+        }
+        self.patch_handles.push(handle);
+
+        let csym = CString::new(sym_name.as_str()).map_err(|e| format!("csym: {e}"))?;
+        let sym = unsafe { libc::dlsym(handle, csym.as_ptr()) };
+        if sym.is_null() {
+            return Err(format!("missing symbol {sym_name} in __brs_patch"));
+        }
+        let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(sym) };
+        Ok(getter())
     }
 
     /// Atomically patch a function slot in-place with a Cranelift native function pointer.
@@ -512,6 +663,32 @@ fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'
     Some((names, types, ret_ty))
 }
 
+/// Extract `(param_names, param_type_tokens, ret_type_tokens)` for any concrete non-scalar
+/// top-level function (e.g. `&str`, `Result`, structs) so `HotRunner` can hot-patch it via
+/// Path B (real `rustc` / `rustc_codegen_cranelift` dylib) using native Rust `fn(...) -> ...` ABI.
+fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, String)> {
+    let ret_ty = match &item_fn.sig.output {
+        ReturnType::Type(_, ty) => ty.to_token_stream().to_string(),
+        ReturnType::Default => "()".to_string(),
+    };
+    let mut names = Vec::new();
+    let mut types = Vec::new();
+    for input in &item_fn.sig.inputs {
+        match input {
+            FnArg::Typed(pat_ty) => {
+                if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
+                    names.push(pi.ident.to_string());
+                    types.push(pat_ty.ty.to_token_stream().to_string());
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((names, types, ret_ty))
+}
+
 fn transform_crate_lib(
     crate_name: &str,
     lib_name: &str,
@@ -532,7 +709,19 @@ fn transform_crate_lib(
     for item in &file.items {
         match item {
             Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
-                if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {
+                let fn_slot_spec = if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {
+                    Some((
+                        params,
+                        param_types.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                        ret_ty.to_string(),
+                        "extern \"C\" fn",
+                    ))
+                } else if let Some((params, param_types, ret_ty)) = arbitrary_fn_sig(item_fn) {
+                    Some((params, param_types, ret_ty, "fn"))
+                } else {
+                    None
+                };
+                if let Some((params, param_types, ret_ty, fn_abi)) = fn_slot_spec {
                     let fn_name = item_fn.sig.ident.to_string();
                     let slot_ident = format!("BRS_SLOT_{}__{}", lib_name, fn_name);
                     let qual_key = format!("{crate_name}::{fn_name}");
@@ -559,7 +748,7 @@ fn transform_crate_lib(
                         .join("\n");
 
                     out.push_str(&format!(
-                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Acquire);\n    if __brs_p != 0 {{\n        let __brs_f: extern \"C\" fn({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Acquire);\n    if __brs_p != 0 {{\n        let __brs_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
                     ));
 
                     patch_arms.push(format!(
@@ -871,5 +1060,27 @@ cyclic_parent = { path = "../cyclic_parent" }
         assert!(!out.contains("cyclic_parent"));
         // `label` must not be duplicated
         assert_eq!(out.matches("label =").count(), 1);
+    }
+
+    #[test]
+    fn transform_instruments_str_and_result_with_native_rust_fn_abi() {
+        let src = "pub fn check_target_name(name: &str) -> Result<(), String> { if name.is_empty() { Err(\"empty\".into()) } else { Ok(()) } }\n";
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "label",
+            "label",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert!(patchable.contains("label::check_target_name"));
+        assert!(out.contains("let __brs_f: fn(& str) -> Result < () , String >"));
+        assert!(out.contains("Ordering::Acquire"));
     }
 }
