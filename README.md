@@ -30,7 +30,7 @@ When you change one line inside a private function, its signature, callers, and 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/blood-vs-rust-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/blood-vs-rust-light.svg">
-    <img alt="Profiler flame-chart comparison on the same 0 to 401 ms scale: Blood 0.0.24 check takes 22.96 ms while single-crate rustc on 503-file tokio takes 401.3 ms, of which only 5.3 ms (1.3%) is required typeck and borrowck" src="docs/blood-vs-rust-light.svg" width="1060">
+    <img alt="Apples-to-apples 1-line private body edit check latency on Blood's official incremental example (0 to 128 ms scale): bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Normal Rust cargo check takes 127.8 ms" src="docs/blood-vs-rust-light.svg" width="1060">
   </picture>
 </p>
 
