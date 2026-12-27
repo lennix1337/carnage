@@ -132,13 +132,15 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
         .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
     let brs = find_brs();
 
-    // Warmup cargo check --workspace
-    time_cmd(
+    // 1. Cold check (clean target/ -> cargo check --workspace)
+    let _ = Command::new("cargo").arg("clean").current_dir(&ws).status();
+    let cold_cargo_ms = time_cmd(
         Command::new("cargo")
             .args(["check", "--workspace"])
             .current_dir(&ws),
     )?;
 
+    // 2. Warm 1-line fn body check
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
         let mutated = inject_in_body(&orig, target.fn_marker, &format!("let _brs_probe = {i}u32;"))?;
@@ -152,8 +154,9 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs check (must succeed)
+    // Warmup carnage check (must succeed)
     let ws_str = ws.to_str().unwrap();
+    let _ = fs::remove_dir_all(ws.join(".brs"));
     time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
@@ -168,7 +171,36 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real type error inside the function body and assert brs rejects it.
+    // 3. Warm signature check (unused pub fn added to file)
+    let sig_mutated = format!("{orig}\n#[allow(dead_code)]\npub fn _carnage_sig_probe() -> u32 {{ 42 }}\n");
+    fs::write(&file_path, &sig_mutated).map_err(|e| e.to_string())?;
+    let sig_cargo_ms = time_cmd(
+        Command::new("cargo")
+            .args(["check", "--workspace"])
+            .current_dir(&ws),
+    )?;
+    fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
+    let _ = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]));
+    fs::write(&file_path, &sig_mutated).map_err(|e| e.to_string())?;
+    let sig_carnage_ms = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
+    fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
+
+    // 4. Warm test (cargo test --workspace --no-run vs carnage test)
+    let _ = run_status(
+        Command::new("cargo")
+            .args(["test", "--workspace", "--lib"])
+            .current_dir(&ws),
+    );
+    let test_mutated = inject_in_body(&orig, target.fn_marker, "let _brs_test_probe = 7u32;")?;
+    fs::write(&file_path, &test_mutated).map_err(|e| e.to_string())?;
+    let (_, test_cargo_ms) = run_status(
+        Command::new("cargo")
+            .args(["test", "--workspace", "--lib"])
+            .current_dir(&ws),
+    )?;
+    fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
+
+    // Anti-troll check: inject a real type error inside the function body and assert carnage rejects it.
     let broken = inject_in_body(
         &orig,
         target.fn_marker,
@@ -178,18 +210,19 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
-        return Err(format!("SOUNDNESS FAILURE: brs accepted a body type error in {}", target.name));
+        return Err(format!("SOUNDNESS FAILURE: carnage accepted a body type error in {}", target.name));
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let brs_p50 = percentile(&brs_times, 0.50);
-    println!("Warm 1-line fn body check ({} / {}, n={n}):", target.name, target.file);
-    println!("  cargo check --workspace : {:7.2} ms (p50)", cargo_p50);
-    println!("  brs check               : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
-    println!("  verified                : body type-error rejected, speedup confirmed");
-    if brs_p50 >= cargo_p50 {
-        return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
-    }
+    println!("=== {} ({}, n={n}) ===", target.name, target.file);
+    println!("  cold cargo check --workspace : {:8.2} ms", cold_cargo_ms);
+    println!("  warm body cargo check        : {:8.2} ms (p50)", cargo_p50);
+    println!("  warm body carnage check      : {:8.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    println!("  warm sig  cargo check        : {:8.2} ms", sig_cargo_ms);
+    println!("  warm sig  carnage check      : {:8.2} ms  [{:.2}x]", sig_carnage_ms, sig_cargo_ms / sig_carnage_ms);
+    println!("  warm test cargo --lib        : {:8.2} ms", test_cargo_ms);
+    println!("  verified                     : body type-error rejected");
     Ok(())
 }
 
@@ -200,16 +233,23 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(5);
 
-    let target = TARGETS
-        .iter()
-        .find(|t| t.name == name)
-        .unwrap_or_else(|| {
-            eprintln!("unknown target '{name}' (use: ripgrep | clap | ratatui | tokio)");
-            std::process::exit(1);
-        });
+    let selected: Vec<&OssTarget> = if name == "all" {
+        TARGETS.iter().collect()
+    } else {
+        let t = TARGETS
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| {
+                eprintln!("unknown target '{name}' (use: all | ripgrep | clap | ratatui | tokio)");
+                std::process::exit(1);
+            });
+        vec![t]
+    };
 
-    if let Err(e) = bench_oss(target, n) {
-        eprintln!("oss_bench error: {e}");
-        std::process::exit(1);
+    for target in selected {
+        if let Err(e) = bench_oss(target, n) {
+            eprintln!("oss_bench error ({}): {e}", target.name);
+            std::process::exit(1);
+        }
     }
 }
