@@ -34,7 +34,9 @@ Measured on an Apple M5 Ultra against a 6-crate workspace with 11 tests ([full m
 | Edit → `check` (p50) | 341.32 ms | 22.96 ms | 0.09 ms file read · 5.3 ms spawn |
 | Edit → `test` (p50) | 1,321.12 ms | 202.09 ms | +3.13 MB/edit disk churn in Cargo |
 
-The question is how much of that gap is Rust's type system and borrow checker, and how much is repeated work around them. The next three sections test that directly.
+The question is how much of that gap is Rust's type system and borrow checker, and how much is repeated work around them. Profiling a 1-line edit with `rustc -Z time-passes` answers it directly: actual `typeck + mir_borrowck` of the edited body takes **0.77 ms** on `ripgrep`'s `globset` and **5.3 ms** on 503-file `tokio`. The other **95–99%** is repeated work around it — cross-crate `.rmeta` cascades, re-parsing unchanged files, re-encoding unchanged metadata, LLVM codegen, and relinking.
+
+The next three sections peel those layers away one by one.
 
 ---
 
