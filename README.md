@@ -12,7 +12,7 @@
 
 Rust still pays crate-wide costs for small edits, and reaching hardware-floor runtime speed still takes discipline. **`carnage`** measures both gaps and brings definition-level iteration speed, zero-cost SIMD/SoA patterns, and microsecond deterministic testing to plain Rust without giving up Rust's safety or ecosystem. It installs with one command, requires zero project changes, and drops straight into real OSS workspaces like `tokio`, `ripgrep`, `clap`, and `ratatui`.
 
-This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. This repo is the result: measurements, enforced idioms, and a working prototype.
+My career constantly finds me working on build systems. I have picked up a few tricks over the years, and AI lets me apply them at record speed. This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. This repo is the result: measurements, enforced idioms, and a working prototype.
 
 **TL;DR:** Rust has significant untapped headroom in both compile-time velocity and default runtime patterns. Hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
 
