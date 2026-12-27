@@ -6,18 +6,15 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  <strong>Rust iteration velocity for AI agents (and humans): 8x–53x faster warm checks, 4x–27x faster warm tests.</strong><br>
-  Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.<br>
-  Some ideas overlapped with <a href="https://blood-lang.org/">Blood</a>, Blood gave me a few more, and some are different. Figured I would share.
+  <strong>Rust velocity for AI agents (and humans): 8x–53x faster warm checks, 4x–27x faster warm tests, and hardware-floor release performance.</strong><br>
+  Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
-**`carnage`** is an experiment in getting the benefits of Blood in plain Rust today, using enforced idioms and targeted adjustments to the build tools.
+Rust still pays crate-wide costs for small edits, and reaching hardware-floor runtime speed still takes discipline. **`carnage`** measures both gaps and brings definition-level iteration speed, zero-cost SIMD/SoA patterns, and microsecond deterministic testing to plain Rust without giving up Rust's safety or ecosystem. It installs with one command, requires zero project changes, and drops straight into real OSS workspaces like `tokio`, `ripgrep`, `clap`, and `ratatui`.
 
-Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
+This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. This repo is the result: measurements, enforced idioms, and a working prototype.
 
-I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity, TLA+/lean/nemesis testing/property testing etc for catching issues. Blood sounded interesting, and I realized there was some overlap. Figured I would share my findings, and here we are.
-
-**TL;DR:** Rust has a lot of headroom. Hopefully Blood and the productivity of AI will inspire the community to close that gap.
+**TL;DR:** Rust has significant untapped headroom in both compile-time velocity and default runtime patterns. Hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
 
 ## Findings
 
@@ -31,6 +28,17 @@ I have been exploring Cranelift-based Rust JIT workarounds for iteration velocit
 | **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
 | **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)** | **0.534 ms** *(91.4 GiB/s)* | 0.592 ms *(82.5 GiB/s)* | **0.534 ms** *(91.4 GiB/s)* |
 | **[Deterministic testing, property shrinking, and model checking](scenarios/deterministic-testing/)** | **0.35–0.50 us** | 44.2–286.3 ms *(test VM)* | **0.35–0.50 us** |
+
+## Real OSS Workspaces
+
+Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes):
+
+| Project | Rust (`cargo check`) | `carnage` (Rust) | Improvement |
+|---|---:|---:|---:|
+| **[ripgrep](benchmarks/ripgrep/)** | 305.88 ms | **12.27 ms** | **24.9x** *(96%)* |
+| **[clap](benchmarks/clap/)** | 420.29 ms | **44.96 ms** | **9.4x** *(89%)* |
+| **[ratatui](benchmarks/ratatui/)** | 1,195.90 ms | **177.82 ms** | **6.7x** *(85%)* |
+| **[tokio](benchmarks/tokio/)** | 605.73 ms | **188.13 ms** | **3.2x** *(69%)* |
 
 ## Try It
 
