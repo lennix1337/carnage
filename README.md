@@ -20,7 +20,12 @@
 
 When you change one line inside a private function, almost nothing in your program actually changed. The function's signature is the same. Every caller still sees the same types. No downstream crate can observe the edit.
 
-Blood builds its compiler around that fact. Its `query-v2` engine checks and caches individual definitions, and its test runner executes only the tests reachable from what changed. Cargo, by contrast, invalidates the entire crate's `.rmeta`, cascades across downstream crates, re-runs LLVM, and re-links every test binary.
+In Rust, **Cargo** orchestrates the workspace dependency graph and invokes **`rustc`** once per crate to parse, type-check, and compile it:
+
+- **Cargo** invalidates a crate's `.rmeta` on any edit and cascades rebuilds and relinking across every downstream crate.
+- **`rustc`** caches `typeck` and `mir_borrowck` queries incrementally, but still re-parses and macro-expands every file in the crate, re-encodes `.rmeta`, and persists its dependency graph on every run.
+
+Blood builds its compiler around function-level granularity instead: its `query-v2` engine checks and caches individual definitions, and its test runner executes only the tests reachable from what changed.
 
 Measured on an Apple M5 Ultra against a 6-crate workspace with 11 tests ([full methodology and logs](docs/benchmarks.md)):
 
