@@ -45,6 +45,14 @@ pub struct SansIoHotspot {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BuildConfigGap {
+    pub build_system: String,
+    pub check: String,
+    pub file: String,
+    pub suggestion: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AnalyzeReport {
     pub workspace_crates: usize,
     pub isolated_fns: usize,
@@ -54,6 +62,83 @@ pub struct AnalyzeReport {
     pub panic_sites: usize,
     pub velocity_hotspots: Vec<VelocityHotspot>,
     pub sans_io_hotspots: Vec<SansIoHotspot>,
+    pub build_config_gaps: Vec<BuildConfigGap>,
+}
+
+pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
+    let mut gaps = Vec::new();
+
+    if workspace.join("Cargo.toml").exists() {
+        let cfg_path = workspace.join(".cargo/config.toml");
+        let cfg = fs::read_to_string(&cfg_path).unwrap_or_default();
+        let active_lines: String = cfg
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !active_lines.contains("lld") && !active_lines.contains("mold") {
+            gaps.push(BuildConfigGap {
+                build_system: "cargo".to_string(),
+                check: "fast_linker".to_string(),
+                file: ".cargo/config.toml".to_string(),
+                suggestion: "Enable `lld` or `mold` in `.cargo/config.toml` for sub-second dev linking".to_string(),
+            });
+        }
+        if !active_lines.contains("prefer-dynamic") {
+            gaps.push(BuildConfigGap {
+                build_system: "cargo".to_string(),
+                check: "dynamic_linking".to_string(),
+                file: ".cargo/config.toml".to_string(),
+                suggestion: "Enable `-C prefer-dynamic` in dev `.cargo/config.toml` to avoid static relinking".to_string(),
+            });
+        }
+    }
+
+    let is_bazel = workspace.join("MODULE.bazel").exists()
+        || workspace.join("WORKSPACE").exists()
+        || workspace.join("WORKSPACE.bazel").exists();
+    if is_bazel {
+        let bazelrc = fs::read_to_string(workspace.join(".bazelrc")).unwrap_or_default();
+        let active_rc: String = bazelrc
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !active_rc.contains("lld") && !active_rc.contains("mold") {
+            gaps.push(BuildConfigGap {
+                build_system: "bazel".to_string(),
+                check: "fast_linker".to_string(),
+                file: ".bazelrc".to_string(),
+                suggestion: "Enable `lld` or `mold` in `.bazelrc` for faster fastbuild/test linking".to_string(),
+            });
+        }
+        if !active_rc.contains("prefer-dynamic") && !active_rc.contains("dynamic_mode") {
+            gaps.push(BuildConfigGap {
+                build_system: "bazel".to_string(),
+                check: "dynamic_linking".to_string(),
+                file: ".bazelrc".to_string(),
+                suggestion: "Enable dev dynamic linking (`-C prefer-dynamic` / `dynamic_mode`) in `.bazelrc` fastbuild to cut test relink time".to_string(),
+            });
+        }
+        if !active_rc.contains("pipelined_compilation") {
+            gaps.push(BuildConfigGap {
+                build_system: "bazel".to_string(),
+                check: "pipelined_compilation".to_string(),
+                file: ".bazelrc".to_string(),
+                suggestion: "Enable `--@rules_rust//rust/settings:pipelined_compilation=true` in `.bazelrc`".to_string(),
+            });
+        }
+        if !active_rc.contains("carnage_header") {
+            gaps.push(BuildConfigGap {
+                build_system: "bazel".to_string(),
+                check: "carnage_header".to_string(),
+                file: ".bazelrc".to_string(),
+                suggestion: "Wire `@carnage//crates/carnage:carnage_header` for Bazel Turbine early cutoff".to_string(),
+            });
+        }
+    }
+
+    gaps
 }
 
 fn is_test_attr(attrs: &[Attribute]) -> bool {
@@ -473,6 +558,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             .then_with(|| a.pattern.cmp(&b.pattern))
     });
 
+    let build_config_gaps = audit_build_config(workspace);
+
     Ok(AnalyzeReport {
         workspace_crates: state.crates.len(),
         isolated_fns,
@@ -482,6 +569,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         panic_sites,
         velocity_hotspots,
         sans_io_hotspots,
+        build_config_gaps,
     })
 }
 
@@ -498,6 +586,8 @@ pub struct RatchetBaseline {
     pub dep_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_macro_deps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_config_gaps: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -524,6 +614,7 @@ impl RatchetBaseline {
             panic_sites: Some(r.panic_sites),
             dep_count: Some(r.dep_count),
             proc_macro_deps: Some(r.proc_macro_deps),
+            build_config_gaps: Some(r.build_config_gaps.len()),
         }
     }
 }
@@ -600,6 +691,13 @@ pub fn evaluate_ratchet(baseline: &RatchetBaseline, current: &RatchetBaseline) -
         "proc_macro_deps",
         baseline.proc_macro_deps,
         current.proc_macro_deps,
+        &mut regressions,
+        &mut improved,
+    );
+    check_opt_metric(
+        "build_config_gaps",
+        baseline.build_config_gaps,
+        current.build_config_gaps,
         &mut regressions,
         &mut improved,
     );
@@ -723,6 +821,7 @@ mod tests {
             panic_sites: Some(4),
             dep_count: Some(10),
             proc_macro_deps: Some(1),
+            build_config_gaps: Some(2),
         };
         let same = evaluate_ratchet(&base, &base);
         assert!(same.ok && !same.tightened);
@@ -735,6 +834,7 @@ mod tests {
             panic_sites: Some(4),
             dep_count: Some(11),
             proc_macro_deps: Some(1),
+            build_config_gaps: Some(2),
         };
         let reg = evaluate_ratchet(&base, &worse);
         assert!(!reg.ok && reg.regressions.len() == 4);
@@ -747,8 +847,40 @@ mod tests {
             panic_sites: Some(4),
             dep_count: Some(10),
             proc_macro_deps: Some(1),
+            build_config_gaps: Some(1),
         };
         let imp = evaluate_ratchet(&base, &better);
         assert!(imp.ok && imp.tightened);
+    }
+
+    #[test]
+    fn audit_build_config_flags_cargo_and_bazel_linking_gaps() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_build_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(tmp.join("MODULE.bazel"), "module(name = \"demo\")\n").unwrap();
+        let gaps = audit_build_config(&tmp);
+        assert!(gaps.iter().any(|g| g.build_system == "cargo" && g.check == "dynamic_linking"));
+        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "dynamic_linking"));
+        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "fast_linker"));
+
+        fs::create_dir_all(tmp.join(".cargo")).unwrap();
+        fs::write(
+            tmp.join(".cargo/config.toml"),
+            "rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\", \"-C\", \"prefer-dynamic\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".bazelrc"),
+            "build --linkopt=-fuse-ld=lld --dynamic_mode=fully --@rules_rust//rust/settings:pipelined_compilation=true --extra_toolchains=@carnage//crates/carnage:carnage_header\n",
+        )
+        .unwrap();
+        let clean = audit_build_config(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(clean.is_empty(), "expected 0 gaps, got: {clean:?}");
     }
 }
