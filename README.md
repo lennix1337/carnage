@@ -6,7 +6,9 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to learn, test & share ideas in Rust proper.
+  <strong>Rust iteration velocity for AI agents (and humans): 8x–53x faster warm checks, 4x–27x faster warm tests.</strong><br>
+  Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.<br>
+  Some ideas overlapped with <a href="https://blood-lang.org/">Blood</a>, Blood gave me a few more, and some are different. Figured I would share.
 </p>
 
 **`carnage`** is an experiment in getting the benefits of Blood in plain Rust today, using enforced idioms and targeted adjustments to the build tools.
