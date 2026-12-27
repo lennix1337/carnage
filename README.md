@@ -42,7 +42,7 @@ When you change one line inside a private function, its signature, callers, and 
   </picture>
 </p>
 
-Outside that single `rustc` run, Cargo also invalidates `.rmeta` (the crate's compiled type metadata) and cascades rebuilds and relinking across downstream crates (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit` — [full logs](docs/benchmarks.md)).
+Outside that single `rustc` run, Cargo also invalidates `.rmeta` (the crate's compiled type metadata) and cascades rebuilds and relinking across downstream crates (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit`, [full logs](docs/benchmarks.md)).
 
 ---
 
