@@ -3,7 +3,7 @@
 Warm 1-line `fn` body edit inside `crates/globset/src/glob.rs` (4 downstream crates skipped):
 
 - **Baseline (`cargo +nightly check --workspace`):** `575.94 ms` (p50)
-- **`brs-driver` (resident nightly):** **`12.27 ms`** (p50, `0.77 ms` typeck + borrowck, **46.9x**)
+- **`carnage-driver` (resident nightly):** **`12.27 ms`** (p50, `0.77 ms` typeck + borrowck, **46.9x**)
 
 ## Run & Verify
 

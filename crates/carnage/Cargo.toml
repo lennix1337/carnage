@@ -1,5 +1,5 @@
 [package]
-name = "brs"
+name = "carnage"
 version = "0.1.0"
 edition = "2024"
 description = "Sub-second body-only Rust check and test loop"

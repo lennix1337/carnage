@@ -18,7 +18,7 @@ Spoiler: Cargo does none of that.
 
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence.
 
-This looked doable in Rust, so we built **[carnage](../../crates/brs/)**. It did not just work: it beat Blood too.
+This looked doable in Rust, so we built **[carnage](../../crates/carnage/)**. It did not just work: it beat Blood too.
 
 | Warm edit | Rust 1.101.0 | Blood 0.0.24 | `carnage` | Bench |
 |---|---:|---:|---:|---|
@@ -31,7 +31,7 @@ Here's how,
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
-**Fix:** Hash the crate interface separately from function bodies ([gate.rs](../../crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](../../crates/brs/src/check.rs)).  
+**Fix:** Hash the crate interface separately from function bodies ([gate.rs](../../crates/carnage/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](../../crates/carnage/src/check.rs)).  
 **Why it is safe:** Downstream crates never read concrete bodies during `check`, the fast check never touches `target/` (so `cargo build` always sees the edit), and any interface, generic, `#[inline]`, `const`, `async`, or macro edit falls back to full `cargo`.  
 **Impact:** Runs in **0.36 ms** instead of **~42 ms** + downstream cascades (**99%** reduction).
 
@@ -39,7 +39,7 @@ Here's how,
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
-**Fix:** Cache unchanged sibling files (on disk or in RAM) with concrete bodies stubbed as `{ loop {} }` ([stub.rs](../../crates/brs-driver/src/stub.rs)).  
+**Fix:** Cache unchanged sibling files (on disk or in RAM) with concrete bodies stubbed as `{ loop {} }` ([stub.rs](../../crates/carnage-driver/src/stub.rs)).  
 **Why it is safe:** `{ loop {} }` has the never type (`!`), which unifies with every return type, so stubbing unchanged concrete sibling bodies preserves every signature visible to the edited function.  
 **Impact:** Serves stubbed sibling files from the OS page cache (**~0.5–3 ms**), cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
 
@@ -47,7 +47,7 @@ Here's how,
 
 ### `.rmeta` (`~24 ms`)
 **Waste:** Re-encodes crate metadata for downstream crates even though no interface changed.  
-**Fix:** Stop `rustc_driver` right after checking the edited function ([brs-driver](../../crates/brs-driver/src/main.rs)).  
+**Fix:** Stop `rustc_driver` right after checking the edited function ([carnage-driver](../../crates/carnage-driver/src/main.rs)).  
 **Why it is safe:** Concrete non-inline function bodies are never encoded into `.rmeta`, so the existing `.rmeta` on disk remains valid for every downstream crate.  
 **Impact:** Costs **0 ms** instead of **~24 ms** (**100%** reduction).
 
@@ -69,9 +69,9 @@ Here's how,
 
 ### Going Further: Resident in RAM
 **Waste:** Even with all five slices cut, spawning a fresh `rustc` process and re-reading upstream `.rmeta` from disk still costs **~25–35 ms** per edit.  
-**Fix:** Keep `rustc_driver` and stubbed sibling files resident in RAM across edits ([brs-driver](../../crates/brs-driver/src/main.rs)).  
+**Fix:** Keep `rustc_driver` and stubbed sibling files resident in RAM across edits ([carnage-driver](../../crates/carnage-driver/src/main.rs)).  
 **Why it is safe:** Each check runs a fresh `rustc` `typeck` and `mir_borrowck` on the edited body and never mutates Cargo's `target/`.  
-**Impact:** Drops warm `check` from **~48 ms** (stable `carnage check`) down to **12–15 ms** (nightly `brs-driver`, **~70%** further reduction).
+**Impact:** Drops warm `check` from **~48 ms** (stable `carnage check`) down to **12–15 ms** (nightly `carnage-driver`, **~70%** further reduction).
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 

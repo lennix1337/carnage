@@ -4,13 +4,13 @@ On a warm edit to a **generic**, `const`, `async`, or `impl Trait` (RPIT) functi
 
 In Rust, all four features leak function bodies across crate boundaries through `.rmeta`.
 
-[Rust benchmark](bench.rs) · [Fail-closed gate](../../crates/brs/src/gate.rs) · [Sibling stubber](../../crates/brs-driver/src/stub.rs)
+[Rust benchmark](bench.rs) · [Fail-closed gate](../../crates/carnage/src/gate.rs) · [Sibling stubber](../../crates/carnage-driver/src/stub.rs)
 
 ---
 
-Concrete non-inline functions only publish their signatures in `.rmeta`, which is why [`carnage`](../../crates/brs/) can check a body edit in **15.4 ms** without touching downstream crates. Generics, `const fn`, `async fn`, and RPIT break that boundary because `rustc` must expose MIR, hidden return types, or auto-trait proofs to callers in other crates.
+Concrete non-inline functions only publish their signatures in `.rmeta`, which is why [`carnage`](../../crates/carnage/) can check a body edit in **15.4 ms** without touching downstream crates. Generics, `const fn`, `async fn`, and RPIT break that boundary because `rustc` must expose MIR, hidden return types, or auto-trait proofs to callers in other crates.
 
-Today, `carnage` fails closed in [`gate.rs`](../../crates/brs/src/gate.rs): `check_sig_and_body_eligibility` rejects any function with generic parameters, a `where` clause, `const`, `async`, or `impl Trait`, hashing its entire body into `interface_hash` so any edit falls back to full `cargo`. [`stub.rs`](../../crates/brs-driver/src/stub.rs) applies the same fail-closed rule in `can_stub_fn` so sibling stubbing never hides an opaque type or CTFE body.
+Today, `carnage` fails closed in [`gate.rs`](../../crates/carnage/src/gate.rs): `check_sig_and_body_eligibility` rejects any function with generic parameters, a `where` clause, `const`, `async`, or `impl Trait`, hashing its entire body into `interface_hash` so any edit falls back to full `cargo`. [`stub.rs`](../../crates/carnage-driver/src/stub.rs) applies the same fail-closed rule in `can_stub_fn` so sibling stubbing never hides an opaque type or CTFE body.
 
 | Feature | Leaks into `.rmeta` | Downstream impact of a body edit | `carnage` today |
 |---|---|---|---|

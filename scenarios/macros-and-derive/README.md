@@ -8,9 +8,9 @@ Rust pays twice for procedural derives: once to compile the proc-macro crate gra
 
 ---
 
-Splitting procedural derives from declarative macros, and skipping untouched macro expansions during warm body checks, closes the gap in safe Rust without changing language semantics. On all three official Blood derive examples, resident `brs-driver` checks a 1-line body edit in **11.03–12.79 ms** (**1.95x–3.29x** faster than Blood, **9.7x–11.2x** faster than `cargo check`).
+Splitting procedural derives from declarative macros, and skipping untouched macro expansions during warm body checks, closes the gap in safe Rust without changing language semantics. On all three official Blood derive examples, resident `carnage-driver` checks a 1-line body edit in **11.03–12.79 ms** (**1.95x–3.29x** faster than Blood, **9.7x–11.2x** faster than `cargo check`).
 
-| Official Blood Example | Rust Mechanism | Normal Rust (`cargo check`) | Blood 0.0.24 | `brs-driver` | Speedup vs Blood / Cargo |
+| Official Blood Example | Rust Mechanism | Normal Rust (`cargo check`) | Blood 0.0.24 | `carnage-driver` | Speedup vs Blood / Cargo |
 |---|---|---:|---:|---:|---:|
 | **`derive-soa`** ([.blood](../../examples/blood/derive-soa.blood) · [.rs](../../examples/src/derive_soa.rs)) | `macro_rules! define_soa!` | 123.87 ms | 24.44 ms | **11.03 ms** | **2.22x** / **11.2x** |
 | **`derive-json`** ([.blood](../../examples/blood/derive-json.blood) · [.rs](../../examples/src/derive_json.rs)) | `#[derive(Serialize, Deserialize)]` | 121.73 ms | 24.47 ms | **12.57 ms** | **1.95x** / **9.7x** |
@@ -53,7 +53,7 @@ define_soa! {
 
 ### Full-crate token re-expansion on every warm edit
 **Waste:** Even after `serde_derive` is already compiled in `target/`, editing a single line inside `record()` in [derive_json.rs](../../examples/src/derive_json.rs) or `pack()` in [derive_soa.rs](../../examples/src/derive_soa.rs) makes `cargo check` re-parse the whole crate, reload the proc-macro dylib, and re-expand every `#[derive]` and `macro_rules!` invocation in every untouched sibling file (**121.73–126.94 ms**).  
-**Fix:** Hash crate interfaces separately from concrete function bodies ([gate.rs](../../crates/brs/src/gate.rs)), stub unchanged concrete sibling bodies in RAM ([stub.rs](../../crates/brs-driver/src/stub.rs)), and run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` only on the edited function in resident [brs-driver](../../crates/brs-driver/src/main.rs).  
+**Fix:** Hash crate interfaces separately from concrete function bodies ([gate.rs](../../crates/carnage/src/gate.rs)), stub unchanged concrete sibling bodies in RAM ([stub.rs](../../crates/carnage-driver/src/stub.rs)), and run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` only on the edited function in resident [carnage-driver](../../crates/carnage-driver/src/main.rs).  
 **Why it is safe:** Editing the body of a concrete function cannot alter any `#[derive]` input struct, attribute, or generated trait impl; any edit touching a struct definition, attribute, or macro invocation fails the interface hash check and falls back to full `cargo check`.  
 **Impact:** Drops warm 1-line body checks from **121.73 ms** to **12.57 ms** on `derive_json.rs` (**9.7x**), from **123.87 ms** to **11.03 ms** on `derive_soa.rs` (**11.2x**), and from **126.94 ms** to **12.79 ms** on `derive_cli.rs` (**9.9x**).
 

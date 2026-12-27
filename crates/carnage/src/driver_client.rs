@@ -25,7 +25,7 @@ pub struct DriverResponse {
     pub error: Option<String>,
 }
 
-/// Persistent client for the optional nightly `brs-driver` in-process `rustc_driver` worker.
+/// Persistent client for the optional nightly `carnage-driver` in-process `rustc_driver` worker.
 /// Redirects child stderr to a scratch log file per session so OS pipe deadlocks are impossible.
 pub struct DriverClient {
     child: Child,
@@ -44,7 +44,7 @@ impl Drop for DriverClient {
 }
 
 pub fn locate_driver_binary() -> Option<PathBuf> {
-    if let Ok(p) = env::var("BRS_DRIVER_BIN") {
+    if let Ok(p) = env::var("CARNAGE_DRIVER_BIN") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
@@ -52,13 +52,14 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("brs-driver");
+            let sibling = dir.join("carnage-driver");
             if sibling.is_file() {
                 return Some(sibling);
             }
-            // Repo layout: target/release/brs -> crates/brs-driver/target/release/brs-driver
+            // Repo layout: target/release/carnage -> crates/carnage-driver/target/release/carnage-driver
             if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
-                let candidate = repo_root.join("crates/brs-driver/target/release/brs-driver");
+                let candidate =
+                    repo_root.join("crates/carnage-driver/target/release/carnage-driver");
                 if candidate.is_file() {
                     return Some(candidate);
                 }
@@ -72,7 +73,7 @@ impl DriverClient {
     pub fn spawn(scratch_dir: &Path) -> Option<Self> {
         let bin = locate_driver_binary()?;
         let _ = fs::create_dir_all(scratch_dir);
-        let stderr_log = scratch_dir.join("brs-driver.stderr.log");
+        let stderr_log = scratch_dir.join("carnage-driver.stderr.log");
         let err_file = File::create(&stderr_log).ok()?;
 
         let mut child = Command::new(&bin)
@@ -91,7 +92,7 @@ impl DriverClient {
         })
     }
 
-    /// Check whether a captured `rustc` invocation is ABI-compatible with nightly `brs-driver`.
+    /// Check whether a captured `rustc` invocation is ABI-compatible with nightly `carnage-driver`.
     pub fn is_compatible(cap: &CapturedRustc) -> bool {
         cap.rustc.contains("nightly")
     }

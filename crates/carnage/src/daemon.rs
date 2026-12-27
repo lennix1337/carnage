@@ -613,7 +613,8 @@ impl ResidentWorker {
                     if resp.targeted {
                         *used_driver = true;
                         let err_msg = if !resp.ok && stderr.is_empty() {
-                            resp.error.unwrap_or_else(|| "brs-driver reported error".into())
+                            resp.error
+                                .unwrap_or_else(|| "carnage-driver reported error".into())
                         } else {
                             stderr
                         };
@@ -660,7 +661,7 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
     }
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
     eprintln!(
-        "brs daemon listening on {} (pid={}, hot_runner={})",
+        "carnage daemon listening on {} (pid={}, hot_runner={})",
         sock.display(),
         std::process::id(),
         worker.hot_runner.is_some()

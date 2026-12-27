@@ -1,5 +1,5 @@
 //! Blood-lang equivalent of `incremental.blood.txt`:
-//! Call-graph-scoped incremental pricing module (`brs` isolates private body edits and runs only impacted tests).
+//! Call-graph-scoped incremental pricing module (`carnage` isolates private body edits and runs only impacted tests).
 
 #[inline(never)]
 fn price(qty: u64) -> u64 {

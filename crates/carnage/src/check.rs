@@ -71,7 +71,7 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
     match status {
         Ok(s) => Some(ExitCode::from(s.code().unwrap_or(1) as u8)),
         Err(e) => {
-            eprintln!("brs rustc wrapper failed to exec {real_rustc}: {e}");
+            eprintln!("carnage rustc wrapper failed to exec {real_rustc}: {e}");
             Some(ExitCode::from(1))
         }
     }
@@ -88,7 +88,7 @@ fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-/// Run `cargo check --workspace` with `RUSTC_WORKSPACE_WRAPPER=brs` so exact rustc args are captured.
+/// Run `cargo check --workspace` with `RUSTC_WORKSPACE_WRAPPER=carnage` so exact rustc args are captured.
 pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), String> {
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;

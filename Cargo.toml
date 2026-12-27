@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["crates/brs", "examples"]
-exclude = ["fixtures/bench-ws", "crates/brs-driver"]
+members = ["crates/carnage", "examples"]
+exclude = ["fixtures/bench-ws", "crates/carnage-driver"]

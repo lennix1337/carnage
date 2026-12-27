@@ -1,25 +1,25 @@
 # Benchmarks & Evidence
 
-All measurements were collected on **Apple M5 Ultra** (`aarch64-apple-darwin`, 30 cores, 96 GB unified memory, macOS 27.3) using `rustc 1.101.0` (stable) and `rustc 1.103.0-nightly` (`brs-driver`).
+All measurements were collected on **Apple M5 Ultra** (`aarch64-apple-darwin`, 30 cores, 96 GB unified memory, macOS 27.3) using `rustc 1.101.0` (stable) and `rustc 1.103.0-nightly` (`carnage-driver`).
 
 ## 1. Real OSS Rust Workspaces (`carnage` vs `cargo check --workspace`)
 
-Each measurement applies a semantically equivalent 1-line edit inside a private function or inherent method of a leaf/core crate, then verifies that a real type error (and, for `brs-driver`, a borrow-checker error) fails loudly.
+Each measurement applies a semantically equivalent 1-line edit inside a private function or inherent method of a leaf/core crate, then verifies that a real type error (and, for `carnage-driver`, a borrow-checker error) fails loudly.
 
-| Workspace | Crates / `.rs` | Isolated Private Fns | Skipped Rdeps | `cargo check --workspace` (p50) | `cargo check -p <crate>` (p50) | `carnage` Stable Daemon (p50) | `brs-driver` Nightly Targeted (p50) | Peak Speedup | Daemon RSS |
+| Workspace | Crates / `.rs` | Isolated Private Fns | Skipped Rdeps | `cargo check --workspace` (p50) | `cargo check -p <crate>` (p50) | `carnage` Stable Daemon (p50) | `carnage-driver` Nightly Targeted (p50) | Peak Speedup | Daemon RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **BurntSushi/ripgrep** (`globset/src/glob.rs`) | 10 / 81 | 268 | 4 | 305.88 ms *(575.94 ms nightly)* | 82.96 ms | 51.96 ms | **12.27 ms** *(0.77 ms typeck+borrowck)* | **46.9×** | 20.05 MB |
 | **clap-rs/clap** (`clap_lex/src/lib.rs`) | 8 / 119 | 148 | 6 | 420.29 ms | 96.38 ms | **44.96 ms** | — | **9.35×** | 18.77 MB |
 | **ratatui/ratatui** (`ratatui-core/src/backend/test.rs`) | 45 / 234 | 457 | 44 | 1,195.90 ms | 209.46 ms | **177.82 ms** | — | **6.73×** | 32.42 MB |
 | **tokio-rs/tokio** (`tokio/src/util/rand.rs`) | 7 / 503 | 370 | 6 | 605.73 ms *(1,022.99 ms nightly)* | 35.32 ms\* | 403.44 ms | **188.13 ms** *(5.30 ms typeck+borrowck)* | **5.44×** | 15.78 MB |
 
-*\*`cargo check -p tokio` compiles with `default = []` (zero features enabled), whereas `cargo check --workspace`, `carnage`, and `brs-driver` compile full-featured `tokio` across all 503 files.*
+*\*`cargo check -p tokio` compiles with `default = []` (zero features enabled), whereas `cargo check --workspace`, `carnage`, and `carnage-driver` compile full-featured `tokio` across all 503 files.*
 
 ## 2. Why Monolithic Crates Hit a Wall in Subprocess `rustc`
 
 Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc -Z time-passes` accounts for 100% of the ~400 ms subprocess floor:
 
-| `rustc` Pass | Time | Share | Eliminated by `brs-driver`? |
+| `rustc` Pass | Time | Share | Eliminated by `carnage-driver`? |
 |---|---:|---:|---|
 | `expand_crate` / `macro_expand_crate` (all 503 files) | 119 ms | 25% | Reduced via RAM `StubbingFileLoader` |
 | `generate_crate_metadata` (unused `.rmeta`) | 82 ms | 17% | **Yes** (`Compilation::Stop`) |
@@ -63,7 +63,7 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 
 | Workload | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `carnage` | Notes |
 |---|---:|---:|---:|---|
-| **1-line body edit -> `check` (p50 / p95)** | 341.32 ms / 2,863.97 ms | 22.96 ms / 107.08 ms | **12.27 ms** / 29.59 ms | `brs-driver` on 10-crate `ripgrep` (**1.87×** faster than Blood's 1-file check) |
+| **1-line body edit -> `check` (p50 / p95)** | 341.32 ms / 2,863.97 ms | 22.96 ms / 107.08 ms | **12.27 ms** / 29.59 ms | `carnage-driver` on 10-crate `ripgrep` (**1.87×** faster than Blood's 1-file check) |
 | **1-line body edit -> `test` (p50 / p95)** | 1,321.12 ms / 1,338.48 ms | 202.09 ms / 1,824.52 ms | **48.02 ms** / **50.40 ms** | Both run 8 impacted tests & skip/cache 3 (**4.21×** faster p50, **36×** faster p95) |
 | **50 MB SIMD byte scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**) | Identical worst-case needle at byte 52,428,799 |
 | **1M-row `Star` -> `StarSoA` pack (`--release`)** | 0.934 ms | **0.701 ms** | 0.934 ms | `StarSoA::with_capacity(1_000_000)` vs Blood `@derive(Copy, std.SoA)` |
@@ -76,6 +76,6 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 ```bash
 cargo test --workspace
 cargo build --release
-python3 scripts/bench_all.py
+cargo run --release --bin bench -- all
 cargo run --release --bin blood_bench
 ```

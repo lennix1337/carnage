@@ -30,9 +30,15 @@ I have been exploring Cranelift-based Rust JIT workarounds for iteration velocit
 Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it will figure it out for you, or run it directly:
 
 ```bash
+cargo install --git https://github.com/stefanpenner/carnage
+
+# Or from a local clone:
 git clone git@github.com:stefanpenner/carnage.git
 cd carnage
-./scripts/install.sh
+cargo install --path crates/carnage
+
+# Optional: 12–15 ms resident nightly carnage-driver fast path:
+# cargo +nightly install --path crates/carnage-driver
 
 carnage check -w /path/to/workspace    # fast function-body check
 carnage test  -w /path/to/workspace    # hot-patched, scoped tests

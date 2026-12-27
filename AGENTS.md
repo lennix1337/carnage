@@ -5,15 +5,21 @@ Instructions for coding agents installing `carnage`, writing new Rust code, or r
 ## 1. Install
 
 ```bash
-./scripts/install.sh
+cargo install --path crates/carnage
 carnage doctor
 ```
 
-Optional: enable the 12–15 ms resident nightly `brs-driver` fast path:
+Or install directly from GitHub:
+
+```bash
+cargo install --git https://github.com/stefanpenner/carnage
+```
+
+Optional: enable the 12–15 ms resident nightly `carnage-driver` fast path:
 
 ```bash
 rustup toolchain install nightly --profile minimal --component rustc-dev
-./scripts/install.sh
+cargo +nightly install --path crates/carnage-driver
 ```
 
 ## 2. Run on Any Cargo Workspace

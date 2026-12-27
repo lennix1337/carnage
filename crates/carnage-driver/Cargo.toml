@@ -1,8 +1,12 @@
 [package]
-name = "brs-driver"
+name = "carnage-driver"
 version = "0.1.0"
 edition = "2024"
 description = "Resident in-process rustc_driver worker for targeted body-only typeck + borrowck"
+
+[[bin]]
+name = "carnage-driver"
+path = "src/main.rs"
 
 [package.metadata.rust-analyzer]
 rustc_private = true

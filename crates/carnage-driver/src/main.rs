@@ -225,7 +225,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     };
 
     let handle = std::thread::Builder::new()
-        .name("brs-rustc".into())
+        .name("carnage-rustc".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let mut callbacks = BodyOnlyCallbacks {

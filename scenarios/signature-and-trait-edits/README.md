@@ -46,7 +46,7 @@ Here is why Cargo cascades, why `carnage` falls back today, and what the archite
 *Prior art: [rustc coherence checking](https://rustc-dev-guide.rust-lang.org/traits/resolution.html) (global orphan and overlap checks) and [Blood](https://blood-lang.org/) (explicit effect and handler boundaries limit ambient resolution).*
 
 ### Honest `carnage` Fallback Overhead (`+20 ms` today)
-**Waste:** On any interface edit, `carnage` parses the edited file in [gate.rs](../../crates/brs/src/gate.rs), detects `interface_hash` mismatch, and calls `cold_full_check` in [check.rs](../../crates/brs/src/check.rs), which re-runs `cargo check --workspace` under `RUSTC_WORKSPACE_WRAPPER=carnage` and re-discovers workspace state on disk.  
+**Waste:** On any interface edit, `carnage` parses the edited file in [gate.rs](../../crates/carnage/src/gate.rs), detects `interface_hash` mismatch, and calls `cold_full_check` in [check.rs](../../crates/carnage/src/check.rs), which re-runs `cargo check --workspace` under `RUSTC_WORKSPACE_WRAPPER=carnage` and re-discovers workspace state on disk.  
 **Fix:** Keep the fail-closed fallback until per-item `.rmeta` symbol hashing and `DefId` tracking exist, and avoid re-capturing unchanged crates during fallback.  
 **Why it is safe:** Fault injection in [bench.rs](bench.rs) changes `bench-core::format_label` from 2 arguments to 3 arguments. `bench-core` alone still compiles cleanly, while `bench-engine` breaks. Both `cargo check --workspace` and `carnage check` reject the edit.  
 **Impact:** Zero silent unsoundness today, with a measured baseline (**242.60 ms** vs **222.65 ms**) to beat once `DefId`-level invalidation lands.

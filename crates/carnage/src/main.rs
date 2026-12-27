@@ -26,7 +26,7 @@ fn print_usage() {
     eprintln!("  daemon   Start the resident worker for a workspace");
     eprintln!("  status   Show daemon and workspace cache status");
     eprintln!("  stop     Shut down the resident worker");
-    eprintln!("  doctor   Check rustc, brs-driver, and workspace readiness");
+    eprintln!("  doctor   Check rustc, carnage-driver, and workspace readiness");
 }
 
 fn main() -> ExitCode {
@@ -122,14 +122,14 @@ fn main() -> ExitCode {
             if json_out {
                 let info = serde_json::json!({
                     "rustc": rustc_ver,
-                    "brs_driver": driver_bin,
+                    "carnage_driver": driver_bin,
                     "daemon_running": daemon_up,
                     "workspace": ws_dir,
                 });
                 println!("{}", serde_json::to_string(&info).unwrap());
             } else {
                 println!("rustc:          {rustc_ver}");
-                println!("brs-driver:     {driver_bin}");
+                println!("carnage-driver: {driver_bin}");
                 println!("daemon_running: {daemon_up}");
                 println!("workspace:      {}", ws_dir.display());
             }
@@ -138,14 +138,14 @@ fn main() -> ExitCode {
         "daemon" => match daemon::serve(&ws_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("brs daemon error: {e}");
+                eprintln!("carnage daemon error: {e}");
                 ExitCode::from(1)
             }
         },
         "stop" => match daemon::send_request(&ws_dir, &DaemonRequest::Shutdown) {
             Ok(DaemonResponse::Ack(msg)) => {
                 if !json_out {
-                    println!("brs daemon: {msg}");
+                    println!("carnage daemon: {msg}");
                 }
                 ExitCode::SUCCESS
             }
@@ -154,7 +154,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
             Err(e) => {
-                eprintln!("brs stop error: {e}");
+                eprintln!("carnage stop error: {e}");
                 ExitCode::from(1)
             }
         },
@@ -170,7 +170,7 @@ fn main() -> ExitCode {
                         println!("{}", serde_json::to_string(&report).unwrap());
                     } else {
                         println!(
-                            "brs check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
+                            "carnage check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
                             report.mode,
                             report.elapsed_ms,
                             report.gate_ms,
@@ -189,7 +189,7 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => {
-                    eprintln!("brs check error: {e}");
+                    eprintln!("carnage check error: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -200,7 +200,7 @@ fn main() -> ExitCode {
                     println!("{}", serde_json::to_string(&report).unwrap());
                 } else {
                     println!(
-                        "brs test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
+                        "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
                         report.mode,
                         report.elapsed_ms,
                         report.gate_ms,
@@ -228,11 +228,11 @@ fn main() -> ExitCode {
                 }
             }
             Ok(DaemonResponse::Error(e)) => {
-                eprintln!("brs test error: {e}");
+                eprintln!("carnage test error: {e}");
                 ExitCode::from(1)
             }
             Err(e) => {
-                eprintln!("brs test requires running daemon (`brs daemon -w <dir>`): {e}");
+                eprintln!("carnage test requires running daemon (`carnage daemon -w <dir>`): {e}");
                 ExitCode::from(1)
             }
             _ => ExitCode::from(1),
@@ -245,7 +245,7 @@ fn main() -> ExitCode {
                     println!("{}", serde_json::to_string(&st).unwrap());
                 } else {
                     println!(
-                        "brs daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
+                        "carnage daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
                         st.pid,
                         st.uptime_secs,
                         st.edits_handled,
@@ -262,14 +262,14 @@ fn main() -> ExitCode {
             match workspace::WorkspaceState::load_cached(&ws_dir) {
                 Some(st) => {
                     println!(
-                        "brs state: {} crates, {} tracked files (daemon stopped)",
+                        "carnage state: {} crates, {} tracked files (daemon stopped)",
                         st.crates.len(),
                         st.fingerprints.len()
                     );
                     ExitCode::SUCCESS
                 }
                 None => {
-                    println!("brs state: cold (run `brs check` or `brs daemon` first)");
+                    println!("carnage state: cold (run `carnage check` or `carnage daemon` first)");
                     ExitCode::SUCCESS
                 }
             }

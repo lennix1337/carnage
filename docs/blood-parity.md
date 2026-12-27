@@ -2,19 +2,18 @@
 
 Every checked example on [blood-lang.org/llms.txt](https://blood-lang.org/llms.txt) and the [blood-lang.org](https://blood-lang.org/) homepage is saved verbatim in [examples/blood/](../examples/blood/) alongside its idiomatic, GC-free, memory-safe Rust counterpart in [examples/src/](../examples/src/).
 
-Run all 24 parity tests, microbenchmarks, and the live 3-way example-by-example benchmark:
+Run all 24 parity tests and microbenchmarks:
 
 ```bash
 cargo test -p blood-examples
 cargo run --release --bin blood_bench
-BLOOD_BIN=/path/to/blood python3 scripts/bench_3way.py
 ```
 
 ## Live Example-by-Example 3-Way Check Benchmark (Apple M5 Ultra)
 
-Every runnable official `blood-lang.org` example (`blood 0.0.24` vs `cargo check -p blood-examples` vs resident `brs-driver` on a 1-line body edit):
+Every runnable official `blood-lang.org` example (`blood 0.0.24` vs `cargo check -p blood-examples` vs resident `carnage-driver` on a 1-line body edit):
 
-| Official `blood-lang.org` Example | Normal Rust (`cargo check`) | Blood (`blood 0.0.24`) | `carnage` (`brs-driver`) | Speedup vs Blood / Cargo |
+| Official `blood-lang.org` Example | Normal Rust (`cargo check`) | Blood (`blood 0.0.24`) | `carnage` (`carnage-driver`) | Speedup vs Blood / Cargo |
 |---|---:|---:|---:|---:|
 | **`orbit`** ([.blood](../examples/blood/orbit.blood) · [.rs](../examples/src/orbit.rs)) | 122.13 ms | 36.20 ms | **11.57 ms** | **3.13×** / **10.6×** |
 | **`derive-soa`** ([.blood](../examples/blood/derive-soa.blood) · [.rs](../examples/src/derive_soa.rs)) | 123.87 ms | 24.44 ms | **11.03 ms** | **2.22×** / **11.2×** |
