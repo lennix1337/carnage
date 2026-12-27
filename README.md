@@ -1,8 +1,10 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast,<br>  and what could be brought back to Rust proper without losing what makes Rust good.<br><br>
-<strong>This project is that exploration.</strong>
+  Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast,<br>
+  and what could be brought back to Rust proper without losing what makes Rust good.<br><br>
+  <strong>This project is that exploration, plus a working prototype (<code>brs</code>) and benchmarks.</strong><br>
+  <em>A vibe-coding hack to test ideas in real Rust, not a competitor to Blood or Cargo.</em>
 </p>
 
 
@@ -23,3 +25,15 @@ This repo aims to bring those speedups back into Rust without giving up Rust's s
 ## Improving Runtime
 
 - **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)**
+
+## Try It
+
+```bash
+git clone git@github.com:stefanpenner/carnage.git
+cd carnage
+./scripts/install.sh
+
+brs check -w /path/to/workspace    # fast function-body check
+brs test  -w /path/to/workspace    # hot-patched, scoped tests
+cargo bench -p blood-examples      # divan release runtime benchmarks
+```
