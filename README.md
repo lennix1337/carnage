@@ -8,7 +8,7 @@
 
 Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
 
-I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity. Blood sounded interesting, and I realized there was some overlap. Figured I would share my findings, and here we are.
+I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity, TLA+/lean/nemesis testing/property testing etc for catching issues. Blood sounded interesting, and I realized there was some overlap. Figured I would share my findings, and here we are.
 
 **TL;DR:** Rust has a lot of headroom. Hopefully Blood and the productivity of AI will inspire the community to close that gap.
 
