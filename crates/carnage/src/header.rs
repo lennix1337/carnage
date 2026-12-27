@@ -110,6 +110,26 @@ fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when `rules_rust`'s `process_wrapper` args (before `--`) include
+/// `--rustc-quit-on-rmeta true` (or `--rustc-quit-on-rmeta=true`), which is how
+/// `rules_rust 0.75.0` (`rustc.bzl:1974`) signals a `RustcMetadata`-only action even
+/// when `--emit=dep-info,metadata,link` is passed to `rustc`.
+fn has_quit_on_rmeta(pw_args: &[String]) -> bool {
+    let mut i = 0;
+    while i < pw_args.len() {
+        if pw_args[i] == "--rustc-quit-on-rmeta=true" {
+            return true;
+        }
+        if pw_args[i] == "--rustc-quit-on-rmeta"
+            && pw_args.get(i + 1).map(String::as_str) == Some("true")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns `true` only when `rustc_args` requests `--emit=metadata` and does NOT emit `link`
 /// (or `obj`/`asm`/`llvm-bc`/`llvm-ir`), ensuring full codegen/link actions never get stripped bodies.
 fn is_metadata_only_emit(rustc_args: &[String]) -> bool {
@@ -173,18 +193,23 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
 
     // Support both direct `carnage header -- rustc <args...>` and `rules_rust`
     // `carnage header -- <process_wrapper> <pw_args...> -- <rustc> <rustc_args...>`.
-    let search_start = rustc_args
-        .iter()
-        .position(|a| a == "--")
-        .map(|i| i + 2)
-        .unwrap_or(0);
+    let dd_pos = rustc_args.iter().position(|a| a == "--");
+    let pw_args = match dd_pos {
+        Some(i) => &rustc_args[..i],
+        None => &[],
+    };
+    let search_start = dd_pos.map(|i| i + 2).unwrap_or(0);
 
-    // Only strip bodies on pure metadata-only actions (never on link/codegen actions).
-    if !is_metadata_only_emit(&rustc_args[search_start..]) {
+    // Only strip bodies on metadata-only actions:
+    // (a) rules_rust `process_wrapper --rustc-quit-on-rmeta true -- ...`, OR
+    // (b) direct `rustc --emit=metadata` (without `link`/codegen).
+    let is_metadata_only =
+        has_quit_on_rmeta(pw_args) || is_metadata_only_emit(&rustc_args[search_start..]);
+    if !is_metadata_only {
         return exec_passthrough(rustc, rustc_args);
     }
 
-    // Locate the crate root `.rs` argument.
+    // Locate the crate root `.rs` argument (direct or inside a `@paramfile`).
     let rs_idx = rustc_args
         .iter()
         .enumerate()
@@ -192,6 +217,15 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
         .find(|(_, a)| !a.starts_with('-') && a.ends_with(".rs"))
         .map(|(i, _)| i);
     let Some(rs_idx) = rs_idx else {
+        // Check if `rules_rust` passed rustc args inside a `@paramfile`.
+        if let Some((pf_idx, pf_arg)) = rustc_args
+            .iter()
+            .enumerate()
+            .skip(search_start)
+            .find(|(_, a)| a.starts_with('@'))
+        {
+            return run_header_with_paramfile(rustc, rustc_args, pf_idx, &pf_arg[1..]);
+        }
         // Probe call (e.g. --version / --print): pass through unchanged.
         return exec_passthrough(rustc, rustc_args);
     };
@@ -227,6 +261,60 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
         orig_dir.display()
     ));
 
+    let code = exec_passthrough(rustc, &new_args);
+    let _ = fs::remove_dir_all(&shadow_dir);
+    code
+}
+
+fn run_header_with_paramfile(
+    rustc: &str,
+    rustc_args: &[String],
+    pf_idx: usize,
+    pf_path: &str,
+) -> ExitCode {
+    let Ok(raw_pf) = fs::read_to_string(pf_path) else {
+        return exec_passthrough(rustc, rustc_args);
+    };
+    let mut lines: Vec<String> = raw_pf.lines().map(str::to_string).collect();
+    let Some(rs_line_idx) = lines
+        .iter()
+        .position(|l| !l.starts_with('-') && l.ends_with(".rs"))
+    else {
+        return exec_passthrough(rustc, rustc_args);
+    };
+    let orig_root = PathBuf::from(&lines[rs_line_idx]);
+    let (Some(orig_dir), Some(file_name)) = (orig_root.parent(), orig_root.file_name()) else {
+        return exec_passthrough(rustc, rustc_args);
+    };
+
+    let shadow_dir = std::env::temp_dir().join(format!(
+        "carnage_header_pf_{}_{}",
+        std::process::id(),
+        blake3::hash(orig_root.to_string_lossy().as_bytes()).to_hex()
+    ));
+    let _ = fs::remove_dir_all(&shadow_dir);
+    if fs::create_dir_all(&shadow_dir).is_err()
+        || copy_and_strip_tree(orig_dir, &shadow_dir).is_err()
+    {
+        let _ = fs::remove_dir_all(&shadow_dir);
+        return exec_passthrough(rustc, rustc_args);
+    }
+
+    lines[rs_line_idx] = shadow_dir.join(file_name).to_string_lossy().into_owned();
+    lines.push("--cap-lints=allow".to_string());
+    lines.push(format!(
+        "--remap-path-prefix={}={}",
+        shadow_dir.display(),
+        orig_dir.display()
+    ));
+    let shadow_pf = shadow_dir.join("__carnage_params");
+    if fs::write(&shadow_pf, lines.join("\n") + "\n").is_err() {
+        let _ = fs::remove_dir_all(&shadow_dir);
+        return exec_passthrough(rustc, rustc_args);
+    }
+
+    let mut new_args = rustc_args.to_vec();
+    new_args[pf_idx] = format!("@{}", shadow_pf.display());
     let code = exec_passthrough(rustc, &new_args);
     let _ = fs::remove_dir_all(&shadow_dir);
     code
@@ -375,6 +463,63 @@ mod tests {
         ]));
         assert!(!is_metadata_only_emit(&["--emit=link".to_string()]));
         assert!(!is_metadata_only_emit(&[]));
+    }
+
+    #[test]
+    fn header_allows_rules_rust_quit_on_rmeta_with_emit_link() {
+        let pw_args = vec![
+            "--rustc-quit-on-rmeta".to_string(),
+            "true".to_string(),
+        ];
+        assert!(has_quit_on_rmeta(&pw_args));
+        assert!(has_quit_on_rmeta(&[
+            "--rustc-quit-on-rmeta=true".to_string()
+        ]));
+        assert!(!has_quit_on_rmeta(&[
+            "--rustc-quit-on-rmeta".to_string(),
+            "false".to_string(),
+        ]));
+
+        // End-to-end: simulate `process_wrapper --rustc-quit-on-rmeta true -- rustc --emit=dep-info,metadata,link`
+        // via a tiny shell shim that skips `--rustc-quit-on-rmeta true --` and runs rustc --emit=metadata.
+        let base = std::env::temp_dir().join(format!(
+            "carnage_turbine_quit_rmeta_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn answer(x: u64) -> u64 { x + 42 }\n").unwrap();
+        let rmeta = out_dir.join("libqrm.rmeta");
+        let rustc = resolve_rustc();
+
+        let args = vec![
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "shift 2; exec \"$@\"".to_string(),
+            "--rustc-quit-on-rmeta".to_string(),
+            "true".to_string(),
+            "--".to_string(),
+            rustc,
+            "--crate-name".to_string(),
+            "qrm".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper(&args), ExitCode::SUCCESS);
+        assert!(rmeta.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

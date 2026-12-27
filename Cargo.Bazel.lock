@@ -1,5 +1,5 @@
 {
-  "checksum": "0775ff1eb9105208c1d33b228a4112b7110fc26c03190044655b3a065fd19f9f",
+  "checksum": "6bc10868e4b6117f7ceef82bdd22411b21d6f356eb8117660a0308d9b13c32e8",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -329,6 +329,7 @@
       "common_attrs": {
         "crate_features": [
           "default",
+          "pure",
           "std"
         ],
         "deps": {
@@ -517,9 +518,17 @@
         ],
         "edition": "2024"
       },
+      "library_target_name": "carnage",
       "name": "carnage",
       "repository": null,
-      "targets": [],
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "carnage",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
       "version": "0.1.0"
     },
     "cc 1.16.0": {
@@ -2091,7 +2100,8 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "proc-macro"
+          "proc-macro",
+          "span-locations"
         ],
         "deps": [
           {
