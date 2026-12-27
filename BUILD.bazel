@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "Cargo.lock",
+])
+
+alias(
+    name = "carnage_header",
+    actual = "//crates/carnage:carnage_header",
+)
