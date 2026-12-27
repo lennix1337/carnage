@@ -10,7 +10,9 @@
 
 #![feature(rustc_private)]
 
+extern crate rustc_data_structures;
 extern crate rustc_driver;
+extern crate rustc_hashes;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
@@ -23,7 +25,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -260,8 +262,30 @@ impl BodyOnlyCallbacks {
     }
 }
 
+/// Process-global override for `LOCAL_CRATE` SVH when `CARNAGE_SVH_HEX` is set.
+/// Upstream `rustc` proposal: `-Z svh-interface-only`.
+static OVERRIDE_SVH: AtomicU64 = AtomicU64::new(0);
+
+fn custom_crate_hash(
+    _tcx: TyCtxt<'_>,
+    _cnum: rustc_middle::query::LocalCrate,
+) -> rustc_data_structures::svh::Svh {
+    let v = OVERRIDE_SVH.load(Ordering::Relaxed);
+    rustc_data_structures::svh::Svh::new(rustc_data_structures::fingerprint::Fingerprint::new(v, v))
+}
+
 impl Callbacks for BodyOnlyCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
+        if let Ok(hex) = env::var("CARNAGE_SVH_HEX")
+            && let Ok(v) = u64::from_str_radix(hex.trim(), 16)
+            && v != 0
+        {
+            OVERRIDE_SVH.store(v, Ordering::Relaxed);
+            config.opts.unstable_opts.metadata_crate_hash = false;
+            config.override_queries = Some(|_sess, providers| {
+                providers.queries.crate_hash = custom_crate_hash;
+            });
+        }
         if let Some(cache) = self.stub_cache.take() {
             config.file_loader = Some(Box::new(StubbingFileLoader {
                 cwd: self.cwd.clone(),
@@ -333,7 +357,11 @@ impl Callbacks for BodyOnlyCallbacks {
         if tcx.dcx().has_errors().is_some() {
             self.had_errors.store(true, Ordering::Relaxed);
         }
-        Compilation::Stop
+        if self.target_fns.is_empty() && !self.query_graph {
+            Compilation::Continue
+        } else {
+            Compilation::Stop
+        }
     }
 }
 
@@ -832,5 +860,146 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
         let encoded = serde_json::to_string(&resp).unwrap();
         assert!(!encoded.contains("call_edges"), "{encoded}");
         assert!(!encoded.contains("sig_hashes"), "{encoded}");
+    }
+
+    #[test]
+    fn svh_override_links_cached_downstream_against_new_rlib_without_e0460() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_svh_turbine_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let a_rs = dir.join("a.rs");
+        let b_rs = dir.join("b.rs");
+        let c_rs = dir.join("c.rs");
+        let a_rmeta = dir.join("liba.rmeta");
+        let a_rlib = dir.join("liba.rlib");
+        let b_rlib = dir.join("libb.rlib");
+        let c_bin = dir.join("c_bin");
+
+        // 1. Emit stripped liba.rmeta with fixed interface SVH
+        fs::write(&a_rs, "pub fn add_one(x: i64) -> i64 { loop {} }\n").unwrap();
+        let cache = StubCache::default();
+        let mut svh_env = BTreeMap::new();
+        svh_env.insert("CARNAGE_SVH_HEX".to_string(), "123456789abcdef0".to_string());
+
+        let req_a_meta = DriverRequest {
+            args: vec![
+                "rustc".into(),
+                "--crate-name".into(),
+                "a".into(),
+                "--edition=2021".into(),
+                "--crate-type=lib".into(),
+                "--emit=metadata,link".into(),
+                "--out-dir".into(),
+                dir.to_string_lossy().into_owned(),
+                a_rs.to_string_lossy().into_owned(),
+            ],
+            env: svh_env.clone(),
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+        };
+        let r1 = run_one(req_a_meta, &cache);
+        assert!(r1.ok, "Action A (.rmeta) failed: {r1:?}");
+
+        // 2. Compile downstream crate B against stripped liba.rmeta
+        fs::write(&b_rs, "pub fn call_a(x: i64) -> i64 { a::add_one(x) }\n").unwrap();
+        let req_b = DriverRequest {
+            args: vec![
+                "rustc".into(),
+                "--crate-name".into(),
+                "b".into(),
+                "--edition=2021".into(),
+                "--crate-type=lib".into(),
+                "-Z".into(),
+                "mir-opt-level=0".into(),
+                "--extern".into(),
+                format!("a={}", a_rmeta.display()),
+                "-L".into(),
+                format!("dependency={}", dir.display()),
+                "-o".into(),
+                b_rlib.to_string_lossy().into_owned(),
+                b_rs.to_string_lossy().into_owned(),
+            ],
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+        };
+        let r2 = run_one(req_b, &cache);
+        assert!(r2.ok, "Downstream B compile failed: {r2:?}");
+
+        // 3. Edit A's concrete body to `x + 99` and compile real liba.rlib with the SAME interface SVH
+        fs::write(&a_rs, "pub fn add_one(x: i64) -> i64 { x + 99 }\n").unwrap();
+        let req_a_rlib = DriverRequest {
+            args: vec![
+                "rustc".into(),
+                "--crate-name".into(),
+                "a".into(),
+                "--edition=2021".into(),
+                "--crate-type=lib".into(),
+                "--emit=link".into(),
+                "-o".into(),
+                a_rlib.to_string_lossy().into_owned(),
+                a_rs.to_string_lossy().into_owned(),
+            ],
+            env: svh_env,
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+        };
+        let r3 = run_one(req_a_rlib, &cache);
+        assert!(r3.ok, "Action B (.rlib) failed: {r3:?}");
+
+        // 4. Link binary C against CACHED libb.rlib + NEW liba.rlib (NEVER recompiling B!)
+        // (In Bazel, link actions only mount `.rlib`s, not `.rmeta`s.)
+        let _ = fs::remove_file(&a_rmeta);
+        fs::write(
+            &c_rs,
+            "fn main() { assert_eq!(b::call_a(1), 100); }\n",
+        )
+        .unwrap();
+        let req_c = DriverRequest {
+            args: vec![
+                "rustc".into(),
+                "--crate-name".into(),
+                "c".into(),
+                "--edition=2021".into(),
+                "--crate-type=bin".into(),
+                "--extern".into(),
+                format!("b={}", b_rlib.display()),
+                "--extern".into(),
+                format!("a={}", a_rlib.display()),
+                "-L".into(),
+                format!("dependency={}", dir.display()),
+                "-o".into(),
+                c_bin.to_string_lossy().into_owned(),
+                c_rs.to_string_lossy().into_owned(),
+            ],
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: Vec::new(),
+            edited_files: Vec::new(),
+            stub_siblings: false,
+            query_graph: false,
+        };
+        let r4 = run_one(req_c, &cache);
+        assert!(r4.ok, "Link C failed (E0460 regression!): {r4:?}");
+
+        // 5. Execute C and prove it ran the NEW `x + 99` body via cached B!
+        let status = std::process::Command::new(&c_bin).status().unwrap();
+        assert!(status.success(), "c_bin exited with {status}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
