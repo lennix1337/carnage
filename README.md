@@ -6,9 +6,9 @@
 
 ---
 
-## Why Blood Feels Instant (and Rust Does Not)
+Blood caches work at the definition level, so small edits only check and test what changed. Cargo and `rustc` still repeat workspace, crate, and metadata work around the real typecheck and borrowcheck.
 
-Blood caches work at the definition level, so small edits only check and test what actually changed. Cargo and `rustc` still repeat workspace, crate, and metadata work around the real typecheck and borrowcheck.
+### Compile & Edit Loop
 
 - **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**
 - **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)**
@@ -16,5 +16,8 @@ Blood caches work at the definition level, so small edits only check and test wh
 - **[Warm `check` on generics, `const`, `async`, and `impl Trait`](scenarios/generics-const-async-rpit/)**
 - **[Warm `check` on macros and `@derive`](scenarios/macros-and-derive/)**
 - **[Cold `check` and `test` from a clean target directory](scenarios/cold-builds/)**
+
+### Runtime & Ecosystem
+
 - **[Release runtime (`--release`) throughput and latency](scenarios/release-runtime/)**
 - **[Ecosystem maturity, safety, and tooling parity](scenarios/maturity-and-ecosystem/)**
