@@ -16,6 +16,7 @@ extern crate rustc_hashes;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
+extern crate rustc_session;
 extern crate rustc_span;
 
 mod stub;
@@ -308,6 +309,8 @@ impl Callbacks for BodyOnlyCallbacks {
         if let Some(v) = self.svh_override {
             OVERRIDE_SVH.store(v, Ordering::SeqCst);
             config.opts.unstable_opts.metadata_crate_hash = false;
+            config.opts.unstable_opts.cross_crate_inline_threshold =
+                rustc_session::config::InliningThreshold::Never;
             config.override_queries = Some(|_sess, providers| {
                 providers.queries.crate_hash = custom_crate_hash;
             });
