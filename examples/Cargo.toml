@@ -1,0 +1,9 @@
+[package]
+name = "blood-examples"
+version = "0.1.0"
+edition = "2024"
+description = "Idiomatic, safe Rust equivalents for every example on blood-lang.org"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
