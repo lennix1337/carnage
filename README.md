@@ -19,7 +19,7 @@
 
 ## Why Blood Feels Instant (and Rust Does Not)
 
-When you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`). Even editing a `pub fn` body with an unchanged signature stays fast in Blood (**30.05 ms** check, **221.97 ms** test).
+On a **warm rebuild** where you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`). Even editing a `pub fn` body with an unchanged signature stays fast in Blood (**30.05 ms** check, **221.97 ms** test).
 
 Spoiler: Rust does none of that.
 
@@ -31,7 +31,7 @@ Spoiler: Rust does none of that.
   </picture>
 </p>
 
-*Warm rebuild on [examples/blood/incremental.blood](examples/blood/incremental.blood) vs [examples/src/incremental.rs](examples/src/incremental.rs) via `python3 scripts/bench_3way.py`. In multi-crate workspaces, Cargo's `.rmeta` cascade multiplies this further (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit`, [full logs](docs/benchmarks.md)).*
+[Runnable examples](examples/)
 
 ---
 
