@@ -1,3 +1,4 @@
+mod analyze;
 mod callgraph;
 mod check;
 mod cranelift_cache;
@@ -25,6 +26,7 @@ fn print_usage() {
     eprintln!("  check    Check edited concrete bodies (uses warm daemon or standalone gate)");
     eprintln!("  test     Run hot-patched Cranelift + call-graph-scoped tests via daemon");
     eprintln!("  init     Install clippy.toml, .cargo/config.toml, and CARNAGE.md into a workspace");
+    eprintln!("  analyze  Rank velocity (.rmeta leaks) and correctness (sans-IO) refactoring hotspots");
     eprintln!("  daemon   Start the resident worker for a workspace");
     eprintln!("  status   Show daemon and workspace cache status");
     eprintln!("  stop     Shut down the resident worker");
@@ -82,6 +84,41 @@ fn main() -> ExitCode {
     }
 
     match cmd {
+        "analyze" => match analyze::run_analyze(&ws_dir) {
+            Ok(report) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "Workspace: {} crates, {} isolated concrete fns",
+                        report.workspace_crates, report.isolated_fns
+                    );
+                    if !report.velocity_hotspots.is_empty() {
+                        println!("\nTop Velocity Refactoring Hotspots (.rmeta leaks):");
+                        for h in &report.velocity_hotspots {
+                            println!(
+                                "  [score {:>3}] {}:{} `{}` ({}, {} rdeps, {} stmts) -> {}",
+                                h.score, h.file, h.crate_name, h.fn_name, h.reason, h.rdeps, h.body_lines, h.suggestion
+                            );
+                        }
+                    }
+                    if !report.sans_io_hotspots.is_empty() {
+                        println!("\nTop Correctness / Sans-IO Hotspots:");
+                        for h in &report.sans_io_hotspots {
+                            println!(
+                                "  [{}x] {} `{}` -> {}",
+                                h.count, h.file, h.pattern, h.suggestion
+                            );
+                        }
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("carnage analyze error: {e}");
+                ExitCode::from(1)
+            }
+        },
         "init" => match init::run_init(&ws_dir, force) {
             Ok(report) => {
                 if json_out {

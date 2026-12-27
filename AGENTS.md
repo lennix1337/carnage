@@ -12,7 +12,8 @@ RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
 
 ## Inner Loop
 ```bash
-carnage init   -w <ws>          # drop clippy.toml + .cargo/config.toml + CARNAGE.md
+carnage init    -w <ws>         # drop clippy.toml + .cargo/config.toml + CARNAGE.md
+carnage analyze -w <ws> [--json] # rank velocity (.rmeta leaks) + sans-IO hotspots
 carnage daemon -w <ws> &        # start resident worker
 carnage check  -w <ws>          # fast concrete-body check (never touches target/ on hit)
 carnage test   -w <ws>          # Cranelift hot-patched, call-graph-scoped tests
