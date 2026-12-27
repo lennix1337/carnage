@@ -20,7 +20,7 @@ Spoiler: Rust does none of that.
   </picture>
 </p>
 
-[Runnable examples](examples/) · [3-way benchmark script](scripts/bench_3way.py)
+[Runnable examples](examples/) · [Rust benchmark](examples/src/bin/bench.rs)
 
 *This is only one narrow slice (warm `fn` body edits). We will cover the rest of the build and edit spectrum later. See [Rust vs Blood: full use-case map](docs/rust-vs-blood.md).*
 
@@ -34,8 +34,8 @@ This looked doable in Rust, so we built **[brs](crates/brs/)**. It did not just 
 
 | Warm 1-line `fn` body edit | Rust 1.101.0 (`cargo`) | Blood 0.0.24 | `brs` | Runnable example |
 |---|---:|---:|---:|---|
-| **Check** (`incremental`) | 127.82 ms | 28.52 ms | **15.37 ms** | [bench_3way.py](scripts/bench_3way.py) |
-| **Test** (6-crate, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench_all.py](scripts/bench_all.py) |
+| **Check** (`incremental`) | 127.82 ms | 28.52 ms | **15.37 ms** | [bench.rs](examples/src/bin/bench.rs) (`cargo run --release --bin bench -- check`) |
+| **Test** (6-crate, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench.rs](examples/src/bin/bench.rs) (`cargo run --release --bin bench -- test`) |
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
@@ -95,8 +95,8 @@ Warm 1-line `fn` body edit (p50, Apple M5 Ultra — [full benchmarks & methodolo
 
 | Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` | Speedup vs Cargo | In-Repo / Source |
 |---|---:|---:|---:|---:|---|
-| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/src/incremental.rs](examples/src/incremental.rs) · [incremental.blood](examples/blood/incremental.blood) · [bench_3way.py](scripts/bench_3way.py) |
-| **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) · [scripts/bench_all.py](scripts/bench_all.py) |
+| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/src/incremental.rs](examples/src/incremental.rs) · [incremental.blood](examples/blood/incremental.blood) · [bench.rs](examples/src/bin/bench.rs) |
+| **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) · [bench.rs](examples/src/bin/bench.rs) |
 | **BurntSushi/ripgrep** (`globset`, 10 crates) | 575.94 ms | n/a | **12.27 ms** | **46.9x** | [docs/benchmarks.md](docs/benchmarks.md) |
 | **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** | **9.4x** | [docs/benchmarks.md](docs/benchmarks.md) |
 | **ratatui/ratatui** (`ratatui-core`, 45 crates) | 1,195.90 ms | n/a | **177.82 ms** | **6.7x** | [docs/benchmarks.md](docs/benchmarks.md) |

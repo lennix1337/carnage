@@ -1,0 +1,145 @@
+//! Rust-native benchmark runner for warm 1-line `fn` body edits:
+//!   cargo run --release --bin bench -- check
+//!   cargo run --release --bin bench -- test
+//!   cargo run --release --bin bench -- all
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
+    let t0 = Instant::now();
+    let status = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to spawn: {e}"))?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if !status.success() {
+        return Err(format!("command exited with {status}"));
+    }
+    Ok(ms)
+}
+
+fn find_brs() -> PathBuf {
+    let local = PathBuf::from("target/release/brs");
+    if local.exists() {
+        return local;
+    }
+    PathBuf::from("brs")
+}
+
+fn bench_incremental_check(n: usize) -> Result<(), String> {
+    let target = Path::new("examples/src/incremental.rs");
+    let orig = fs::read_to_string(target).map_err(|e| e.to_string())?;
+    let brs = find_brs();
+
+    // Warmup cargo check
+    time_cmd(Command::new("cargo").args(["check", "-p", "blood-examples"]))?;
+
+    let mut cargo_times = Vec::with_capacity(n);
+    for i in 0..n {
+        let mutated = orig.replace("if qty >= 10 { 20 }", &format!("if qty >= 10 {{ {} }}", 21 + i));
+        fs::write(target, &mutated).map_err(|e| e.to_string())?;
+        cargo_times.push(time_cmd(
+            Command::new("cargo").args(["check", "-p", "blood-examples"]),
+        )?);
+    }
+    fs::write(target, &orig).map_err(|e| e.to_string())?;
+    cargo_times.sort_by(|a, b| a.total_cmp(b));
+
+    // Warmup brs check
+    let _ = time_cmd(Command::new(&brs).args(["check", "-w", "."]));
+    let mut brs_times = Vec::with_capacity(n);
+    for i in 0..n {
+        let mutated = orig.replace("if qty >= 10 { 20 }", &format!("if qty >= 10 {{ {} }}", 31 + i));
+        fs::write(target, &mutated).map_err(|e| e.to_string())?;
+        brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", "."]))?);
+    }
+    fs::write(target, &orig).map_err(|e| e.to_string())?;
+    brs_times.sort_by(|a, b| a.total_cmp(b));
+
+    let cargo_p50 = percentile(&cargo_times, 0.50);
+    let brs_p50 = percentile(&brs_times, 0.50);
+    println!("Warm 1-line fn body check (examples/src/incremental.rs, n={n}):");
+    println!("  cargo check : {:7.2} ms (p50)", cargo_p50);
+    println!("  brs check   : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    Ok(())
+}
+
+fn bench_workspace_test(n: usize) -> Result<(), String> {
+    let ws = Path::new("fixtures/bench-ws");
+    let target = ws.join("crates/bench-core/src/lib.rs");
+    let orig = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let brs = find_brs();
+
+    // Warmup cargo test
+    time_cmd(
+        Command::new("cargo")
+            .args(["test", "--workspace"])
+            .current_dir(ws),
+    )?;
+
+    let mut cargo_times = Vec::with_capacity(n);
+    for i in 0..n {
+        let mutated = orig.replace("base * 2 + 1", &format!("base * 2 + {}", 1 + (i % 1)));
+        fs::write(&target, &mutated).map_err(|e| e.to_string())?;
+        cargo_times.push(time_cmd(
+            Command::new("cargo")
+                .args(["test", "--workspace"])
+                .current_dir(ws),
+        )?);
+    }
+    fs::write(&target, &orig).map_err(|e| e.to_string())?;
+    cargo_times.sort_by(|a, b| a.total_cmp(b));
+
+    // Warmup brs test
+    let _ = time_cmd(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]));
+    let mut brs_times = Vec::with_capacity(n);
+    for i in 0..n {
+        let mutated = orig.replace("base * 2 + 1", &format!("base * 2 + {}", 1 + (i % 1)));
+        fs::write(&target, &mutated).map_err(|e| e.to_string())?;
+        brs_times.push(time_cmd(
+            Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]),
+        )?);
+    }
+    fs::write(&target, &orig).map_err(|e| e.to_string())?;
+    brs_times.sort_by(|a, b| a.total_cmp(b));
+
+    let cargo_p50 = percentile(&cargo_times, 0.50);
+    let brs_p50 = percentile(&brs_times, 0.50);
+    println!("Warm 1-line fn body test (fixtures/bench-ws, 6 crates, 11 tests, n={n}):");
+    println!("  cargo test  : {:7.2} ms (p50)", cargo_p50);
+    println!("  brs test    : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    Ok(())
+}
+
+fn main() {
+    let mode = env::args().nth(1).unwrap_or_else(|| "all".to_string());
+    let n: usize = env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+
+    let res = match mode.as_str() {
+        "check" => bench_incremental_check(n),
+        "test" => bench_workspace_test(n),
+        "all" => bench_incremental_check(n).and_then(|_| bench_workspace_test(n)),
+        other => Err(format!("unknown mode '{other}' (use: check | test | all)")),
+    };
+
+    if let Err(e) = res {
+        eprintln!("bench error: {e}");
+        std::process::exit(1);
+    }
+}
