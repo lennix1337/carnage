@@ -40,9 +40,9 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
-**Fix:** Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
+**Fix:** Cache unchanged sibling files on disk with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
 **Why it is safe:** `{ loop {} }` has the never type (`!`), which unifies with every return type, so stubbing unchanged concrete sibling bodies preserves every signature visible to the edited function.  
-**Impact:** Stubs unchanged sibling bodies in **< 0.1 ms**, cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
+**Impact:** Serves stubbed sibling files from the OS page cache (**~0.5–3 ms**), cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
 
 *Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (Salsa), [Blood](https://blood-lang.org/) (`query-v2`), and [Zig](https://ziglang.org/) (not drop-in: `rustc` parses and macro-expands the whole crate before query caching).*
 
@@ -64,9 +64,15 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 ### `incr` disk write (`~12 ms`)
 **Waste:** Serializes the incremental dependency graph to disk on every exit.  
-**Fix:** Keep `rustc_driver` resident in RAM and stop before persistence.  
+**Fix:** Stop `rustc` before persisting the incremental dependency graph back to disk on body-only checks.  
 **Why it is safe:** Skipping persistence only omits the on-disk incremental snapshot for this check while still running real `rustc` `typeck` and `mir_borrowck` on the edited body.  
-**Impact:** Writes **0 KB/edit** instead of **~12 ms** disk serialization (**100%** reduction, at **~15–32 MB** RSS).
+**Impact:** Writes **0 KB/edit** instead of **~12 ms** disk serialization (**100%** reduction, **0 MB** resident RAM).
+
+### Going Further: Resident in RAM
+**Waste:** Even with all five slices cut, spawning a fresh `rustc` process and re-reading upstream `.rmeta` from disk still costs **~25–35 ms** per edit.  
+**Fix:** Keep `rustc_driver` and stubbed sibling files resident in RAM across edits ([brs-driver](crates/brs-driver/src/main.rs)).  
+**Why it is safe:** Each check runs a fresh `rustc` `typeck` and `mir_borrowck` on the edited body and never mutates Cargo's `target/`.  
+**Impact:** Drops warm `check` from **~48 ms** down to **12–15 ms** (**~70%** further reduction, at **~15–32 MB** RSS).
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 
