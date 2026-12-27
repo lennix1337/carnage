@@ -827,11 +827,8 @@ fn transform_crate_lib(
 
 fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
     item_mod.attrs.iter().any(|a| {
-        if !a.path().is_ident("cfg") {
-            return false;
-        }
-        let s = a.meta.to_token_stream().to_string();
-        s.contains("test")
+        a.path().is_ident("cfg")
+            && matches!(&a.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "test")
     })
 }
 

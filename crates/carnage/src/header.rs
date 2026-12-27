@@ -73,7 +73,8 @@ fn is_cfg_test_item(item: &Item) -> bool {
         _ => return false,
     };
     attrs.iter().any(|a| {
-        a.path().is_ident("cfg") && a.meta.to_token_stream().to_string().contains("test")
+        a.path().is_ident("cfg")
+            && matches!(&a.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "test")
     })
 }
 
@@ -648,5 +649,26 @@ mod tests {
 
         assert_eq!(h1, h2, "@paramfile concrete body edit must produce identical .rmeta SHA-256");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cfg_test_stripping_only_matches_exact_cfg_test() {
+        let src = r#"
+#[cfg(test)]
+mod unit_tests {
+    fn helper() {}
+}
+#[cfg(not(test))]
+pub fn prod_only() -> usize { 1 }
+#[cfg(any(test, feature = "x"))]
+pub fn any_test_or_x() -> usize { 2 }
+#[cfg(feature = "testing")]
+pub fn feature_testing() -> usize { 3 }
+"#;
+        let stripped = strip_concrete_bodies(src).expect("valid rust");
+        assert!(!stripped.contains("unit_tests"), "exact #[cfg(test)] must be stripped");
+        assert!(stripped.contains("prod_only"), "#[cfg(not(test))] must be preserved");
+        assert!(stripped.contains("any_test_or_x"), "#[cfg(any(test, ...))] must be preserved");
+        assert!(stripped.contains("feature_testing"), "#[cfg(feature = \"testing\")] must be preserved");
     }
 }
