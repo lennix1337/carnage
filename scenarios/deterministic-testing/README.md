@@ -26,13 +26,19 @@ Here's how,
 **Impact:** Tests run in microseconds with zero disk or network I/O.  
 **In Rust today:** Enforce sans-IO mechanically by putting core logic in a `#![no_std]` crate or banning `std::fs::File`, `std::net::TcpStream`, and `std::time::SystemTime` in `clippy.toml` (`disallowed-types`).
 
+```blood
+// Blood (examples/blood/examples.blood) — typed effect handler swapped in test
+with std.sys.MemFs.failing_at(1) { save_note("log.txt", "hi") }
+```
+
 ```rust
-// Swappable Fs trait (examples/src/effects_and_simd.rs)
+// Rust (examples/src/effects_and_simd.rs) — narrow Fs trait + SimFs
 pub trait Fs {
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static str>;
 }
-let mut fs = SimFs::failing_with("EIO");
-assert_eq!(save_note(&mut fs, "log.txt", b"hi"), Err("EIO"));
+let mut fs = SimFs::default();
+fs.inject_eio_at(1);
+assert!(save_note(&mut fs, &clock, "log.txt", b"hi").is_err());
 ```
 
 ```toml
@@ -49,8 +55,15 @@ disallowed-types = ["std::fs::File", "std::net::TcpStream", "std::time::SystemTi
 **Impact:** Runs all 4 deterministic concurrency scenarios in **2.5 ns** natively vs **286.29 ms** on Blood's test VM.  
 **In Rust today:** Use [`turmoil`](https://docs.rs/turmoil) for deterministic multi-host network/time simulation and [`loom`](https://docs.rs/loom) for exhaustive concurrency permutation testing in CI.
 
+```blood
+// Blood (examples/blood/concurrency.blood) — deterministic test VM fibers
+test "race: east answers first, the rest cancel" {
+    with std.tasks.Tasks.Deterministic { first_reply(Healthy) }
+}
+```
+
 ```rust
-// Deterministic fault schedules with zero OS sleeps (examples/src/concurrency.rs)
+// Rust (examples/src/concurrency.rs) — deterministic fault schedules, zero OS sleeps
 assert_eq!(concurrency::sync_all(&EuDown), Err("eu_down"));
 assert_eq!(concurrency::first_reply(&Healthy), Ok("east"));
 assert_eq!(concurrency::first_ok(&EastDown), Ok("eu"));
@@ -65,8 +78,14 @@ assert_eq!(concurrency::first_ok(&EastDown), Ok("eu"));
 **Impact:** Finds and shrinks the minimal 3-step Vault counterexample in **0.347 us** natively vs **44.15 ms** on Blood's test VM.  
 **In Rust today:** Use [`proptest`](https://docs.rs/proptest) with committed `proptest-regressions/` seed files so every shrunk counterexample replays deterministically in CI.
 
+```blood
+// Blood (examples/blood/shrinking.blood) — built-in @derive(std.Draw) + shrinking
+@derive(Copy, std.Draw)
+enum Action { Deposit(u8), Withdraw(u8), Lock }
+```
+
 ```rust
-// Deterministic seed + minimal 3-step shrink (examples/src/shrinking.rs)
+// Rust (examples/src/shrinking.rs) — deterministic seed + minimal 3-step shrink
 let minimal = shrinking::find_and_shrink_counterexample(0xBEEF, 2000).unwrap();
 assert_eq!(minimal.len(), 3);
 ```
@@ -80,8 +99,14 @@ assert_eq!(minimal.len(), 3);
 **Impact:** Checks the full Airlock state space in **0.498 us** with zero external solver dependency.  
 **In Rust today:** Use [`stateright`](https://docs.rs/stateright) inside `#[test]` so `cargo test` fails automatically on any reachable invariant violation.
 
+```blood
+// Blood (examples/blood/airlock.blood) — built-in verify.Model spec
+impl verify.Model<State, Action> for Airlock { ... }
+let model = verify.spec<Airlock, State, Action>(lock)
+```
+
 ```rust
-// Exhaustive BFS model check inside #[test] (examples/src/airlock.rs)
+// Rust (examples/src/airlock.rs) — exhaustive BFS model check inside #[test]
 assert!(matches!(airlock::explore(Airlock { interlock: true }), Verdict::Safe));
 assert!(matches!(airlock::explore(Airlock { interlock: false }), Verdict::Counterexample(_)));
 ```
