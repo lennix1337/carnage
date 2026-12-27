@@ -17,7 +17,6 @@ Blood feels instant because it isolates work per definition, while Rust still pa
 | **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)** | 121–127 ms | 24–42 ms | **11–13 ms** |
 | **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
 
-## Runtime & Ecosystem
+## Runtime
 
 - **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)**
-- **[Why bring Blood's speed into Rust instead of switching](scenarios/maturity-and-ecosystem/)**
