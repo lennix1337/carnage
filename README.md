@@ -1,7 +1,7 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to learn & test ideas in Rust proper.
+  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to learn, test & share ideas in Rust proper.
 </p>
 
 **`carnage`** is an experiment in getting the benefits of Blood in plain Rust today, using enforced idioms and targeted adjustments to the build tools.
