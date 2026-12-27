@@ -475,11 +475,10 @@ pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn,
     let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
     let bare = target_fn_name.rsplit("::").next().unwrap_or(target_fn_name);
     for item in file.items {
-        if let Item::Fn(f) = item {
-            if f.sig.ident == bare {
+        if let Item::Fn(f) = item
+            && f.sig.ident == bare {
                 return Ok(f);
             }
-        }
     }
     Err(format!("fn {target_fn_name} not found in {}", path.display()))
 }

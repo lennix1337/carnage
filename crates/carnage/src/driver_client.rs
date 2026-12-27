@@ -50,8 +50,8 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent() {
             let sibling = dir.join("carnage-driver");
             if sibling.is_file() {
                 return Some(sibling);
@@ -65,7 +65,6 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
                 }
             }
         }
-    }
     None
 }
 
@@ -74,6 +73,7 @@ impl DriverClient {
         let bin = locate_driver_binary()?;
         let _ = fs::create_dir_all(scratch_dir);
         let stderr_log = scratch_dir.join("carnage-driver.stderr.log");
+        #[allow(clippy::disallowed_types)]
         let err_file = File::create(&stderr_log).ok()?;
 
         let mut child = Command::new(&bin)
@@ -114,14 +114,12 @@ impl DriverClient {
                 i += 2;
                 continue;
             }
-            if a == "-C" {
-                if let Some(next) = cap.args.get(i + 1) {
-                    if next.starts_with("incremental=") || next.starts_with("extra-filename=") {
+            if a == "-C"
+                && let Some(next) = cap.args.get(i + 1)
+                    && (next.starts_with("incremental=") || next.starts_with("extra-filename=")) {
                         i += 2;
                         continue;
                     }
-                }
-            }
             if a.starts_with("--emit=")
                 || a.starts_with("--error-format=")
                 || a.starts_with("--json=")

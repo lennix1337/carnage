@@ -38,8 +38,8 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
     let is_probe = rustc_args
         .iter()
         .any(|a| a == "-vV" || a.starts_with("--print"));
-    if !is_probe {
-        if let Some(crate_name) = extract_flag_value(rustc_args, "--crate-name") {
+    if !is_probe
+        && let Some(crate_name) = extract_flag_value(rustc_args, "--crate-name") {
             let is_build_script = crate_name == "build_script_build";
             let is_test = rustc_args.iter().any(|a| a == "--test");
             if !is_build_script && !is_test {
@@ -62,7 +62,6 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
                 }
             }
         }
-    }
 
     let status = Command::new(real_rustc)
         .args(rustc_args)
@@ -94,11 +93,10 @@ pub fn cargo_lock_offline_flags(root: &Path) -> Vec<&'static str> {
     if root.join("Cargo.lock").exists() {
         flags.push("--locked");
     }
-    if let Ok(cfg) = fs::read_to_string(root.join(".cargo").join("config.toml")) {
-        if cfg.contains("offline = true") || cfg.contains("vendored-sources") {
+    if let Ok(cfg) = fs::read_to_string(root.join(".cargo").join("config.toml"))
+        && (cfg.contains("offline = true") || cfg.contains("vendored-sources")) {
             flags.push("--offline");
         }
-    }
     flags
 }
 
@@ -278,14 +276,12 @@ pub fn run_direct_rustc_check(
                 i += 2;
                 continue;
             }
-            if a == "-C" {
-                if let Some(next) = cap.args.get(i + 1) {
-                    if next.starts_with("incremental=") || next.starts_with("extra-filename=") {
+            if a == "-C"
+                && let Some(next) = cap.args.get(i + 1)
+                    && (next.starts_with("incremental=") || next.starts_with("extra-filename=")) {
                         i += 2;
                         continue;
                     }
-                }
-            }
             if a.starts_with("--emit=")
                 || a.starts_with("--error-format=")
                 || a.starts_with("--json=")
@@ -336,12 +332,11 @@ pub fn run_direct_rustc_check(
     }
 
     for dep_name in &cinfo.deps {
-        if let Some(dep_info) = state.crates.get(dep_name) {
-            if let Some(artifact) = find_dep_artifact(&deps_dir, &dep_info.lib_name) {
+        if let Some(dep_info) = state.crates.get(dep_name)
+            && let Some(artifact) = find_dep_artifact(&deps_dir, &dep_info.lib_name) {
                 cmd.arg("--extern")
                     .arg(format!("{}={}", dep_info.lib_name, artifact.display()));
             }
-        }
     }
 
     let out = cmd

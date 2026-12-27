@@ -34,11 +34,10 @@ struct CalleeCollector {
 
 impl<'ast> Visit<'ast> for CalleeCollector {
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        if let syn::Expr::Path(ep) = node.func.as_ref() {
-            if let Some(seg) = ep.path.segments.last() {
+        if let syn::Expr::Path(ep) = node.func.as_ref()
+            && let Some(seg) = ep.path.segments.last() {
                 self.callees.insert(seg.ident.to_string());
             }
-        }
         syn::visit::visit_expr_call(self, node);
     }
 
@@ -147,11 +146,10 @@ impl CallGraph {
         let mut reverse_edges = BTreeMap::new();
         let mut tests = Vec::new();
         for (path, crate_name) in &state.file_to_crate {
-            if let Ok(src) = fs::read_to_string(path) {
-                if let Ok(file) = syn::parse_file(&src) {
+            if let Ok(src) = fs::read_to_string(path)
+                && let Ok(file) = syn::parse_file(&src) {
                     collect_items(crate_name, &file.items, "", &mut reverse_edges, &mut tests);
                 }
-            }
         }
         tests.sort_by(|a, b| a.qualified.cmp(&b.qualified));
         Self {
@@ -370,12 +368,11 @@ impl SymbolIndex {
 
         for (path, crate_name) in &state.file_to_crate {
             norm_to_crate.insert(crate_name.replace('-', "_"), crate_name.clone());
-            if let Ok(src) = fs::read_to_string(path) {
-                if let Ok(file) = syn::parse_file(&src) {
+            if let Ok(src) = fs::read_to_string(path)
+                && let Ok(file) = syn::parse_file(&src) {
                     collect_exported_symbols(crate_name, &file.items, "", &mut exported_hashes);
                     parsed_files.push((crate_name.clone(), file));
                 }
-            }
         }
 
         let mut reverse_refs = BTreeMap::new();
@@ -399,11 +396,10 @@ impl SymbolIndex {
 pub fn impacted_crates_for_symbol_diff(old: &SymbolIndex, new: &SymbolIndex) -> BTreeSet<String> {
     let mut impacted = BTreeSet::new();
     for (sym, old_hash) in &old.exported_hashes {
-        if new.exported_hashes.get(sym) != Some(old_hash) {
-            if let Some(crates) = old.reverse_refs.get(sym) {
+        if new.exported_hashes.get(sym) != Some(old_hash)
+            && let Some(crates) = old.reverse_refs.get(sym) {
                 impacted.extend(crates.iter().cloned());
             }
-        }
     }
     impacted
 }

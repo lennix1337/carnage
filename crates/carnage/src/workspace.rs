@@ -179,11 +179,10 @@ impl WorkspaceState {
                 if let Some(st) = read_file_stamp(&canon) {
                     stamps.insert(canon.clone(), st);
                 }
-                if let Ok(src) = fs::read_to_string(&canon) {
-                    if let Ok(fp) = fingerprint_source(&src) {
+                if let Ok(src) = fs::read_to_string(&canon)
+                    && let Ok(fp) = fingerprint_source(&src) {
                         fingerprints.insert(canon, fp);
                     }
-                }
             }
 
             crates.insert(
@@ -208,11 +207,10 @@ impl WorkspaceState {
             .flat_map(|c| c.deps.iter().map(move |d| (d.clone(), c.name.clone())))
             .collect();
         for (dep, user) in dep_edges {
-            if let Some(info) = crates.get_mut(&dep) {
-                if !info.rdeps.contains(&user) {
+            if let Some(info) = crates.get_mut(&dep)
+                && !info.rdeps.contains(&user) {
                     info.rdeps.push(user);
                 }
-            }
         }
 
         // Load any captured rustc invocations from `.brs/rustc_args/`
@@ -221,15 +219,12 @@ impl WorkspaceState {
         if let Ok(entries) = fs::read_dir(&cap_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        if let Ok(data) = fs::read(&p) {
-                            if let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data) {
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && let Ok(data) = fs::read(&p)
+                            && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data) {
                                 rustc_invocations.insert(stem.to_string(), cap);
                             }
-                        }
-                    }
-                }
             }
         }
 

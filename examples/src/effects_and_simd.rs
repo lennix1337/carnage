@@ -95,7 +95,7 @@ pub fn has_byte(data: &[u8], b: u8) -> bool {
                 pos += 32;
             }
         }
-        return data[pos..].contains(&b);
+        data[pos..].contains(&b)
     }
 
     #[cfg(not(target_arch = "aarch64"))]

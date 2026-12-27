@@ -99,10 +99,18 @@ pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonR
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::disallowed_types)]
 struct FileStamp {
     mtime: SystemTime,
     len: u64,
 }
+
+type ScanChangesResult = (
+    Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
+    Vec<String>,
+    Vec<(String, PathBuf, String)>,
+    Option<String>,
+);
 
 fn read_stamp(p: &Path) -> Option<FileStamp> {
     let m = fs::metadata(p).ok()?;
@@ -119,8 +127,8 @@ pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<Stri
     let mut failed = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("test ") {
-            if let Some((name, status)) = rest.rsplit_once(" ... ") {
+        if let Some(rest) = trimmed.strip_prefix("test ")
+            && let Some((name, status)) = rest.rsplit_once(" ... ") {
                 let name = name.trim().to_string();
                 match status.trim() {
                     "ok" => {
@@ -134,7 +142,6 @@ pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<Stri
                     _ => {}
                 }
             }
-        }
     }
     (run, passed, failed)
 }
@@ -234,17 +241,7 @@ impl ResidentWorker {
     }
 
     /// Scan ONLY files whose mtime/len changed since last check, then run T1 gate.
-    fn scan_changes(
-        &self,
-    ) -> Result<
-        (
-            Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
-            Vec<String>,
-            Vec<(String, PathBuf, String)>,
-            Option<String>,
-        ),
-        String,
-    > {
+    fn scan_changes(&self) -> Result<ScanChangesResult, String> {
         let mut updated_fps = Vec::new();
         let mut edited_crates = Vec::new();
         // (qual_fn_name, file_path, new_body_hash)
@@ -768,12 +765,11 @@ impl ResidentWorker {
         if let (Some(drv), Some(cap)) = (
             self.driver.as_mut(),
             self.state.rustc_invocations.get(&cinfo.lib_name),
-        ) {
-            if DriverClient::is_compatible(cap) && !target_fns.is_empty() {
-                if let Ok((resp, stderr)) =
+        )
+            && DriverClient::is_compatible(cap) && !target_fns.is_empty()
+                && let Ok((resp, stderr)) =
                     drv.check_targeted(cap, &cinfo.lib_name, scratch_dir, target_fns, edited_files)
-                {
-                    if resp.targeted {
+                    && resp.targeted {
                         *used_driver = true;
                         let err_msg = if !resp.ok && stderr.is_empty() {
                             resp.error
@@ -783,9 +779,6 @@ impl ResidentWorker {
                         };
                         return Ok((resp.ok, err_msg));
                     }
-                }
-            }
-        }
         run_direct_rustc_check(&self.state, cinfo, scratch_dir)
     }
 

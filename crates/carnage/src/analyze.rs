@@ -119,9 +119,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         }
     }
 
-    velocity_hotspots.sort_by(|a, b| b.score.cmp(&a.score));
+    velocity_hotspots.sort_by_key(|a| std::cmp::Reverse(a.score));
     velocity_hotspots.truncate(15);
-    sans_io_hotspots.sort_by(|a, b| b.count.cmp(&a.count));
+    sans_io_hotspots.sort_by_key(|a| std::cmp::Reverse(a.count));
     sans_io_hotspots.truncate(15);
 
     Ok(AnalyzeReport {

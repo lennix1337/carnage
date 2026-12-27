@@ -18,4 +18,4 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings

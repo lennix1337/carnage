@@ -108,12 +108,11 @@ fn main() -> ExitCode {
 
     match cmd {
         "ratchet" => {
-            if do_init {
-                if let Err(e) = init::run_init(&ws_dir, force) {
+            if do_init
+                && let Err(e) = init::run_init(&ws_dir, force) {
                     eprintln!("carnage ratchet --init error: {e}");
                     return ExitCode::from(1);
                 }
-            }
             match analyze::run_ratchet(&ws_dir, force) {
             Ok(res) => {
                 if json_out {

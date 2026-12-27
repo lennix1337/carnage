@@ -178,11 +178,10 @@ pub fn check_sig_and_body_eligibility(
     if has_impl_trait_in_sig(sig) {
         return Err("impl Trait / RPIT in signature");
     }
-    if let ReturnType::Type(_, ty) = &sig.output {
-        if matches!(ty.as_ref(), Type::Infer(_)) {
+    if let ReturnType::Type(_, ty) = &sig.output
+        && matches!(ty.as_ref(), Type::Infer(_)) {
             return Err("inferred return type");
         }
-    }
     if has_export_or_inline_attr(attrs) {
         return Err("disallowed attribute on fn");
     }

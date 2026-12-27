@@ -85,13 +85,12 @@ pub fn explore(model: Airlock) -> Verdict {
             };
         }
         for a in [Action::Inner, Action::Outer] {
-            if let Some(next_state) = step(model, state, a) {
-                if visited.insert(next_state) {
+            if let Some(next_state) = step(model, state, a)
+                && visited.insert(next_state) {
                     let mut next_trace = trace.clone();
                     next_trace.push(a);
                     queue.push_back((next_state, next_trace));
                 }
-            }
         }
     }
     Verdict::Proved {
