@@ -1,7 +1,7 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to test ideas in real Rust, not a competitor to Blood or Cargo.
+  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to learn & test ideas in real Rust.
 </p>
 
 Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
