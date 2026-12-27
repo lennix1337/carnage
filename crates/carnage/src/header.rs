@@ -116,10 +116,26 @@ fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
     }
 }
 
+/// Returns `true` only when a file contains a parent-relative path (`../` or `..\`)
+/// inside `include_str!`, `include_bytes!`, `include!`, or `#[path = ...]`.
+/// Ignores ordinary string literals like `name.starts_with("../")`.
 fn has_parent_relative_ref(src: &str) -> bool {
-    src.contains("\"../")
-        || src.contains("\"..\\")
-        || src.contains("r#\"../")
+    for needle in ["\"../", "\"..\\", "r#\"../"] {
+        let mut start = 0;
+        while let Some(rel) = src[start..].find(needle) {
+            let pos = start + rel;
+            let prefix = &src[pos.saturating_sub(40)..pos];
+            if prefix.contains("include_str!")
+                || prefix.contains("include_bytes!")
+                || prefix.contains("include!")
+                || prefix.contains("path")
+            {
+                return true;
+            }
+            start = pos + needle.len();
+        }
+    }
+    false
 }
 
 fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
@@ -670,5 +686,17 @@ pub fn feature_testing() -> usize { 3 }
         assert!(stripped.contains("prod_only"), "#[cfg(not(test))] must be preserved");
         assert!(stripped.contains("any_test_or_x"), "#[cfg(any(test, ...))] must be preserved");
         assert!(stripped.contains("feature_testing"), "#[cfg(feature = \"testing\")] must be preserved");
+    }
+
+    #[test]
+    fn parent_relative_check_ignores_ordinary_string_literals() {
+        let normal = r#"pub fn check_target_name(name: &str) -> bool { !name.starts_with("../") }"#;
+        assert!(!has_parent_relative_ref(normal));
+
+        let inc = r#"pub const X: &str = include_str!("../data.txt");"#;
+        assert!(has_parent_relative_ref(inc));
+
+        let mod_path = r#"#[path = "../shared.rs"] mod shared;"#;
+        assert!(has_parent_relative_ref(mod_path));
     }
 }
