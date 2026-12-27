@@ -31,18 +31,18 @@ Spoiler: Rust does none of that.
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), each block in the red flame row can be cut safely.
 
 **Cargo (`~42 ms` + cascades)**
-Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)); when unchanged, skip Cargo and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).
+Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates. We hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)), costing **0.36 ms** and saving **~42 ms** (up to **1,000+ ms** on multi-crate workspaces).
 
-**`expand + resolve` (`~34 ms`)**
-Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)), keeping `const`, `async`, RPIT, and macros intact.
+**`expand + resolve` (`~34 ms` here, `164 ms` on `tokio`)**
+Re-parses, macro-expands, and resolves every file in the crate. We cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)), costing **< 0.1 ms** on warm hits and saving **~20–40 ms**.
 
-**`.rmeta` (`~24 ms`)**
-Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)); no downstream metadata changed.
+**`.rmeta` (`~24 ms` here, `82 ms` on `tokio`)**
+Re-encodes crate metadata for downstream crates even though no interface changed. We stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)), costing **0 ms** and saving **24–82 ms**.
 
-**`lints` + coherence (`~14 ms`)**
-Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.
+**`lints` + coherence (`~14 ms` here, `112 ms` on `tokio`)**
+Re-runs privacy checks, lints, and global trait-impl coherence across untouched items. We run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`, costing **0.8–5.3 ms** and saving **14–112 ms**.
 
-**`incr` disk write (`~12 ms`)**
-Keep `rustc_driver` resident in RAM and exit before persisting the dep-graph.
+**`incr` disk write (`~12 ms` here, `38 ms` on `tokio`)**
+Serializes the incremental dependency graph to disk on every exit. We keep `rustc_driver` resident in RAM and stop before persistence, costing **~15–32 MB** RSS and saving **12–38 ms** with **0 KB/edit** disk growth.
 
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
