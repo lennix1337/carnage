@@ -19,6 +19,7 @@ use crate::workspace::WorkspaceState;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Check,
+    CheckScoped { package: String },
     Test,
     Status,
     Shutdown,
@@ -1482,7 +1483,7 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
 
         let mut should_shutdown = false;
         let resp = match req {
-            DaemonRequest::Check => match worker.handle_check() {
+            DaemonRequest::Check | DaemonRequest::CheckScoped { .. } => match worker.handle_check() {
                 Ok(r) => DaemonResponse::Check(r),
                 Err(e) => DaemonResponse::Error(e),
             },

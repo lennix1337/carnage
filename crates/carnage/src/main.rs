@@ -1,21 +1,8 @@
-mod analyze;
-mod callgraph;
-mod check;
-mod cranelift_cache;
-mod daemon;
-mod driver_client;
-mod gate;
-mod header;
-mod hot_runner;
-mod init;
-#[cfg(test)]
-mod nemesis_tests;
-mod workspace;
-
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use carnage::{analyze, check, daemon, driver_client, header, init, workspace};
 use daemon::{DaemonRequest, DaemonResponse};
 
 fn print_usage() {
@@ -183,24 +170,38 @@ fn main() -> ExitCode {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 } else {
                     println!(
-                        "Workspace: {} crates, {} isolated concrete fns",
-                        report.workspace_crates, report.isolated_fns
+                        "Workspace: {} crates, {} isolated concrete fns, {} deps ({} proc-macro), {} unsafe, {} panic sites",
+                        report.workspace_crates,
+                        report.isolated_fns,
+                        report.dep_count,
+                        report.proc_macro_deps,
+                        report.unsafe_blocks,
+                        report.panic_sites
                     );
                     if !report.velocity_hotspots.is_empty() {
                         println!("\nTop Velocity Refactoring Hotspots (.rmeta leaks):");
-                        for h in &report.velocity_hotspots {
+                        for h in report.velocity_hotspots.iter().take(15) {
                             println!(
-                                "  [score {:>3}] {}:{} `{}` ({}, {} rdeps, {} stmts) -> {}",
-                                h.score, h.file, h.crate_name, h.fn_name, h.reason, h.rdeps, h.body_lines, h.suggestion
+                                "  [score {:>3}] {}:{}-{} [{}] `{}` ({}, {} rdeps, {} stmts) -> {}",
+                                h.score,
+                                h.file,
+                                h.start_line,
+                                h.end_line,
+                                h.blast_radius,
+                                h.fn_name,
+                                h.reason,
+                                h.rdeps,
+                                h.body_lines,
+                                h.suggestion
                             );
                         }
                     }
                     if !report.sans_io_hotspots.is_empty() {
                         println!("\nTop Correctness / Sans-IO Hotspots:");
-                        for h in &report.sans_io_hotspots {
+                        for h in report.sans_io_hotspots.iter().take(15) {
                             println!(
-                                "  [{}x] {} `{}` -> {}",
-                                h.count, h.file, h.pattern, h.suggestion
+                                "  [{}x] {}:{}-{} `{}` -> {}",
+                                h.count, h.file, h.start_line, h.end_line, h.pattern, h.suggestion
                             );
                         }
                     }
@@ -291,15 +292,14 @@ fn main() -> ExitCode {
             }
         },
         "check" => {
-            let has_pkg_filter = env::var("CARNAGE_PACKAGE").is_ok_and(|p| !p.is_empty());
-            let report_res = if has_pkg_filter {
-                check::run_check(&ws_dir)
-            } else {
-                match daemon::send_request(&ws_dir, &DaemonRequest::Check) {
-                    Ok(DaemonResponse::Check(rep)) => Ok(rep),
-                    Ok(DaemonResponse::Error(e)) => Err(e),
-                    _ => check::run_check(&ws_dir),
-                }
+            let req = match env::var("CARNAGE_PACKAGE") {
+                Ok(pkg) if !pkg.is_empty() => DaemonRequest::CheckScoped { package: pkg },
+                _ => DaemonRequest::Check,
+            };
+            let report_res = match daemon::send_request(&ws_dir, &req) {
+                Ok(DaemonResponse::Check(rep)) => Ok(rep),
+                Ok(DaemonResponse::Error(e)) => Err(e),
+                _ => check::run_check(&ws_dir),
             };
             match report_res {
                 Ok(report) => {
