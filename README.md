@@ -70,8 +70,6 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 
-Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
-
 ### How the Final Binary Still Gets Your Edit
 **Build and run:** The fast check writes only to an isolated scratch directory and never touches Cargo's `target/`. Because `target/` still sees the modified `.rs` file as newer than its compiled artifacts, the next `cargo build` or `cargo run` always recompiles and links the new body into the final binary.  
 **Tests:** Instead of relinking, the test loop JIT-compiles the edited body with Cranelift (**0.41 ms**), atomically swaps its function-pointer slot in a resident test runner (**1.3 us**), and runs only impacted tests so consumers execute the new body immediately.
