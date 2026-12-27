@@ -19,11 +19,14 @@ carnage ratchet -w <ws> [--init] # rank hotspots + lock/tighten .carnage/ratchet
 
 ## Verify This Repo
 ```bash
-cargo test --workspace                                      # 56 unit tests
+cargo test --workspace                                      # unit + nemesis + TLA+ + header tests
+bazel test //crates/carnage:carnage_header_test             # hermetic Bazel Turbine tests
 cargo run --release --bin bench -- all                      # check + test + fault injection
+cargo run --release --bin oss_bench -- all 3                # OSS matrix (ripgrep, clap, ratatui, tokio)
 cargo bench -p blood-examples --bench release_runtime       # SIMD + SoA divan benches
 cargo bench -p blood-examples --bench deterministic_testing # test-VM parity divan benches
 ```
+When improving `carnage`, rerun `bench` and `oss_bench` and update `README.md` + `docs/benchmarks.md` with the new measured numbers.
 
 ## Coding Rules (New Rust Code)
 - **Concrete bodies:** Put hot logic in concrete non-generic, non-`#[inline]`, non-`const`, non-`async`, non-RPIT functions (`pub fn` or private). Keep generic/`async`/`#[inline]` wrappers thin (`foo` -> `foo_inner`).
