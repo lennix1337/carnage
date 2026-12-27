@@ -1,7 +1,7 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>,I wanted to understand how it was so fast,<br>  and what could be brought back to Rust proper without losing what makes Rust good.<br><br>
+  Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast,<br>  and what could be brought back to Rust proper without losing what makes Rust good.<br><br>
 <strong>This project is that exploration.</strong>
 </p>
 
