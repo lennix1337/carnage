@@ -18,23 +18,21 @@
 
 ## Why Blood Feels Instant
 
-When you change one line inside a private function, almost nothing in your program actually changed. The function's signature is the same. Every caller still sees the same types. No downstream crate can observe the edit.
+Change one line inside a private function, and its signature, callers, and downstream crates do not change.
 
-Blood builds its compiler around that fact. Its `query-v2` engine checks and caches individual definitions, and its test runner executes only the tests reachable from what changed.
+Blood exploits that directly: its `query-v2` engine checks individual definitions, and its test runner runs only reachable tests. Rust splits compilation across two tools: **Cargo** orchestrates the workspace graph and invokes **`rustc`** per crate:
 
-Rust splits that work across two tools: **Cargo** orchestrates the workspace dependency graph and invokes **`rustc`** once per crate to parse, type-check, and compile it:
+- **Cargo** invalidates a crate's `.rmeta` *(compiled crate metadata—types, signatures, and trait impls—read by downstream crates)* on any edit, cascading rebuilds and relinking.
+- **`rustc`** caches `typeck` and `mir_borrowck`, but still re-parses every file in the crate, re-encodes `.rmeta`, and writes its dependency graph on every run.
 
-- **Cargo** invalidates a crate's `.rmeta` *(the compiled crate metadata—types, signatures, and trait impls—that downstream crates read instead of re-parsing source)* on any edit and cascades rebuilds and relinking across every downstream crate.
-- **`rustc`** caches `typeck` and `mir_borrowck` queries incrementally, but still re-parses and macro-expands every file in the crate, re-encodes `.rmeta`, and persists its dependency graph on every run.
-
-Measured on an Apple M5 Ultra against a 6-crate workspace with 11 tests ([full methodology and logs](docs/benchmarks.md)):
+On an Apple M5 Ultra (6-crate workspace, 11 tests — [full logs](docs/benchmarks.md)):
 
 | 1-line edit inside a private function | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | Hardware Floor |
 |---|---:|---:|---:|
 | Edit → `check` (p50) | 341.32 ms | 22.96 ms | 0.09 ms file read · 5.3 ms spawn |
 | Edit → `test` (p50) | 1,321.12 ms | 202.09 ms | +3.13 MB/edit disk churn in Cargo |
 
-The question is how much of that gap is Rust's type system and borrow checker, and how much is repeated work around them. Profiling a 1-line edit with `rustc -Z time-passes` answers it directly:
+Profiling a 1-line edit with `rustc -Z time-passes` separates the irreducible safety floor from repeated work:
 
 <p align="center">
   <picture>
@@ -44,19 +42,17 @@ The question is how much of that gap is Rust's type system and borrow checker, a
   </picture>
 </p>
 
-The next three sections peel those eliminable layers away one by one.
+The next three sections peel those eliminable layers away for sub-50 ms iterations.
 
 ---
 
 ## Stopping the Crate Cascade
 
-The first step is separating a crate's public interface from its private function bodies.
+`brs` parses only modified files with `syn`, splits a BLAKE3 `interface_hash` from private body hashes ([gate.rs](crates/brs/src/gate.rs)), and replays captured `rustc` flags ([check.rs](crates/brs/src/check.rs)) into a scratch `.rmeta` with an isolated `-C incremental` cache. Downstream crates never see a change.
 
-`brs` parses only files whose mtime changed using `syn`, hashes the interface surface with BLAKE3, and hashes each eligible private function or inherent method body separately ([gate.rs](crates/brs/src/gate.rs)). When the interface hash matches, `brs` replays the exact `rustc` invocation captured via `RUSTC_WORKSPACE_WRAPPER` ([check.rs](crates/brs/src/check.rs)) into a scratch `.rmeta` with an isolated `-C incremental` cache. Downstream crates never see a changed artifact.
+Any edit to signatures, `pub` items, `impl Trait` / RPIT, `const fn`, `async fn`, `unsafe fn`, generics, `#[inline]`, macros, nested `impl` blocks, or syntax fails closed to full `cargo` ([docs/soundness.md](docs/soundness.md)).
 
-Any edit that could affect another crate — signatures, `pub` items, `impl Trait` / RPIT, `const fn`, `async fn`, `unsafe fn`, generics, `#[inline]`, macros, nested `impl` blocks, or syntax errors — fails closed to full `cargo` ([docs/soundness.md](docs/soundness.md)).
-
-This works on **stable Rust** across real multi-crate workspaces with external dependencies, proc macros, and `build.rs`:
+Works on **stable Rust** across real OSS workspaces:
 
 | Workspace (1-line private body edit → `check` p50) | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (stable) | Speedup |
 |---|---:|---:|---:|---:|
@@ -69,11 +65,9 @@ This works on **stable Rust** across real multi-crate workspaces with external d
 
 ## Skipping the Linker
 
-Stopping the cascade cuts `check` to ~50 ms, but `cargo test` still takes over a second because every edit re-runs LLVM, `ld_prime`, and macOS ad-hoc codesigning for every test binary.
+`cargo test` still takes over a second because every edit re-runs LLVM, `ld_prime`, and macOS codesigning.
 
-`brs daemon` keeps workspace metadata, the call graph, and a per-function `cranelift-jit` AArch64 cache in RAM (~8 MB RSS) ([daemon.rs](crates/brs/src/daemon.rs), [cranelift_cache.rs](crates/brs/src/cranelift_cache.rs)). Once per interface change, it builds a shadow test-runner dylib with atomic dispatch slots ([hot_runner.rs](crates/brs/src/hot_runner.rs)).
-
-On a body edit, `brs test` verifies soundness with real `rustc`, JIT-compiles only the changed function (**0.41 ms**), patches its function pointer in place (**1.3 µs**), and runs only the tests reachable from that function (**33 µs**):
+`brs daemon` keeps workspace metadata, the call graph, a `cranelift-jit` AArch64 cache (~8 MB RSS), and a shadow test-runner dylib with atomic dispatch slots in RAM ([daemon.rs](crates/brs/src/daemon.rs), [hot_runner.rs](crates/brs/src/hot_runner.rs)). On a body edit, `brs test` runs real `rustc`, JIT-compiles the changed body (**0.41 ms**), patches the slot (**1.3 µs**), and runs only impacted tests (**33 µs**):
 
 | 11-Test Suite (8 impacted, 3 unrelated skipped/cached) | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs test`) |
 |---|---:|---:|---:|
@@ -81,30 +75,28 @@ On a body edit, `brs test` verifies soundness with real `rustc`, JIT-compiles on
 | Edit → `test` p95 | 1,338.48 ms | 1,824.52 ms | **50.40 ms** *(36× vs Blood)* |
 | Disk growth per edit | +3,130 KB | — | **0.00 KB** |
 
-*Current scope:* Cranelift lowering handles `(i64, ...) → i64` bodies and falls back to `cargo test` for richer signatures. Routing `rustc` MIR directly into `cg_clif` is the natural next step.
+*Current scope:* Cranelift lowering handles `(i64, ...) → i64` bodies and falls back to `cargo test` for richer signatures.
 
 ---
 
 ## Keeping `rustc` Resident
 
-On a monolithic crate like 503-file `tokio`, isolating downstream crates is not enough: subprocess `rustc` still takes ~400 ms. Profiling with `rustc -Z time-passes` explains why: `expand_crate` (119 ms), unused `generate_crate_metadata` (82 ms), `resolve_crate` (45 ms), `coherence` (38 ms), and incremental cache serialization (38 ms) — while actual `typeck + mir_borrowck` of the edited body is **5.3 ms**.
+On 503-file `tokio`, subprocess `rustc` still spends ~400 ms re-expanding unchanged files and writing unused `.rmeta`.
 
-`brs-driver` ([crates/brs-driver/](crates/brs-driver/)) is an optional resident nightly `rustc_driver` worker that keeps `librustc_driver` mapped in RAM. It installs a RAM-cached `StubbingFileLoader` ([stub.rs](crates/brs-driver/src/stub.rs)) that replaces unchanged concrete sibling bodies with `{ loop {} }` while preserving `const`, `async`, RPIT, and macros verbatim. It then runs `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId` and stops before metadata encoding.
+`brs-driver` ([crates/brs-driver/](crates/brs-driver/)) keeps nightly `librustc_driver` resident in RAM, stubs unchanged concrete sibling bodies with `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)), runs `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`, and stops before metadata encoding:
 
 | Nightly Check (1-line private body edit) | Normal Rust (`cargo +nightly`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs-driver`) |
 |---|---:|---:|---:|
 | `BurntSushi/ripgrep` (`globset`, 10 crates) | 575.94 ms | 22.96 ms *(1 file)* | **12.27 ms** *(0.77 ms typeck+borrowck)* |
 | `tokio-rs/tokio` (`tokio`, 503 files, all features) | 1,022.99 ms | — | **188.13 ms** *(5.30 ms typeck+borrowck)* |
 
-`brs-driver` requires nightly `rustc-dev` matching the workspace toolchain. On stable workspaces, `brs daemon` falls back to isolated `rustc` automatically.
+Auto-detected by `brs daemon` on nightly; falls back to isolated stable `rustc` otherwise.
 
 ---
 
 ## Blood's Language Patterns in Safe Rust
 
-Speed is only half of Blood's appeal. Its homepage showcases data-oriented layouts, SIMD, typed effects, 1-byte refinement types, deterministic concurrency, model checking, and shrinking.
-
-I copied all 11 official `.blood` examples from [blood-lang.org](https://blood-lang.org/) into [examples/blood/](examples/blood/), wrote safe Rust equivalents in [examples/src/](examples/src/), and benchmarked every runnable example 3-way with [scripts/bench_3way.py](scripts/bench_3way.py) ([full 12-example catalog](docs/blood-parity.md)):
+All 11 official `.blood` examples from [blood-lang.org](https://blood-lang.org/) live in [examples/blood/](examples/blood/) beside safe Rust equivalents in [examples/src/](examples/src/), benchmarked 3-way with [scripts/bench_3way.py](scripts/bench_3way.py) ([catalog](docs/blood-parity.md)):
 
 | Official `blood-lang.org` Example (1-line edit → `check`) | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs-driver`) | vs Blood |
 |---|---:|---:|---:|---:|
@@ -130,12 +122,10 @@ I copied all 11 official `.blood` examples from [blood-lang.org](https://blood-l
 
 ## Using These Ideas in Your Own Rust
 
-Even without `brs`, four habits from this exploration pay off immediately in any Rust codebase:
-
-- **Keep leaf crates small and private helpers concrete.** Non-generic, non-`#[inline]` private functions in focused crates shrink `expand_crate` and prevent downstream `.rmeta` cascades.
-- **Use `#[repr(u8)]` enums with `const` size assertions for refined domains.** You get Blood's 1-byte `Option<Month>` niche layout and exhaustive `match` with zero runtime cost ([refinements.rs](examples/src/refinements.rs)).
-- **Model I/O and clocks as zero-cost traits.** Monomorphized capability traits give you fault-injecting `SimFs` and deterministic virtual-time tests with zero dynamic dispatch ([effects_and_simd.rs](examples/src/effects_and_simd.rs), [concurrency.rs](examples/src/concurrency.rs)).
-- **Run `brs` in your workspace** for sub-50 ms body-only checks on stable Rust and ~12 ms targeted checks on nightly.
+- **Keep leaf crates small and private helpers concrete.** Non-generic, non-`#[inline]` helpers shrink `expand_crate` and prevent `.rmeta` cascades.
+- **Use `#[repr(u8)]` enums with `const` size assertions** for 1-byte `Option<T>` niche packing ([refinements.rs](examples/src/refinements.rs)).
+- **Model I/O and clocks as zero-cost traits** for fault-injecting `SimFs` and deterministic tests ([effects_and_simd.rs](examples/src/effects_and_simd.rs), [concurrency.rs](examples/src/concurrency.rs)).
+- **Run `brs`** for sub-50 ms stable checks and ~12 ms nightly checks.
 
 ---
 
@@ -148,12 +138,9 @@ cd bloody-rust
 # Optional: enable the 12 ms nightly brs-driver fast path
 rustup toolchain install nightly --profile minimal --component rustc-dev
 
-# Install `brs` (+ `brs-driver` if nightly is installed) to ~/.local/bin
 ./scripts/install.sh
 brs doctor
 ```
-
-Run `brs` on any Cargo workspace:
 
 ```bash
 brs daemon -w /path/to/workspace &   # start resident worker
@@ -163,11 +150,9 @@ brs status -w /path/to/workspace     # inspect RSS, cache hits, driver status
 brs stop   -w /path/to/workspace     # stop resident worker
 ```
 
-Reproduce every test and benchmark:
-
 ```bash
 cargo test --workspace               # 38 unit tests (brs + all 12 Blood parity examples)
-python3 scripts/bench_all.py         # end-to-end latency & soundness matrix on fixtures/bench-ws
+python3 scripts/bench_all.py         # end-to-end latency & soundness matrix
 python3 scripts/bench_3way.py        # 8-example 3-way Rust vs Blood vs bloody-rust benchmark
 cargo run --release --bin blood_bench
 ```
