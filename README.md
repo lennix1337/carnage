@@ -10,11 +10,7 @@
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
-Rust still pays crate-wide costs for small edits, and reaching hardware-floor runtime speed still takes discipline. **`carnage`** measures both gaps and brings definition-level iteration speed, zero-cost SIMD/SoA patterns, and microsecond deterministic testing to plain Rust without giving up Rust's safety or ecosystem. It installs with one command, requires zero project changes, and drops straight into real OSS workspaces like `tokio`, `ripgrep`, `clap`, and `ratatui`.
-
-My career constantly finds me working on build systems. I have picked up a few tricks over the years, and AI lets me apply them at record speed. This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. This repo is the result: measurements, enforced idioms, and a working prototype.
-
-**TL;DR:** Rust has significant untapped headroom in both compile-time velocity and default runtime patterns. Hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
+Rust still pays crate-wide costs for small edits, and reaching hardware-floor runtime speed still takes discipline. **`carnage`** brings definition-level iteration speed, zero-cost SIMD/SoA patterns, and microsecond deterministic testing to plain Rust without giving up Rust's safety or ecosystem. **Never recompile the world for a change the world cannot see** — it installs with one command, requires zero project changes, and drops straight into real OSS workspaces like `tokio`, `ripgrep`, `clap`, and `ratatui`.
 
 **Why it is safe:** `rustc` has to handle 100% of Rust's whole-crate semantics (macros, generics, `#[inline]`, `const`, `async`, `impl Trait`). `carnage` only shortcuts the provably isolated concrete-body subset—always running real `rustc` `typeck` + `mir_borrowck`, never mutating `target/`, and failing closed to `cargo` or `bazel` on everything else ([why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md)).
 
@@ -29,15 +25,16 @@ Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes —
 | **[ratatui](benchmarks/ratatui/)** | 1,195.90 ms | **177.82 ms** | **6.7x** *(85%)* |
 | **[tokio](benchmarks/tokio/)** | 605.73 ms | **188.13 ms** | **3.2x** *(69%)* |
 
-**Tips for maximum speed** (from these workspaces):
-- **Split monolithic crates:** `ripgrep`'s small `globset` crate checks in **12.27 ms**, while `tokio`'s 503-file monolith spends ~183 ms parsing signatures before `typeck` even starts.
-- **Keep hot logic in concrete functions:** Extract frequently edited logic out of generic, `#[inline]`, `const`, `async`, or `impl Trait` functions into concrete `*_inner` helpers so edits stay on the fast path.
-- **Install nightly `carnage-driver`:** Drops warm `check` from ~45 ms (stable) to **12–15 ms** (resident RAM, zero `.rmeta` writes).
+**How these workspaces could go even faster (optional):**
+- **`tokio` (188.13 ms -> 35.05 ms measured, 5.4x faster / 17.3x vs `cargo`):** Splitting `tokio::util::rand` out of `tokio`'s 503-file monolith into a standalone `tokio-rand` crate dropped warm `carnage-driver` checks from **188.13 ms** to **35.05 ms** (p50, `daemon-body-only`).
+- **`clap` & `ratatui`:** Run with nightly `carnage-driver` (resident RAM, zero `.rmeta` writes, sibling-body stubbing) instead of the stable one-shot `rustc` daemon.
+- **Any workspace (stay on the fast path):** Extract hot logic out of generic, `#[inline]`, `const`, `async`, or `impl Trait` functions into concrete `*_inner` helpers, and enable `lld`/`mold` + dev dynamic linking (`-C prefer-dynamic`) for sub-second relinks.
 
 ## Try It
 
 Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it will figure it out for you, or run it directly:
 
+**Cargo:**
 ```bash
 cargo install --git https://github.com/stefanpenner/carnage carnage
 
@@ -46,7 +43,16 @@ carnage test    -w /path/to/workspace          # hot-patched, scoped tests (auto
 carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten velocity + sans-IO
 ```
 
+**Bazel (Bzlmod):**
+```starlark
+bazel_dep(name = "carnage", version = "0.1.0")
+git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "f4c7660")
+# Build/test `@carnage//:carnage_header` natively on any exec platform (macOS arm64, Linux x86_64 RBE)
+```
+
 ## Findings
+
+See the [full gap, hole, and production comparison report](docs/benchmarks.md#5-full-gap-hole--production-comparison-report) for every place Blood still wins and where `carnage` fails closed.
 
 | Scenario | Rust 1.101.0 | Blood 0.0.24 | `carnage` |
 |---|---:|---:|---:|
@@ -58,3 +64,7 @@ carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten ve
 | **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
 | **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)** | **0.534 ms** *(91.4 GiB/s)* | 0.592 ms *(82.5 GiB/s)* | **0.534 ms** *(91.4 GiB/s)* |
 | **[Deterministic testing, property shrinking, and model checking](scenarios/deterministic-testing/)** | **0.35–0.50 us** | 44.2–286.3 ms *(test VM)* | **0.35–0.50 us** |
+
+## Why I Built This
+
+My career constantly finds me working on build systems. I have picked up a few tricks over the years, and AI lets me apply them at record speed. This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. Rust has significant untapped headroom in both compile-time velocity and default runtime patterns—hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
