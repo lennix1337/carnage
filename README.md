@@ -10,9 +10,7 @@
 
 Blood caches work at the definition level, so small edits only check and test what actually changed. Cargo and `rustc` still repeat workspace, crate, and metadata work around the real typecheck and borrowcheck.
 
-## Scenarios
-
-1. **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**  
-   15.4 ms check, 48.0 ms test. Full waste breakdown and benchmarks on `ripgrep`, `clap`, `ratatui`, and `tokio`.
+**[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**  
+15.4 ms check, 48.0 ms test. Full waste breakdown and benchmarks on `ripgrep`, `clap`, `ratatui`, and `tokio`.
 
 *Next up: signature edits, multi-file refactors, cold builds, full test suites, and runtime parity ([full map](docs/rust-vs-blood.md)).*
