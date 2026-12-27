@@ -265,8 +265,10 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
         }
 
-        // Build the hot-runner cdylib (never set global RUSTFLAGS="--cfg test", which breaks
-        // third-party crates.io deps like `hashbrown` that gate dev-only imports under #[cfg(test)]).
+        // Build the hot-runner cdylib, passing `--cfg test` ONLY to workspace member crates via
+        // `RUSTC_WORKSPACE_WRAPPER` (never global `RUSTFLAGS`, so crates.io deps like `hashbrown`
+        // are completely unaffected while workspace `#[cfg(test)]` struct fields/impls compile).
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut build_cmd = Command::new("cargo");
         build_cmd.args(["build", "-p", "__brs_harness"]);
         for flag in crate::check::cargo_lock_offline_flags(&state.root) {
@@ -275,6 +277,8 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             }
         }
         let out = build_cmd
+            .env("RUSTC_WORKSPACE_WRAPPER", &exe)
+            .env("CARNAGE_SHADOW_CFG_TEST", "1")
             .current_dir(&shadow_root)
             .output()
             .map_err(|e| format!("build hot_runner: {e}"))?;
@@ -604,5 +608,40 @@ label = { path = "../label" }
         assert!(out.contains("extern \"C\" fn(u64, i32) -> bool"));
         assert!(out.contains("Ordering::Acquire"));
         assert!(patch_arms[0].contains("Ordering::Release"));
+    }
+
+    #[test]
+    fn transform_preserves_cfg_test_struct_fields_for_workspace_wrapper() {
+        let src = r#"
+pub struct Waits {
+    #[cfg(test)]
+    pub lane_locks: usize,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_cfg_test_field() {
+        let w = Waits { lane_locks: 1 };
+        assert_eq!(w.lane_locks, 1);
+    }
+}
+"#;
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "engine",
+            "engine",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert!(out.contains("lane_locks"));
+        assert!(tests.contains("engine::tests::reads_cfg_test_field"));
     }
 }

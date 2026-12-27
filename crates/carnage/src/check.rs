@@ -23,9 +23,36 @@ pub struct CheckReport {
     pub stderr: String,
 }
 
-/// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `BRS_CAPTURE_DIR` is set.
-/// Records exact `rustc` args and `CARGO_*`/`OUT_DIR` env vars per crate, then runs `rustc`.
+/// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `BRS_CAPTURE_DIR` or
+/// `CARNAGE_SHADOW_CFG_TEST` is set.
 pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
+    if env::var_os("CARNAGE_SHADOW_CFG_TEST").is_some() {
+        let args: Vec<String> = env::args().collect();
+        if args.len() < 2 {
+            return Some(ExitCode::from(2));
+        }
+        let real_rustc = &args[1];
+        let rustc_args = &args[2..];
+        let is_probe = rustc_args
+            .iter()
+            .any(|a| a == "-vV" || a.starts_with("--print"));
+        let is_build_script =
+            extract_flag_value(rustc_args, "--crate-name").as_deref() == Some("build_script_build");
+        let mut cmd = Command::new(real_rustc);
+        cmd.args(rustc_args);
+        if !is_probe && !is_build_script {
+            cmd.args(["--cfg", "test"]);
+        }
+        let status = match cmd.status() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("carnage shadow wrapper failed to spawn {real_rustc}: {e}");
+                return Some(ExitCode::from(1));
+            }
+        };
+        return Some(ExitCode::from(status.code().unwrap_or(1) as u8));
+    }
+
     let capture_dir = env::var_os("BRS_CAPTURE_DIR")?;
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
