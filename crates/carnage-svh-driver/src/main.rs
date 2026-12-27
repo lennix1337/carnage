@@ -59,5 +59,12 @@ impl Callbacks for SvhCallbacks {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    rustc_driver::run_compiler(&args, &mut SvhCallbacks);
+    #[cfg(carnage_rustc_1_103)]
+    {
+        rustc_driver::compiler_entrypoint(&args, &mut SvhCallbacks);
+    }
+    #[cfg(not(carnage_rustc_1_103))]
+    {
+        rustc_driver::run_compiler(&args, &mut SvhCallbacks);
+    }
 }

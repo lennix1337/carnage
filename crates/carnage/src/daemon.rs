@@ -1351,12 +1351,18 @@ impl ResidentWorker {
         let rustc_t0 = Instant::now();
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
-        if scoped_crates.is_empty() {
-            if let Some(pkg) = &self.active_test_package {
-                cmd.args(["-p", pkg]);
-            } else {
-                cmd.arg("--workspace");
+        if let Some(pkg) = &self.active_test_package {
+            cmd.args(["-p", pkg]);
+            if self
+                .state
+                .crates
+                .get(pkg)
+                .is_some_and(|info| !info.is_bin_only)
+            {
+                cmd.arg("--lib");
             }
+        } else if scoped_crates.is_empty() {
+            cmd.arg("--workspace");
         } else {
             let all_have_lib = scoped_crates.iter().all(|c| {
                 self.state
