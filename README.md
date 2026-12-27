@@ -8,12 +8,14 @@ Blood feels instant because it isolates work per definition, while Rust still pa
 
 ## Compile & Edit Loop
 
-- **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**
-- **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)**
-- **[Warm `check` on a signature, struct, or trait edit](scenarios/signature-and-trait-edits/)**
-- **[Why generics, `const`, `async`, and `impl Trait` leak across crates](scenarios/generics-const-async-rpit/)**
-- **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)**
-- **[Cold builds from a clean target directory](scenarios/cold-builds/)**
+| Scenario | Rust 1.101.0 | Blood 0.0.24 | `carnage` |
+|---|---:|---:|---:|
+| **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)** | 127.8 ms | 28.5 ms | **15.4 ms** |
+| **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)** | 1,321.1 ms | 202.1 ms | **48.0 ms** |
+| **[Warm `check` on a signature, struct, or trait edit](scenarios/signature-and-trait-edits/)** | 222.7 ms | def-only | 242.6 ms *(fallback)* |
+| **[Why generics, `const`, `async`, and `impl Trait` leak across crates](scenarios/generics-const-async-rpit/)** | up to 44.6x `.rmeta` | local | fallback |
+| **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)** | 121–127 ms | 24–42 ms | **11–13 ms** |
+| **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
 
 ## Runtime & Ecosystem
 
