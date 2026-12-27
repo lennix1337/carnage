@@ -339,7 +339,7 @@ fn main() -> ExitCode {
                 if report.ok {
                     ExitCode::SUCCESS
                 } else {
-                    ExitCode::from(1)
+                    ExitCode::from(report.exit_code.clamp(1, 255) as u8)
                 }
             }
             Ok(DaemonResponse::Error(e)) => {

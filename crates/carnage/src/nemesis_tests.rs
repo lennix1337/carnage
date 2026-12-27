@@ -118,7 +118,7 @@ fn nemesis_gate_property_suite() {
         "pub fn compute(x: i64, y: i64) -> i64 { pub union U { a: u8 } x + y }",
         "pub fn compute(x: i64, y: i64) -> i64 { mod external; x + y }",
         "pub fn compute(x: i64, y: i64) -> i64 { static S: i64 = 1; x + y }",
-        "pub fn compute(x: i64, y: i64) -> i64 { const C: i64 = 1; x + y }",
+        "pub fn compute(x: i64, y: i64) -> i64 { pub const C: i64 = 1; x + y }",
         "pub fn compute(x: i64, y: i64) -> i64 { let _ = include_str!(\"x\"); x + y }",
     ];
     for (idx, src) in nemesis_cases.iter().enumerate() {
@@ -141,6 +141,34 @@ fn nemesis_cranelift_abi_change_never_collides() {
     let out2 = cache.compile_or_get("crate::f", "same_body_hash", &f_i32).unwrap();
     assert!(!out2.cache_hit, "different ABI must not hit prior cache entry");
     assert_ne!(out1.entry.ptr, out2.entry.ptr);
+}
+
+/// Regression test for bazel.rs Bug 2: private fn-local `const` inside a concrete fn body is BodyOnly.
+#[test]
+fn regression_private_fn_local_const_is_body_only() {
+    let before = "pub fn check_target_name(name: &str) -> bool {\n    const BAD: &str = \"..\";\n    !name.contains(BAD)\n}\n";
+    let after = "pub fn check_target_name(name: &str) -> bool {\n    const BAD: &str = \"../\";\n    !name.contains(BAD)\n}\n";
+    let fp1 = fingerprint_source(before).unwrap();
+    let fp2 = fingerprint_source(after).unwrap();
+    assert!(matches!(
+        evaluate_gate(&fp1, &fp2),
+        GateDecision::BodyOnly { .. }
+    ));
+}
+
+/// Regression test for bazel.rs Bug 4: libtest stdout parser captures passed and failed tests.
+#[test]
+fn regression_parse_libtest_output_captures_failures() {
+    let sample = "\
+running 3 tests
+test label::tests::valid ... ok
+test label::tests::broken ... FAILED
+test label::tests::ignored ... ignored
+";
+    let (run, passed, failed) = crate::daemon::parse_libtest_output(sample);
+    assert_eq!(run.len(), 2);
+    assert_eq!(passed, vec!["label::tests::valid"]);
+    assert_eq!(failed, vec!["label::tests::broken"]);
 }
 
 /// Nemesis test: `carnage init` must refuse to write through a symlink (even with `force = true`).

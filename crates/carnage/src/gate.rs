@@ -62,8 +62,8 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
                 self.reason = Some("nested static inside body");
                 return;
             }
-            Item::Const(_) => {
-                self.reason = Some("nested const inside body");
+            Item::Const(c) if !matches!(c.vis, Visibility::Inherited) => {
+                self.reason = Some("nested pub const inside body");
                 return;
             }
             Item::ForeignMod(_) => {

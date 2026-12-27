@@ -43,6 +43,7 @@ pub struct TestReport {
     pub tests_skipped: Vec<String>,
     pub fallback_reason: Option<String>,
     pub ok: bool,
+    pub exit_code: i32,
     pub stderr: String,
 }
 
@@ -55,6 +56,7 @@ pub struct DaemonStatus {
     pub clif_cache_hits: u64,
     pub clif_cache_misses: u64,
     pub hot_runner_ready: bool,
+    pub hot_runner_error: Option<String>,
     pub driver_ready: bool,
     pub rss_mb: f64,
     pub crates: usize,
@@ -110,6 +112,33 @@ fn read_stamp(p: &Path) -> Option<FileStamp> {
     })
 }
 
+/// Parse standard Rust `libtest` stdout lines (`test <name> ... ok` / `FAILED`).
+pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut run = Vec::new();
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("test ") {
+            if let Some((name, status)) = rest.rsplit_once(" ... ") {
+                let name = name.trim().to_string();
+                match status.trim() {
+                    "ok" => {
+                        run.push(name.clone());
+                        passed.push(name);
+                    }
+                    "FAILED" => {
+                        run.push(name.clone());
+                        failed.push(name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (run, passed, failed)
+}
+
 fn current_rss_mb() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -132,6 +161,7 @@ struct ResidentWorker {
     callgraph: CallGraph,
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
+    hot_runner_error: Option<String>,
     driver: Option<DriverClient>,
     edits_handled: u64,
     /// Set when `handle_check` advances stamps/fingerprints without running/patching tests.
@@ -156,7 +186,13 @@ impl ResidentWorker {
         let stamps = collect_stamps(&state);
         let callgraph = CallGraph::build(&state);
         let clif = CraneliftCache::new()?;
-        let hot_runner = HotRunner::build_and_load(&state).ok();
+        let (hot_runner, hot_runner_error) = match HotRunner::build_and_load(&state) {
+            Ok(hr) => (Some(hr), None),
+            Err(e) => {
+                eprintln!("carnage daemon: hot_runner disabled: {e}");
+                (None, Some(e))
+            }
+        };
         let driver = DriverClient::spawn(&scratch_dir);
 
         Ok(Self {
@@ -167,6 +203,7 @@ impl ResidentWorker {
             callgraph,
             clif,
             hot_runner,
+            hot_runner_error,
             driver,
             edits_handled: 0,
             pending_test_edits: false,
@@ -178,7 +215,15 @@ impl ResidentWorker {
         state.save()?;
         self.stamps = collect_stamps(&state);
         self.callgraph = CallGraph::build(&state);
-        self.hot_runner = HotRunner::build_and_load(&state).ok();
+        let (hr, hr_err) = match HotRunner::build_and_load(&state) {
+            Ok(hr) => (Some(hr), None),
+            Err(e) => {
+                eprintln!("carnage daemon: hot_runner refresh disabled: {e}");
+                (None, Some(e))
+            }
+        };
+        self.hot_runner = hr;
+        self.hot_runner_error = hr_err;
         self.state = state;
         Ok(())
     }
@@ -397,7 +442,7 @@ impl ResidentWorker {
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
-            return self.full_cargo_test(reason, total_t0, gate_ms);
+            return self.full_cargo_test(reason, &[], total_t0, gate_ms);
         }
 
         if edited_crates.is_empty() {
@@ -405,6 +450,7 @@ impl ResidentWorker {
                 self.pending_test_edits = false;
                 return self.full_cargo_test(
                     "untested check edits pending".into(),
+                    &[],
                     total_t0,
                     gate_ms,
                 );
@@ -427,6 +473,7 @@ impl ResidentWorker {
                 tests_skipped: self.callgraph.tests.iter().map(|t| t.qualified.clone()).collect(),
                 fallback_reason: None,
                 ok: true,
+                exit_code: 0,
                 stderr: String::new(),
             });
         }
@@ -464,6 +511,7 @@ impl ResidentWorker {
                     tests_skipped: Vec::new(),
                     fallback_reason: None,
                     ok: false,
+                    exit_code: 101,
                     stderr,
                 });
             }
@@ -555,14 +603,24 @@ impl ResidentWorker {
                     tests_skipped,
                     fallback_reason: None,
                     ok,
+                    exit_code: if ok { 0 } else { 101 },
                     stderr: String::new(),
                 });
             }
         }
 
-        // Path B: Scoped cargo test --lib on impacted crates/tests only (skip doc-tests & unimpacted)
+        // Path B: Scoped cargo test --lib on impacted crates only (skip doc-tests & unimpacted)
+        let mut scoped = edited_crates.clone();
+        for cname in &edited_crates {
+            for rdep in self.state.transitive_rdeps(cname) {
+                if !scoped.contains(&rdep) {
+                    scoped.push(rdep);
+                }
+            }
+        }
         self.full_cargo_test(
-            "fn body outside cranelift fast-path; ran full cargo test".into(),
+            "fn body outside cranelift fast-path; ran scoped cargo test".into(),
+            &scoped,
             total_t0,
             gate_ms,
         )
@@ -571,23 +629,54 @@ impl ResidentWorker {
     fn full_cargo_test(
         &mut self,
         reason: String,
+        scoped_crates: &[String],
         total_t0: Instant,
         gate_ms: f64,
     ) -> Result<TestReport, String> {
         let rustc_t0 = Instant::now();
-        let out = Command::new("cargo")
-            .args(["test", "--workspace"])
+        let mut cmd = Command::new("cargo");
+        cmd.arg("test");
+        if scoped_crates.is_empty() {
+            cmd.arg("--workspace");
+        } else {
+            for c in scoped_crates {
+                cmd.args(["-p", c]);
+            }
+            cmd.arg("--lib");
+        }
+        for flag in crate::check::cargo_lock_offline_flags(&self.root) {
+            cmd.arg(flag);
+        }
+        let out = cmd
             .current_dir(&self.root)
             .output()
             .map_err(|e| format!("cargo test: {e}"))?;
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
         let ok = out.status.success();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let exit_code = if ok {
+            0
+        } else {
+            out.status.code().unwrap_or(101)
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+        let (tests_run, tests_passed, tests_failed) = parse_libtest_output(&stdout);
+        let combined = if stdout.is_empty() {
+            stderr_raw
+        } else if stderr_raw.is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n{stderr_raw}")
+        };
         if ok {
             self.refresh_full()?;
         }
         Ok(TestReport {
-            mode: "fallback-full-test".into(),
+            mode: if scoped_crates.is_empty() {
+                "fallback-full-test".into()
+            } else {
+                "fallback-scoped-test".into()
+            },
             elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
             gate_ms,
             rustc_ms,
@@ -596,15 +685,16 @@ impl ResidentWorker {
             run_ms: 0.0,
             cache_hits: self.clif.hits,
             cache_misses: self.clif.misses,
-            edited_crates: Vec::new(),
+            edited_crates: scoped_crates.to_vec(),
             changed_fns: Vec::new(),
-            tests_run: Vec::new(),
-            tests_passed: Vec::new(),
-            tests_failed: Vec::new(),
+            tests_run,
+            tests_passed,
+            tests_failed,
             tests_skipped: Vec::new(),
             fallback_reason: Some(reason),
             ok,
-            stderr,
+            exit_code,
+            stderr: combined,
         })
     }
 
@@ -649,6 +739,7 @@ impl ResidentWorker {
             clif_cache_hits: self.clif.hits,
             clif_cache_misses: self.clif.misses,
             hot_runner_ready: self.hot_runner.is_some(),
+            hot_runner_error: self.hot_runner_error.clone(),
             driver_ready: self.driver.is_some(),
             rss_mb: current_rss_mb(),
             crates: self.state.crates.len(),

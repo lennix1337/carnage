@@ -88,14 +88,36 @@ fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+/// Detect whether Cargo should be invoked with `--locked` / `--offline`.
+pub fn cargo_lock_offline_flags(root: &Path) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if root.join("Cargo.lock").exists() {
+        flags.push("--locked");
+    }
+    if let Ok(cfg) = fs::read_to_string(root.join(".cargo").join("config.toml")) {
+        if cfg.contains("offline = true") || cfg.contains("vendored-sources") {
+            flags.push("--offline");
+        }
+    }
+    flags
+}
+
 /// Run `cargo check --workspace` with `RUSTC_WORKSPACE_WRAPPER=carnage` so exact rustc args are captured.
+/// Uses an isolated `CARGO_TARGET_DIR` (`.brs/capture-target`) so wrapped `check` never thrashes
+/// the user's main `target/` fingerprints used by `cargo test` / `cargo build`.
 pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), String> {
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
+    let capture_target = root.join(".brs").join("capture-target");
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let out = Command::new("cargo")
-        .args(["check", "--workspace"])
+    let mut cmd = Command::new("cargo");
+    cmd.args(["check", "--workspace"]);
+    for flag in cargo_lock_offline_flags(root) {
+        cmd.arg(flag);
+    }
+    let out = cmd
         .current_dir(root)
+        .env("CARGO_TARGET_DIR", &capture_target)
         .env("RUSTC_WORKSPACE_WRAPPER", &exe)
         .env("BRS_CAPTURE_DIR", &cap_dir)
         .output()

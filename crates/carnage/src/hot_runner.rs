@@ -25,6 +25,43 @@ pub struct HotRunner {
 
 unsafe impl Send for HotRunner {}
 
+/// Extract `[workspace.package]`, `[workspace.dependencies]`, and `[patch.*]` sections
+/// from the real root `Cargo.toml`, rewriting relative `path = "..."` entries to absolute paths.
+fn extract_root_workspace_sections(root: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut keep = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            keep = trimmed == "[workspace.package]"
+                || trimmed == "[workspace.dependencies]"
+                || trimmed.starts_with("[patch.");
+        }
+        if keep {
+            if let Some(pos) = line.find("path = \"") {
+                let start = pos + 8;
+                if let Some(end_rel) = line[start..].find('"') {
+                    let rel_path = &line[start..start + end_rel];
+                    if !Path::new(rel_path).is_absolute() {
+                        let abs = root.join(rel_path);
+                        out.push_str(&line[..start]);
+                        out.push_str(&abs.display().to_string());
+                        out.push_str(&line[start + end_rel..]);
+                        out.push('\n');
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 impl Drop for HotRunner {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -79,10 +116,17 @@ impl HotRunner {
             fs::write(dst_src_dir.join("lib.rs"), transformed)
                 .map_err(|e| format!("write shadow lib.rs: {e}"))?;
 
-            // Copy any other .rs files verbatim (e.g. main.rs if present)
+            // Copy any other .rs files verbatim, preserving nested module subdirectory layout.
+            let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
             for rs in &cinfo.rs_files {
                 if rs != &cinfo.src_root {
-                    if let Some(fname) = rs.file_name() {
+                    if let Ok(rel) = rs.strip_prefix(src_dir) {
+                        let dst_file = dst_src_dir.join(rel);
+                        if let Some(parent) = dst_file.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::copy(rs, dst_file);
+                    } else if let Some(fname) = rs.file_name() {
                         let _ = fs::copy(rs, dst_src_dir.join(fname));
                     }
                 }
@@ -99,7 +143,7 @@ impl HotRunner {
         member_paths.push("    \"crates/__brs_harness\",".to_string());
 
         let harness_toml = format!(
-            "[package]\nname = \"__brs_harness\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
+            "[package]\nname = \"__brs_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
             harness_deps.join("\n")
         );
         fs::write(harness_dir.join("Cargo.toml"), harness_toml)
@@ -108,7 +152,7 @@ impl HotRunner {
         let harness_lib = format!(
             r#"use std::sync::atomic::Ordering;
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub extern "C" fn brs_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     match name {{
@@ -117,7 +161,7 @@ pub extern "C" fn brs_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: u
     }}
 }}
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     let res = std::panic::catch_unwind(|| {{
@@ -139,16 +183,30 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         fs::write(harness_src.join("lib.rs"), harness_lib)
             .map_err(|e| format!("write harness lib.rs: {e}"))?;
 
+        let extra_ws_sections = extract_root_workspace_sections(&state.root);
         let ws_toml = format!(
-            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n",
-            member_paths.join("\n")
+            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n\n{}",
+            member_paths.join("\n"),
+            extra_ws_sections
         );
         fs::write(shadow_root.join("Cargo.toml"), ws_toml)
             .map_err(|e| format!("write shadow Cargo.toml: {e}"))?;
 
+        // Preserve Cargo.lock if present so dependency versions match the real workspace.
+        let root_lock = state.root.join("Cargo.lock");
+        if root_lock.exists() {
+            let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
+        }
+
         // Build the hot-runner cdylib
-        let out = Command::new("cargo")
-            .args(["build", "-p", "__brs_harness"])
+        let mut build_cmd = Command::new("cargo");
+        build_cmd.args(["build", "-p", "__brs_harness"]);
+        for flag in crate::check::cargo_lock_offline_flags(&state.root) {
+            if flag != "--locked" {
+                build_cmd.arg(flag);
+            }
+        }
+        let out = build_cmd
             .current_dir(&shadow_root)
             .output()
             .map_err(|e| format!("build hot_runner: {e}"))?;
