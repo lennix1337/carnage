@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 390" width="1060" height="390" role="img" aria-label="1-line body change from Blood's own examples: bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Normal Rust cargo check takes 127.8 ms with a 2-level colored flame-chart breakdown underneath">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 424" width="1060" height="424" role="img" aria-label="1-line body change from Blood's own examples: bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms with its constituent stages, and Rust 1.101.0 cargo check takes 127.8 ms with a 2-level colored flame-chart breakdown underneath">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -14,7 +14,7 @@
     </style>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1059" height="389" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+  <rect x="0.5" y="0.5" width="1059" height="423" rx="14" fill="#ffffff" stroke="#d0d7de"/>
 
   <!-- Header -->
   <text x="36" y="38" class="sans title" fill="#1f2328">1-line body change, from Blood's own examples</text>
@@ -26,59 +26,72 @@
   <text x="328" y="114" class="mono row-val" fill="#116329">15.4 ms</text>
   <text x="404" y="114" class="sans sub" fill="#656d76">(1.86x faster than Blood, 8.3x faster than Cargo)</text>
 
-  <!-- Row 2: Blood 0.0.24 (28.52 ms = 178px) -->
+  <!-- Row 2: Blood 0.0.24 (28.52 ms = 178px) + constituent parts -->
   <text x="36" y="172" class="sans row-lbl" fill="#1f2328">Blood 0.0.24</text>
   <rect x="220" y="148" width="178" height="36" rx="6" fill="#2da44e"/>
   <text x="410" y="172" class="mono row-val" fill="#1f2328">28.5 ms</text>
   <text x="486" y="172" class="sans sub" fill="#656d76">(query-v2 single-definition check)</text>
 
-  <!-- Row 3: Normal Rust cargo check (127.82 ms) -->
-  <text x="36" y="230" class="sans row-lbl" fill="#1f2328">Normal Rust</text>
-  <rect x="220" y="206" width="16" height="36" rx="4" fill="#1a7f37"/>
-  <rect x="239" y="206" width="780" height="36" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
-  <text x="629" y="229" text-anchor="middle" class="sans bar-txt" fill="#a40e26">127.8 ms total (~126 ms repeated Cargo + rustc work)</text>
+  <!-- Blood Flame Level 1 (x=220..398) -->
+  <rect x="220" y="188" width="55" height="24" rx="4" fill="#dafbe1" stroke="#1a7f37"/>
+  <text x="247" y="204" text-anchor="middle" class="mono flame-sub" fill="#116329">check</text>
+
+  <rect x="277" y="188" width="50" height="24" rx="4" fill="#ddf4ff" stroke="#0969da"/>
+  <text x="302" y="204" text-anchor="middle" class="mono flame-sub" fill="#0550ae">stage</text>
+
+  <rect x="329" y="188" width="47" height="24" rx="4" fill="#eaeef2" stroke="#6e7781"/>
+  <text x="352" y="204" text-anchor="middle" class="mono flame-sub" fill="#424a53">store</text>
+
+  <rect x="378" y="188" width="20" height="24" rx="4" fill="#fff8c5" stroke="#bf8700"/>
+  <text x="410" y="204" class="mono flame-sub" fill="#656d76">check 8.8 ms, stage 8.0 ms, store 7.6 ms, discover 4.1 ms</text>
+
+  <!-- Row 3: Rust 1.101.0 cargo check (127.82 ms) -->
+  <text x="36" y="264" class="sans row-lbl" fill="#1f2328">Rust 1.101.0</text>
+  <rect x="220" y="240" width="16" height="36" rx="4" fill="#1a7f37"/>
+  <rect x="239" y="240" width="780" height="36" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="629" y="263" text-anchor="middle" class="sans bar-txt" fill="#a40e26">127.8 ms total (~126 ms repeated Cargo + rustc work)</text>
 
   <!-- Flame Level 1: Distinct colors per subsystem (x=239..1019) -->
-  <rect x="239" y="248" width="260" height="28" rx="4" fill="#fff8c5" stroke="#bf8700"/>
-  <text x="369" y="266" text-anchor="middle" class="mono flame-txt" fill="#7d4e00">Cargo (~42 ms)</text>
+  <rect x="239" y="282" width="260" height="28" rx="4" fill="#fff8c5" stroke="#bf8700"/>
+  <text x="369" y="300" text-anchor="middle" class="mono flame-txt" fill="#7d4e00">Cargo (~42 ms)</text>
 
-  <rect x="502" y="248" width="210" height="28" rx="4" fill="#ddf4ff" stroke="#0969da"/>
-  <text x="607" y="266" text-anchor="middle" class="mono flame-txt" fill="#0550ae">expand + resolve (~34 ms)</text>
+  <rect x="502" y="282" width="210" height="28" rx="4" fill="#ddf4ff" stroke="#0969da"/>
+  <text x="607" y="300" text-anchor="middle" class="mono flame-txt" fill="#0550ae">expand + resolve (~34 ms)</text>
 
-  <rect x="715" y="248" width="146" height="28" rx="4" fill="#fbefff" stroke="#8250df"/>
-  <text x="788" y="266" text-anchor="middle" class="mono flame-txt" fill="#6639ba">.rmeta (~24 ms)</text>
+  <rect x="715" y="282" width="146" height="28" rx="4" fill="#fbefff" stroke="#8250df"/>
+  <text x="788" y="300" text-anchor="middle" class="mono flame-txt" fill="#6639ba">.rmeta (~24 ms)</text>
 
-  <rect x="864" y="248" width="84" height="28" rx="4" fill="#e6f7f8" stroke="#1b7c83"/>
-  <text x="906" y="266" text-anchor="middle" class="mono flame-txt" fill="#136066">lints 14m</text>
+  <rect x="864" y="282" width="84" height="28" rx="4" fill="#e6f7f8" stroke="#1b7c83"/>
+  <text x="906" y="300" text-anchor="middle" class="mono flame-txt" fill="#136066">lints 14m</text>
 
-  <rect x="951" y="248" width="68" height="28" rx="4" fill="#eaeef2" stroke="#6e7781"/>
-  <text x="985" y="266" text-anchor="middle" class="mono flame-txt" fill="#424a53">incr 12m</text>
+  <rect x="951" y="282" width="68" height="28" rx="4" fill="#eaeef2" stroke="#6e7781"/>
+  <text x="985" y="300" text-anchor="middle" class="mono flame-txt" fill="#424a53">incr 12m</text>
 
   <!-- Flame Level 2: Constituent sub-parts directly underneath each block -->
-  <rect x="239" y="280" width="128" height="24" rx="4" fill="#fffbeb" stroke="#d4a72c"/>
-  <text x="303" y="296" text-anchor="middle" class="mono flame-sub" fill="#7d4e00">manifest + lock</text>
-  <rect x="370" y="280" width="129" height="24" rx="4" fill="#fffbeb" stroke="#d4a72c"/>
-  <text x="434" y="296" text-anchor="middle" class="mono flame-sub" fill="#7d4e00">fingerprint + spawn</text>
+  <rect x="239" y="314" width="128" height="24" rx="4" fill="#fffbeb" stroke="#d4a72c"/>
+  <text x="303" y="330" text-anchor="middle" class="mono flame-sub" fill="#7d4e00">manifest + lock</text>
+  <rect x="370" y="314" width="129" height="24" rx="4" fill="#fffbeb" stroke="#d4a72c"/>
+  <text x="434" y="330" text-anchor="middle" class="mono flame-sub" fill="#7d4e00">fingerprint + spawn</text>
 
-  <rect x="502" y="280" width="126" height="24" rx="4" fill="#f0f7ff" stroke="#54aeff"/>
-  <text x="565" y="296" text-anchor="middle" class="mono flame-sub" fill="#0550ae">re-parse + macros</text>
-  <rect x="631" y="280" width="81" height="24" rx="4" fill="#f0f7ff" stroke="#54aeff"/>
-  <text x="671" y="296" text-anchor="middle" class="mono flame-sub" fill="#0550ae">name res.</text>
+  <rect x="502" y="314" width="126" height="24" rx="4" fill="#f0f7ff" stroke="#54aeff"/>
+  <text x="565" y="330" text-anchor="middle" class="mono flame-sub" fill="#0550ae">re-parse + macros</text>
+  <rect x="631" y="314" width="81" height="24" rx="4" fill="#f0f7ff" stroke="#54aeff"/>
+  <text x="671" y="330" text-anchor="middle" class="mono flame-sub" fill="#0550ae">name res.</text>
 
-  <rect x="715" y="280" width="146" height="24" rx="4" fill="#fcf5ff" stroke="#a475f9"/>
-  <text x="788" y="296" text-anchor="middle" class="mono flame-sub" fill="#6639ba">encode types + MIR</text>
+  <rect x="715" y="314" width="146" height="24" rx="4" fill="#fcf5ff" stroke="#a475f9"/>
+  <text x="788" y="330" text-anchor="middle" class="mono flame-sub" fill="#6639ba">encode types + MIR</text>
 
-  <rect x="864" y="280" width="84" height="24" rx="4" fill="#f0fbfc" stroke="#48a8b0"/>
-  <text x="906" y="296" text-anchor="middle" class="mono flame-sub" fill="#136066">coher.+priv</text>
+  <rect x="864" y="314" width="84" height="24" rx="4" fill="#f0fbfc" stroke="#48a8b0"/>
+  <text x="906" y="330" text-anchor="middle" class="mono flame-sub" fill="#136066">coher.+priv</text>
 
-  <rect x="951" y="280" width="68" height="24" rx="4" fill="#f6f8fa" stroke="#8c959f"/>
-  <text x="985" y="296" text-anchor="middle" class="mono flame-sub" fill="#57606a">disk write</text>
+  <rect x="951" y="314" width="68" height="24" rx="4" fill="#f6f8fa" stroke="#8c959f"/>
+  <text x="985" y="330" text-anchor="middle" class="mono flame-sub" fill="#57606a">disk write</text>
 
   <!-- Bottom ruler -->
-  <line x1="220" y1="334" x2="1020" y2="334" stroke="#d0d7de" stroke-width="1"/>
-  <text x="220" y="354" class="mono ruler" fill="#848d97">0 ms</text>
-  <text x="420" y="354" text-anchor="middle" class="mono ruler" fill="#848d97">32 ms</text>
-  <text x="620" y="354" text-anchor="middle" class="mono ruler" fill="#848d97">64 ms</text>
-  <text x="820" y="354" text-anchor="middle" class="mono ruler" fill="#848d97">96 ms</text>
-  <text x="1020" y="354" text-anchor="end" class="mono ruler" fill="#848d97">128 ms</text>
+  <line x1="220" y1="368" x2="1020" y2="368" stroke="#d0d7de" stroke-width="1"/>
+  <text x="220" y="388" class="mono ruler" fill="#848d97">0 ms</text>
+  <text x="420" y="388" text-anchor="middle" class="mono ruler" fill="#848d97">32 ms</text>
+  <text x="620" y="388" text-anchor="middle" class="mono ruler" fill="#848d97">64 ms</text>
+  <text x="820" y="388" text-anchor="middle" class="mono ruler" fill="#848d97">96 ms</text>
+  <text x="1020" y="388" text-anchor="end" class="mono ruler" fill="#848d97">128 ms</text>
 </svg>
