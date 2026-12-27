@@ -2,10 +2,12 @@
 
 ## Install
 ```bash
-cargo install --git https://github.com/stefanpenner/carnage
+cargo install --git https://github.com/stefanpenner/carnage carnage
 # optional 12-15 ms nightly driver:
 rustup toolchain install nightly --profile minimal --component rustc-dev
-cargo +nightly install --path crates/carnage-driver
+SYSROOT="$(rustc +nightly --print sysroot)"
+RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
+  cargo +nightly install --path crates/carnage-driver
 ```
 
 ## Inner Loop
@@ -30,7 +32,7 @@ cargo bench -p blood-examples --bench deterministic_testing # test-VM parity div
 - **Concrete bodies:** Put hot logic in concrete non-generic, non-`#[inline]`, non-`const`, non-`async`, non-RPIT functions (`pub fn` or private). Keep generic/`async`/`#[inline]` wrappers thin (`foo` -> `foo_inner`).
 - **Sans-IO:** Pass I/O and time via narrow traits (`Fs`, `Clock`, `Net`). Enforce in core crates with `clippy.toml` (`disallowed-types`) or `#![no_std]`.
 - **Zero proc-macro bloat:** Prefer `macro_rules!` over `syn`/`quote` for simple derives and SoA layouts.
-- **Hardware floor:** Use `memchr` for byte scans, private-column `with_capacity` SoA (`soa_derive`), and `deranged`/`nutype` for refinements.
+- **Hardware floor:** Use `memchr` for byte scans, private-column `with_capacity` SoA (`macro_rules!` or `soa_derive`), and `deranged` / `NonZero*` newtypes for refinements.
 - **Deterministic tests:** Use `proptest` (commit `proptest-regressions/`), `stateright`, and `turmoil`/`loom` instead of sleeps.
 
 ## Refactoring Existing Workspaces

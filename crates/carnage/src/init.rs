@@ -12,9 +12,9 @@ const CARGO_CONFIG_TOML: &str = "\
 incremental = true
 
 # Linker hints (uncomment one if installed):
-# macOS (lld):
+# macOS (ld64.lld via Homebrew llvm):
 # [target.aarch64-apple-darwin]
-# rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]
+# rustflags = [\"-C\", \"linker=clang\", \"-C\", \"link-arg=--ld-path=ld64.lld\"]
 #
 # Linux (mold):
 # [target.x86_64-unknown-linux-gnu]
@@ -36,13 +36,13 @@ const CARNAGE_MD: &str = "\
 - `carnage stop -w .` — stop the resident worker
 
 ## Code Layout Rules
-- Put hot logic in private concrete inner helpers (non-generic, non-`#[inline]`, non-`const`, non-`async`, non-`impl Trait`).
-- Keep `pub fn`, generic, and `async fn` wrappers thin by delegating into private concrete helpers.
+- Put hot logic in concrete functions (non-generic, non-`#[inline]`, non-`const`, non-`async`, non-`impl Trait`).
+- Keep generic, `#[inline]`, `const`, and `async fn` wrappers thin by delegating into concrete `*_inner` helpers.
 - Enforce sans-IO: pass filesystem, network, and clock access behind narrow traits (`Fs`, `Clock`, `Net`).
 - Do not use `std::fs::File`, `std::net::TcpStream`, or `std::time::SystemTime` in core crates (enforced by `clippy.toml`).
 
 ## Verification & Safety
-- Edits to signatures, `pub` items, generics, `const fn`, `async fn`, `#[inline]`, `impl Trait`, macros, or syntax fail closed to `cargo`.
+- Edits to signatures, visibility, generics, `const fn`, `async fn`, `#[inline]`, `impl Trait`, macros, `static`/`const`, or syntax fail closed to `cargo`.
 - Run `cargo test --workspace` before committing.
 ";
 
