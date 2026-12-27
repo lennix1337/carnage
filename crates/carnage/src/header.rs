@@ -90,6 +90,18 @@ fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
 /// emits a deterministic `.rmeta` whose SHA-256 digest is invariant under concrete
 /// function-body edits.
 pub fn run_header_wrapper(args: &[String]) -> ExitCode {
+    if args.is_empty()
+        || args[0] == "-h"
+        || args[0] == "--help"
+    {
+        println!("usage: carnage header -- <rustc> <rustc_args...>");
+        println!("Hermetic Rust header compiler: strips concrete fn bodies for deterministic .rmeta early cutoff.");
+        return if args.is_empty() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
     let rest = if args.first().map(String::as_str) == Some("--") {
         &args[1..]
     } else {

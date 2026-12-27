@@ -62,6 +62,10 @@ fn main() -> ExitCode {
         return code;
     }
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!("carnage {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.len() >= 2 && args[1] == "header" {
         return header::run_header_wrapper(&args[2..]);
     }
