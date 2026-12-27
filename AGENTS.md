@@ -33,6 +33,7 @@ cargo bench -p blood-examples --bench deterministic_testing # test-VM parity div
 - **Concrete bodies:** Put hot logic in concrete non-generic, non-`#[inline]`, non-`const`, non-`async`, non-RPIT functions (`pub fn` or private). Keep generic/`async`/`#[inline]` wrappers thin (`foo` -> `foo_inner`).
 - **Sans-IO:** Pass I/O and time via narrow traits (`Fs`, `Clock`, `Net`). Enforce in core crates with `clippy.toml` (`disallowed-types`) or `#![no_std]`.
 - **Zero proc-macro bloat:** Prefer `macro_rules!` over `syn`/`quote` for simple derives and SoA layouts.
+- **Lean cold builds:** Keep dependency graphs small, disable unused default features, and use `ld64.lld`/`mold` + `sccache` in dev/CI.
 - **Hardware floor:** Use `memchr` for byte scans, private-column `with_capacity` SoA (`macro_rules!` or `soa_derive`), and `deranged` / `NonZero*` newtypes for refinements.
 - **Deterministic tests:** Use `proptest` (commit `proptest-regressions/`), `stateright`, and `turmoil`/`loom` instead of sleeps.
 
