@@ -1,4 +1,4 @@
-<h1 align="center">bloody-rust</h1>
+<h1 align="center">carnage</h1>
 
 <p align="center">
   Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast, and what could be brought back to Rust proper without losing what makes Rust good. <strong>This project is that exploration.</strong>
@@ -16,7 +16,7 @@ Spoiler: Rust does none of that.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/blood-vs-rust-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/blood-vs-rust-light.svg">
-    <img alt="1-line body change, from Blood's own examples: bloody-rust takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Normal Rust cargo check takes 127.8 ms" src="docs/blood-vs-rust-light.svg" width="1060">
+    <img alt="1-line body change, from Blood's own examples: carnage takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Rust 1.101.0 cargo check takes 127.8 ms" src="docs/blood-vs-rust-light.svg" width="1060">
   </picture>
 </p>
 
@@ -95,7 +95,7 @@ Here's how,
 
 Warm 1-line `fn` body edit (p50, Apple M5 Ultra — [full benchmarks & methodology](docs/benchmarks.md)):
 
-| Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` | Speedup vs Cargo | Benchmark |
+| Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `carnage` | Speedup vs Cargo | Benchmark |
 |---|---:|---:|---:|---:|---|
 | **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/](examples/) |
 | **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) |
