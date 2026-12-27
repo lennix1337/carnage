@@ -17,11 +17,30 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
     let mut file = syn::parse_file(src).ok()?;
     let stub_block: syn::Block = syn::parse_str("{ loop {} }").ok()?;
 
+    file.items.retain(|item| !is_cfg_test_item(item));
     for item in &mut file.items {
         strip_item_bodies(item, &stub_block);
     }
 
     Some(file.to_token_stream().to_string())
+}
+
+fn is_cfg_test_item(item: &Item) -> bool {
+    let attrs = match item {
+        Item::Fn(x) => &x.attrs,
+        Item::Mod(x) => &x.attrs,
+        Item::Struct(x) => &x.attrs,
+        Item::Enum(x) => &x.attrs,
+        Item::Impl(x) => &x.attrs,
+        Item::Use(x) => &x.attrs,
+        Item::Const(x) => &x.attrs,
+        Item::Static(x) => &x.attrs,
+        Item::Type(x) => &x.attrs,
+        _ => return false,
+    };
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") && a.meta.to_token_stream().to_string().contains("test")
+    })
 }
 
 fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
@@ -224,10 +243,10 @@ mod tests {
         .unwrap();
         let h1 = emit(&rmeta_v1);
 
-        // v2: 10-line body edit + comments inside concrete functions (signatures unchanged)
+        // v2: 10-line body edit + comments + brand new #[cfg(test)] module (signatures unchanged)
         fs::write(
             &lib_rs,
-            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 {\n        // multi-line body change\n        let tmp = self.0.wrapping_add(x);\n        let tmp2 = tmp.wrapping_mul(3);\n        tmp2 ^ 0xdeadbeef\n    }\n}\npub fn add(a: i64, b: i64) -> i64 {\n    let s = a.saturating_add(b);\n    s.saturating_add(42)\n}\n",
+            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 {\n        // multi-line body change\n        let tmp = self.0.wrapping_add(x);\n        let tmp2 = tmp.wrapping_mul(3);\n        tmp2 ^ 0xdeadbeef\n    }\n}\npub fn add(a: i64, b: i64) -> i64 {\n    let s = a.saturating_add(b);\n    s.saturating_add(42)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_add() { assert_eq!(add(1, 2), 3); }\n}\n",
         )
         .unwrap();
         let h2 = emit(&rmeta_v2);
