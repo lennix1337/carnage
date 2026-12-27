@@ -1,0 +1,224 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use quote::ToTokens;
+use syn::{ImplItem, Item};
+
+use crate::gate::check_fn_isolation_eligibility;
+
+/// Strip eligible concrete function bodies in a Rust source file to `{ loop {} }` and
+/// normalize token formatting so any edit inside a concrete function body (including
+/// adding/removing lines or comments) produces byte-for-byte identical stripped source.
+///
+/// Fails closed: if `syn::parse_file` fails (syntax error), returns `None` so the caller
+/// passes the original file verbatim to `rustc`.
+pub fn strip_concrete_bodies(src: &str) -> Option<String> {
+    let mut file = syn::parse_file(src).ok()?;
+    let stub_block: syn::Block = syn::parse_str("{ loop {} }").ok()?;
+
+    for item in &mut file.items {
+        strip_item_bodies(item, &stub_block);
+    }
+
+    Some(file.to_token_stream().to_string())
+}
+
+fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
+    match item {
+        Item::Fn(item_fn) => {
+            if check_fn_isolation_eligibility(item_fn).is_ok() {
+                *item_fn.block = stub_block.clone();
+            }
+        }
+        Item::Impl(item_impl) => {
+            // Only strip concrete non-generic inherent impl methods (never trait impls
+            // or generic impl blocks where bodies can affect inference/monomorphization).
+            if item_impl.trait_.is_none() && item_impl.generics.params.is_empty() {
+                for impl_item in &mut item_impl.items {
+                    if let ImplItem::Fn(m) = impl_item {
+                        let is_eligible = m.sig.constness.is_none()
+                            && m.sig.asyncness.is_none()
+                            && m.sig.unsafety.is_none()
+                            && m.sig.generics.params.is_empty()
+                            && m.sig.generics.where_clause.is_none()
+                            && !m.attrs.iter().any(|a| a.path().is_ident("inline"))
+                            && !m.sig.output.to_token_stream().to_string().contains("impl ");
+                        if is_eligible {
+                            m.block = stub_block.clone();
+                        }
+                    }
+                }
+            }
+        }
+        Item::Mod(item_mod) => {
+            if let Some((_, ref mut sub_items)) = item_mod.content {
+                for sub in sub_items {
+                    strip_item_bodies(sub, stub_block);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let dst = dst_dir.join(entry.file_name());
+        if path.is_dir() {
+            fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+            copy_and_strip_tree(&path, &dst)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let out = strip_concrete_bodies(&raw).unwrap_or(raw);
+            fs::write(&dst, out).map_err(|e| format!("write {}: {e}", dst.display()))?;
+        } else {
+            let _ = fs::copy(&path, &dst);
+        }
+    }
+    Ok(())
+}
+
+/// `carnage header -- <rustc> <rustc_args...>`
+///
+/// Hermetic Rust header compiler ("Bazel Turbine for Rust"):
+/// Strips eligible concrete function bodies in a temporary shadow tree, invokes `rustc`
+/// with `--remap-path-prefix` so embedded spans/paths match the original crate, and
+/// emits a deterministic `.rmeta` whose SHA-256 digest is invariant under concrete
+/// function-body edits.
+pub fn run_header_wrapper(args: &[String]) -> ExitCode {
+    let rest = if args.first().map(String::as_str) == Some("--") {
+        &args[1..]
+    } else {
+        args
+    };
+    if rest.is_empty() {
+        eprintln!("usage: carnage header -- <rustc> <rustc_args...>");
+        return ExitCode::from(2);
+    }
+    let rustc = &rest[0];
+    let rustc_args = &rest[1..];
+
+    // Locate the crate root `.rs` argument.
+    let rs_idx = rustc_args
+        .iter()
+        .position(|a| !a.starts_with('-') && a.ends_with(".rs"));
+    let Some(rs_idx) = rs_idx else {
+        // Probe call (e.g. --version / --print): pass through unchanged.
+        return exec_passthrough(rustc, rustc_args);
+    };
+
+    let orig_root = PathBuf::from(&rustc_args[rs_idx]);
+    let Some(orig_dir) = orig_root.parent() else {
+        return exec_passthrough(rustc, rustc_args);
+    };
+    let Some(file_name) = orig_root.file_name() else {
+        return exec_passthrough(rustc, rustc_args);
+    };
+
+    // Build an isolated temp shadow directory for the stripped source tree.
+    let shadow_dir = std::env::temp_dir().join(format!(
+        "carnage_header_{}_{}",
+        std::process::id(),
+        blake3::hash(orig_root.to_string_lossy().as_bytes()).to_hex()
+    ));
+    let _ = fs::remove_dir_all(&shadow_dir);
+    if fs::create_dir_all(&shadow_dir).is_err()
+        || copy_and_strip_tree(orig_dir, &shadow_dir).is_err()
+    {
+        let _ = fs::remove_dir_all(&shadow_dir);
+        return exec_passthrough(rustc, rustc_args);
+    }
+
+    let mut new_args = rustc_args.to_vec();
+    new_args[rs_idx] = shadow_dir.join(file_name).to_string_lossy().into_owned();
+    new_args.push("--cap-lints=allow".to_string());
+    new_args.push(format!(
+        "--remap-path-prefix={}={}",
+        shadow_dir.display(),
+        orig_dir.display()
+    ));
+
+    let code = exec_passthrough(rustc, &new_args);
+    let _ = fs::remove_dir_all(&shadow_dir);
+    code
+}
+
+fn exec_passthrough(rustc: &str, args: &[String]) -> ExitCode {
+    match Command::new(rustc).args(args).status() {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("carnage header failed to exec {rustc}: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit() {
+        let base = std::env::temp_dir().join(format!("carnage_turbine_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        let rmeta_v1 = out_dir.join("libdemo_v1.rmeta");
+        let rmeta_v2 = out_dir.join("libdemo_v2.rmeta");
+        let rmeta_v3 = out_dir.join("libdemo_v3.rmeta");
+
+        let emit = |out: &Path| {
+            let args = vec![
+                "rustc".to_string(),
+                "--crate-name".to_string(),
+                "demo".to_string(),
+                "--edition".to_string(),
+                "2021".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--emit=metadata".to_string(),
+                "-o".to_string(),
+                out.to_string_lossy().into_owned(),
+                lib_rs.to_string_lossy().into_owned(),
+            ];
+            assert_eq!(run_header_wrapper(&args), ExitCode::SUCCESS);
+            blake3::hash(&fs::read(out).unwrap()).to_hex().to_string()
+        };
+
+        // v1: initial implementation
+        fs::write(
+            &lib_rs,
+            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 { self.0 + x }\n}\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+        )
+        .unwrap();
+        let h1 = emit(&rmeta_v1);
+
+        // v2: 10-line body edit + comments inside concrete functions (signatures unchanged)
+        fs::write(
+            &lib_rs,
+            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 {\n        // multi-line body change\n        let tmp = self.0.wrapping_add(x);\n        let tmp2 = tmp.wrapping_mul(3);\n        tmp2 ^ 0xdeadbeef\n    }\n}\npub fn add(a: i64, b: i64) -> i64 {\n    let s = a.saturating_add(b);\n    s.saturating_add(42)\n}\n",
+        )
+        .unwrap();
+        let h2 = emit(&rmeta_v2);
+
+        // v3: signature edit (i64 -> u64)
+        fs::write(
+            &lib_rs,
+            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 { self.0 + x }\n}\npub fn add(a: u64, b: u64) -> u64 { a + b }\n",
+        )
+        .unwrap();
+        let h3 = emit(&rmeta_v3);
+
+        assert_eq!(h1, h2, "concrete body edit must produce IDENTICAL .rmeta digest (Bazel/RBE early cutoff!)");
+        assert_ne!(h1, h3, "signature edit must change .rmeta digest");
+        let _ = fs::remove_dir_all(&base);
+    }
+}

@@ -5,6 +5,7 @@ mod cranelift_cache;
 mod daemon;
 mod driver_client;
 mod gate;
+mod header;
 mod hot_runner;
 mod init;
 #[cfg(test)]
@@ -61,6 +62,9 @@ fn main() -> ExitCode {
         return code;
     }
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "header" {
+        return header::run_header_wrapper(&args[2..]);
+    }
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
         print_usage();
         return if args.len() < 2 {
