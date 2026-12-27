@@ -10,6 +10,8 @@ Blood feels instant because it isolates work per definition and encourages fast 
 
 I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity, blood sounded interesting, and I realized there was some overlap. Figured I would share my findings. And here we are.
 
+TL;DR Rust has a-lot of headroom, blood & the productivity of AI will hopefully inspire the community to close that gap.
+
 ## Findings
 
 | Scenario | Rust 1.101.0 | Blood 0.0.24 | `carnage` |
