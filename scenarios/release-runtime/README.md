@@ -10,13 +10,13 @@ Spoiler: Rust already runs them at or near the hardware floor.
 
 Every Blood runtime feature tested in the 12 official examples maps directly onto standard Rust traits, macros, `core::arch` intrinsics, and value types with zero runtime tax.
 
-| Release workload (`--release`) | Rust 1.101.0 | Blood 0.0.24 | Hardware Floor (1 core) | Bench |
-|---|---:|---:|---:|---|
-| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GiB/s)** | 0.592 ms (82.5 GiB/s) | ~0.52 ms (~95 GiB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
-| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | ~0.04 ms (4 MB BW) | [derive_soa.rs](../../examples/src/derive_soa.rs) |
-| **Airlock BFS model check** | **0.498 us** | not shipped in 0.0.24 | ~0.3 us (L1 compute) | [airlock.rs](../../examples/src/airlock.rs) |
-| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | ~0.3 us (L1 compute) | [shrinking.rs](../../examples/src/shrinking.rs) |
-| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | ~1–3 ns (registers) | [concurrency.rs](../../examples/src/concurrency.rs) |
+| Release workload (`--release`) | Rust 1.101.0 | Blood 0.0.24 | `carnage` | Hardware Floor (1 core) | Bench |
+|---|---:|---:|---:|---:|---|
+| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GiB/s)** | 0.592 ms (82.5 GiB/s) | **0.534 ms (91.4 GiB/s)** | ~0.52 ms (~95 GiB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
+| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | 0.934 ms | ~0.04 ms (4 MB BW) | [derive_soa.rs](../../examples/src/derive_soa.rs) |
+| **Airlock BFS model check** | **0.498 us** | not shipped in 0.0.24 | **0.498 us** | ~0.3 us (L1 compute) | [airlock.rs](../../examples/src/airlock.rs) |
+| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | **0.347 us** | ~0.3 us (L1 compute) | [shrinking.rs](../../examples/src/shrinking.rs) |
+| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | **2.5 ns** | ~1–3 ns (registers) | [concurrency.rs](../../examples/src/concurrency.rs) |
 
 **Why Blood's `test_run` VM is slow (and why it exists):** `blood test` runs tests on a bytecode VM (`--engine vm`), not native `--release` machine code. Blood uses a VM to skip LLVM codegen and native linking during `blood test` and to support deterministic `--replay` and effect-handler interception. The trade-off is high interpretation overhead (**44.15 ms** for Vault shrinking and **286.29 ms** for 4 concurrency tests), so the native SIMD (`0.592 ms`) and SoA (`0.701 ms`) rows are the apples-to-apples `--release` comparisons.
 
@@ -87,13 +87,13 @@ Here's how,
 
 Release numbers on Apple M5 Ultra (`aarch64-apple-darwin`, [full benchmarks & methodology](../../docs/benchmarks.md)):
 
-| Workload | Rust 1.101.0 | Blood 0.0.24 | Gap | Benchmark |
-|---|---:|---:|---:|---|
-| **50 MB NEON SIMD scan** | **0.534 ms** (91.4 GiB/s) | 0.592 ms (82.5 GiB/s) | **1.11x faster** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
-| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | 1.33x slower | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
-| **Airlock BFS model check** | **0.498 us** | not shipped in 0.0.24 | Rust passes | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
-| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM)* | **>100,000x faster** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
-| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM)* | **native vs VM** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
+| Workload | Rust 1.101.0 | Blood 0.0.24 | `carnage` | Gap | Benchmark |
+|---|---:|---:|---:|---:|---|
+| **50 MB NEON SIMD scan** | **0.534 ms** (91.4 GiB/s) | 0.592 ms (82.5 GiB/s) | **0.534 ms** (91.4 GiB/s) | **1.11x faster** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
+| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | 0.934 ms | 1.33x slower | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
+| **Airlock BFS model check** | **0.498 us** | not shipped in 0.0.24 | **0.498 us** | Rust passes | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
+| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM)* | **0.347 us** | **>100,000x faster** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
+| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM)* | **2.5 ns** | **native vs VM** | [blood_bench.rs](../../examples/src/bin/blood_bench.rs) |
 
 Reproduce with `divan` (`cargo bench`):
 
