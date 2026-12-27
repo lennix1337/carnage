@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use syn::visit::Visit;
 use syn::{Block, Item, ItemFn, Signature, Visibility};
@@ -250,7 +252,7 @@ pub fn stub_sibling_source(src: &str) -> String {
     out
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -259,46 +261,138 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
 #[derive(Clone)]
 struct CachedStub {
+    stamp: Option<FileStamp>,
     content_hash: u64,
     len: usize,
     stubbed: String,
 }
 
-/// Thread-safe resident RAM cache of stubbed sibling `.rs` files,
-/// verified against `(content_hash, len)` over the read bytes.
+#[derive(Default)]
+struct StubCacheCounters {
+    stat_hits: AtomicUsize,
+    hash_hits: AtomicUsize,
+    parses: AtomicUsize,
+    canon_hits: AtomicUsize,
+    canon_misses: AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StubCacheStats {
+    pub stat_hits: usize,
+    pub hash_hits: usize,
+    pub parses: usize,
+    pub canon_hits: usize,
+    pub canon_misses: usize,
+}
+
+/// Thread-safe resident RAM cache of stubbed sibling `.rs` files and canonical paths.
+///
+/// Fast path checks `(mtime, len)` via a single `stat` syscall and skips `fs::read_to_string`,
+/// hashing, and `syn::parse_file` when unchanged. On stamp change, falls back to `(content_hash, len)`
+/// before re-parsing.
 #[derive(Default, Clone)]
 pub struct StubCache {
     inner: Arc<Mutex<HashMap<PathBuf, CachedStub>>>,
+    canon_paths: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    counters: Arc<StubCacheCounters>,
 }
 
 impl StubCache {
+    pub fn canonicalize_cached(&self, path: &Path, cwd: &Path) -> PathBuf {
+        let key = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        {
+            let guard = self.canon_paths.lock().unwrap();
+            if let Some(canon) = guard.get(&key) {
+                self.counters.canon_hits.fetch_add(1, Ordering::Relaxed);
+                return canon.clone();
+            }
+        }
+        let canon = fs::canonicalize(&key).unwrap_or_else(|_| key.clone());
+        self.counters.canon_misses.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.canon_paths.lock().unwrap();
+        guard.insert(key, canon.clone());
+        canon
+    }
+
     pub fn get_or_stub(&self, path: &Path) -> std::io::Result<String> {
+        let meta = fs::metadata(path)?;
+        let now = SystemTime::now();
+        // Racy-mtime guard: only trust `(mtime, len)` when mtime is strictly older than 2s
+        // to avoid stale stubs on same-tick, same-length overwrites.
+        let stamp = meta.modified().ok().and_then(|mtime| {
+            let age = now.duration_since(mtime).ok()?;
+            if age >= std::time::Duration::from_secs(2) {
+                Some(FileStamp {
+                    mtime,
+                    len: meta.len(),
+                })
+            } else {
+                None
+            }
+        });
+
+        if stamp.is_some() {
+            let guard = self.inner.lock().unwrap();
+            if let Some(entry) = guard.get(path) {
+                if entry.stamp == stamp {
+                    self.counters.stat_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(entry.stubbed.clone());
+                }
+            }
+        }
+
         let raw = fs::read_to_string(path)?;
         let content_hash = fnv1a_64(raw.as_bytes());
         let len = raw.len();
 
         {
-            let guard = self.inner.lock().unwrap();
-            if let Some(entry) = guard.get(path) {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(entry) = guard.get_mut(path) {
                 if entry.content_hash == content_hash && entry.len == len {
+                    entry.stamp = stamp;
+                    self.counters.hash_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(entry.stubbed.clone());
                 }
             }
         }
 
         let stubbed = stub_sibling_source(&raw);
+        self.counters.parses.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.inner.lock().unwrap();
         guard.insert(
             path.to_path_buf(),
             CachedStub {
+                stamp,
                 content_hash,
                 len,
                 stubbed: stubbed.clone(),
             },
         );
         Ok(stubbed)
+    }
+
+    #[cfg(test)]
+    pub fn stats(&self) -> StubCacheStats {
+        StubCacheStats {
+            stat_hits: self.counters.stat_hits.load(Ordering::Relaxed),
+            hash_hits: self.counters.hash_hits.load(Ordering::Relaxed),
+            parses: self.counters.parses.load(Ordering::Relaxed),
+            canon_hits: self.counters.canon_hits.load(Ordering::Relaxed),
+            canon_misses: self.counters.canon_misses.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -428,6 +522,80 @@ pub fn normal_sibling(x: i64) -> i64 {
         fs::write(&path, v2).unwrap();
         let out2 = cache.get_or_stub(&path).unwrap();
         assert_eq!(out2, "pub fn bravo_fn(x: i64) -> i64 { loop {} }\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_cache_hit_without_reparsing_and_cached_canonicalize() {
+        let dir = std::env::temp_dir().join(format!(
+            "brs_stub_cache_hit_test_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let rel = Path::new("sibling_hit.rs");
+        let abs = dir.join(rel);
+        let src = "pub fn stable_fn(x: i64) -> i64 {\n    let a = x + 1;\n    let b = a * 2;\n    b + 3\n}\n";
+        fs::write(&abs, src).unwrap();
+
+        let cache = StubCache::default();
+        let canon1 = cache.canonicalize_cached(rel, &dir);
+        let canon2 = cache.canonicalize_cached(rel, &dir);
+        assert_eq!(canon1, canon2);
+
+        let out1 = cache.get_or_stub(&canon1).unwrap();
+        let out2 = cache.get_or_stub(&canon1).unwrap();
+        assert_eq!(out1, "pub fn stable_fn(x: i64) -> i64 { loop {} }\n");
+        assert_eq!(out2, out1);
+
+        // Freshly written (<2s racy window) hits content-hash cache without re-parsing.
+        let stats_racy = cache.stats();
+        assert_eq!(stats_racy.canon_misses, 1, "expected 1 canonicalize syscall");
+        assert_eq!(stats_racy.canon_hits, 1, "expected 1 canonicalize cache hit");
+        assert_eq!(stats_racy.parses, 1, "expected only 1 syn parse");
+        assert_eq!(stats_racy.hash_hits, 1, "racy mtime must verify content hash");
+
+        // Once mtime is settled (>=2s old), stat fast path skips file reads completely.
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&canon1)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let _ = cache.get_or_stub(&canon1).unwrap(); // populates settled stamp (hash hit)
+        let out3 = cache.get_or_stub(&canon1).unwrap(); // hits stat fast path!
+        assert_eq!(out3, out1);
+
+        let stats = cache.stats();
+        assert_eq!(stats.parses, 1, "expected only 1 syn parse across settled hits");
+        assert_eq!(stats.stat_hits, 1, "expected stat fast-path hit on settled file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_cache_invalidates_on_file_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "brs_stub_cache_edit_test_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edited.rs");
+
+        let v1 = "pub fn v1_fn(x: i64) -> i64 {\n    let a = x + 1;\n    let b = a * 2;\n    b + 3\n}\n";
+        let v2 = "pub fn v2_fn_longer(x: i64, y: i64) -> i64 {\n    let a = x + y;\n    let b = a * 2;\n    b + 3\n}\n";
+        let cache = StubCache::default();
+
+        fs::write(&path, v1).unwrap();
+        let out1 = cache.get_or_stub(&path).unwrap();
+        assert_eq!(out1, "pub fn v1_fn(x: i64) -> i64 { loop {} }\n");
+        assert_eq!(cache.stats().parses, 1);
+
+        fs::write(&path, v2).unwrap();
+        let out2 = cache.get_or_stub(&path).unwrap();
+        assert_eq!(out2, "pub fn v2_fn_longer(x: i64, y: i64) -> i64 { loop {} }\n");
+        assert_eq!(cache.stats().parses, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

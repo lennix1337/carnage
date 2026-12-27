@@ -19,3 +19,5 @@ jobs:
         run: cargo test --workspace
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Dogfood carnage check
+        run: cargo run --bin carnage -- check -w .

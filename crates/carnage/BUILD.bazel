@@ -1,5 +1,5 @@
 load("@carnage_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -35,13 +35,25 @@ rust_test(
     toolchains = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
 )
 
-rust_binary(
-    name = "carnage",
+rust_library(
+    name = "carnage_lib",
+    crate_name = "carnage",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/bin/**"],
+        exclude = [
+            "src/bin/**",
+            "src/main.rs",
+        ],
     ),
-    crate_root = "src/main.rs",
+    crate_root = "src/lib.rs",
     edition = "2024",
     deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "carnage",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    edition = "2024",
+    deps = [":carnage_lib"] + all_crate_deps(normal = True),
 )

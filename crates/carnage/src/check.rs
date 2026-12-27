@@ -178,6 +178,8 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     let gate_t0 = Instant::now();
     let mut edited_crates = Vec::new();
     let mut changed_fns = Vec::new();
+    let mut has_body_edits = false;
+    let mut has_test_edits = false;
     let mut updated_fps = Vec::new();
 
     for (path, crate_name) in &state.file_to_crate {
@@ -216,11 +218,24 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
             GateDecision::BodyOnly { changed_fns: fns } => {
+                has_body_edits = true;
                 if !edited_crates.contains(crate_name) {
                     edited_crates.push(crate_name.clone());
                 }
                 for f in fns {
                     changed_fns.push(format!("{crate_name}::{f}"));
+                }
+                updated_fps.push((path.clone(), curr_fp, new_stamp));
+            }
+            GateDecision::TestOnly {
+                changed_tests: tests,
+            } => {
+                has_test_edits = true;
+                if !edited_crates.contains(crate_name) {
+                    edited_crates.push(crate_name.clone());
+                }
+                for t in tests {
+                    changed_fns.push(format!("{crate_name}::{t}"));
                 }
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
@@ -267,7 +282,11 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
         let (ok, stderr) = run_direct_rustc_check(&state, cinfo, &scratch_dir)?;
         if !ok {
             return Ok(CheckReport {
-                mode: "body-only-error".into(),
+                mode: if has_test_edits && !has_body_edits {
+                    "test-only-error".into()
+                } else {
+                    "body-only-error".into()
+                },
                 elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                 gate_ms,
                 rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
@@ -289,7 +308,11 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     state.save()?;
 
     Ok(CheckReport {
-        mode: "body-only".into(),
+        mode: if has_test_edits && !has_body_edits {
+            "test-only".into()
+        } else {
+            "body-only".into()
+        },
         elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
         gate_ms,
         rustc_ms,

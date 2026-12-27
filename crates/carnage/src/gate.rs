@@ -12,6 +12,9 @@ pub struct FileFingerprint {
     pub private_bodies: BTreeMap<String, String>,
     /// Map from qualified function name -> canonical signature string (for diagnostics / codegen).
     pub private_sigs: BTreeMap<String, String>,
+    /// Map from qualified `#[test]` function name -> BLAKE3 hash of its body tokens.
+    #[serde(default)]
+    pub test_bodies: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +22,9 @@ pub enum GateDecision {
     NoChange,
     BodyOnly {
         changed_fns: Vec<String>,
+    },
+    TestOnly {
+        changed_tests: Vec<String>,
     },
     Fallback {
         reason: String,
@@ -193,6 +199,116 @@ pub fn check_sig_and_body_eligibility(
     Ok(())
 }
 
+/// Strict body leak finder for isolated `#[test]` functions: rejects ANY nested item
+/// (macros, impls, statics, pub items, helpers, uses, etc.) and asset-including macros.
+struct TestBodyLeakFinder {
+    reason: Option<&'static str>,
+}
+
+impl<'ast> Visit<'ast> for TestBodyLeakFinder {
+    fn visit_item(&mut self, _item: &'ast Item) {
+        if self.reason.is_none() {
+            self.reason = Some("nested item inside test body");
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.reason.is_some() {
+            return;
+        }
+        let ident = mac.path.segments.last().map(|s| s.ident.to_string());
+        if matches!(
+            ident.as_deref(),
+            Some("include" | "include_str" | "include_bytes" | "macro_rules")
+        ) {
+            self.reason = Some("asset or item-generating macro inside test body");
+            return;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+fn is_cfg_test_attr(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let tokens = attr.meta.to_token_stream().to_string();
+    let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "cfg(test)"
+}
+
+fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
+    if item_mod.content.is_none() || !matches!(item_mod.vis, Visibility::Inherited) {
+        return false;
+    }
+    let mut saw_cfg_test = false;
+    for attr in &item_mod.attrs {
+        if is_cfg_test_attr(attr) {
+            saw_cfg_test = true;
+        } else if attr.path().is_ident("doc") || attr.path().is_ident("allow") {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    saw_cfg_test
+}
+
+/// Returns `Ok(())` if a `#[test]` function is strictly eligible for test-only body isolation.
+/// Rejects `#[should_panic]`, `#[ignore]`, `async`, `const`, `unsafe`, non-Rust ABI,
+/// generics, arguments, RPIT/inferred return, or any nested items/asset macros in the body.
+pub fn check_test_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static str> {
+    if !matches!(item_fn.vis, Visibility::Inherited) {
+        return Err("non-private #[test] fn may be called by other tests");
+    }
+    let mut saw_plain_test = false;
+    for attr in &item_fn.attrs {
+        if attr.path().is_ident("test") && matches!(attr.meta, syn::Meta::Path(_)) {
+            saw_plain_test = true;
+        } else if attr.path().is_ident("doc") || attr.path().is_ident("allow") {
+            continue;
+        } else {
+            return Err("disallowed attribute on test fn");
+        }
+    }
+    if !saw_plain_test {
+        return Err("not a plain #[test] fn");
+    }
+    let sig = &item_fn.sig;
+    if sig.constness.is_some() {
+        return Err("const test fn");
+    }
+    if sig.asyncness.is_some() {
+        return Err("async test fn");
+    }
+    if sig.unsafety.is_some() {
+        return Err("unsafe test fn");
+    }
+    if sig.abi.is_some() {
+        return Err("non-Rust ABI test fn");
+    }
+    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+        return Err("generic test fn");
+    }
+    if !sig.inputs.is_empty() {
+        return Err("test fn with parameters");
+    }
+    if has_impl_trait_in_sig(sig) {
+        return Err("impl Trait in test fn signature");
+    }
+    if let ReturnType::Type(_, ty) = &sig.output
+        && matches!(ty.as_ref(), Type::Infer(_))
+    {
+        return Err("inferred return type on test fn");
+    }
+    let mut leak = TestBodyLeakFinder { reason: None };
+    leak.visit_block(&item_fn.block);
+    if let Some(r) = leak.reason {
+        return Err(r);
+    }
+    Ok(())
+}
+
 pub fn check_fn_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static str> {
     check_sig_and_body_eligibility(&item_fn.vis, &item_fn.attrs, &item_fn.sig, &item_fn.block)
 }
@@ -214,6 +330,7 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
     let mut iface_hasher = blake3::Hasher::new();
     let mut private_bodies = BTreeMap::new();
     let mut private_sigs = BTreeMap::new();
+    let mut test_bodies = BTreeMap::new();
 
     // Hash crate-level inner attributes (#![...])
     for attr in &file.attrs {
@@ -225,27 +342,111 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
     hash_items(
         &file.items,
         "",
+        false,
         &mut iface_hasher,
         &mut private_bodies,
         &mut private_sigs,
+        &mut test_bodies,
     );
 
     Ok(FileFingerprint {
         interface_hash: iface_hasher.finalize().to_hex().to_string(),
         private_bodies,
         private_sigs,
+        test_bodies,
     })
 }
 
 fn hash_items(
     items: &[Item],
     mod_prefix: &str,
+    in_cfg_test: bool,
     iface_hasher: &mut blake3::Hasher,
     private_bodies: &mut BTreeMap<String, String>,
     private_sigs: &mut BTreeMap<String, String>,
+    test_bodies: &mut BTreeMap<String, String>,
 ) {
     for item in items {
+        if in_cfg_test {
+            match item {
+                Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
+                    let qual_name = if mod_prefix.is_empty() {
+                        item_fn.sig.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", item_fn.sig.ident)
+                    };
+                    iface_hasher.update(b"ISOLATED_TEST:");
+                    for attr in &item_fn.attrs {
+                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                    }
+                    iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b" ");
+                    iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b"\n");
+
+                    let body_h = hash_block(&item_fn.block);
+                    test_bodies.insert(qual_name, body_h);
+                }
+                Item::Mod(item_mod)
+                    if (matches!(item_mod.vis, Visibility::Inherited)
+                        && item_mod.attrs.is_empty()
+                        && item_mod.content.is_some())
+                        || is_cfg_test_mod(item_mod) =>
+                {
+                    iface_hasher.update(b"TEST_MOD:");
+                    for attr in &item_mod.attrs {
+                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                    }
+                    iface_hasher.update(item_mod.ident.to_string().as_bytes());
+                    iface_hasher.update(b"{\n");
+                    let next_prefix = if mod_prefix.is_empty() {
+                        item_mod.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", item_mod.ident)
+                    };
+                    if let Some((_, sub_items)) = &item_mod.content {
+                        hash_items(
+                            sub_items,
+                            &next_prefix,
+                            true,
+                            iface_hasher,
+                            private_bodies,
+                            private_sigs,
+                            test_bodies,
+                        );
+                    }
+                    iface_hasher.update(b"}\n");
+                }
+                other => {
+                    // ALL non-test items inside `#[cfg(test)] mod` (helpers, `use`, `const`,
+                    // `#[should_panic]`/`#[ignore]` tests, etc.) go verbatim into interface_hash.
+                    iface_hasher.update(b"TEST_MOD_ITEM:");
+                    iface_hasher.update(other.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b"\n");
+                }
+            }
+            continue;
+        }
+
         match item {
+            Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
+                let qual_name = if mod_prefix.is_empty() {
+                    item_fn.sig.ident.to_string()
+                } else {
+                    format!("{mod_prefix}::{}", item_fn.sig.ident)
+                };
+                iface_hasher.update(b"ISOLATED_TEST:");
+                for attr in &item_fn.attrs {
+                    iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                }
+                iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
+                iface_hasher.update(b" ");
+                iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
+                iface_hasher.update(b"\n");
+
+                let body_h = hash_block(&item_fn.block);
+                test_bodies.insert(qual_name, body_h);
+            }
             Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
                 let qual_name = if mod_prefix.is_empty() {
                     item_fn.sig.ident.to_string()
@@ -269,12 +470,34 @@ fn hash_items(
                 private_sigs.insert(qual_name, sig_str);
             }
             Item::Mod(item_mod) => {
-                // Only recurse into non-#[cfg(test)] inline private modules if no cfg attrs;
-                // otherwise hash the entire module into interface_hash (fail-closed!).
                 let is_plain_private_inline = matches!(item_mod.vis, Visibility::Inherited)
                     && item_mod.attrs.is_empty()
                     && item_mod.content.is_some();
-                if is_plain_private_inline {
+                if is_cfg_test_mod(item_mod) {
+                    iface_hasher.update(b"CFG_TEST_MOD:");
+                    for attr in &item_mod.attrs {
+                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                    }
+                    iface_hasher.update(item_mod.ident.to_string().as_bytes());
+                    iface_hasher.update(b"{\n");
+                    let next_prefix = if mod_prefix.is_empty() {
+                        item_mod.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", item_mod.ident)
+                    };
+                    if let Some((_, sub_items)) = &item_mod.content {
+                        hash_items(
+                            sub_items,
+                            &next_prefix,
+                            true,
+                            iface_hasher,
+                            private_bodies,
+                            private_sigs,
+                            test_bodies,
+                        );
+                    }
+                    iface_hasher.update(b"}\n");
+                } else if is_plain_private_inline {
                     iface_hasher.update(b"INLINE_MOD:");
                     iface_hasher.update(item_mod.ident.to_string().as_bytes());
                     iface_hasher.update(b"{\n");
@@ -287,9 +510,11 @@ fn hash_items(
                         hash_items(
                             sub_items,
                             &next_prefix,
+                            false,
                             iface_hasher,
                             private_bodies,
                             private_sigs,
+                            test_bodies,
                         );
                     }
                     iface_hasher.update(b"}\n");
@@ -356,7 +581,7 @@ fn hash_items(
     }
 }
 
-/// Compare previous and current fingerprints to decide whether body-only fast path is sound.
+/// Compare previous and current fingerprints to decide whether body-only or test-only fast path is sound.
 pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDecision {
     if prev.interface_hash != curr.interface_hash {
         return GateDecision::Fallback {
@@ -368,11 +593,16 @@ pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDeci
             reason: "set of private functions changed".into(),
         };
     }
-    let mut changed = Vec::new();
+    if prev.test_bodies.len() != curr.test_bodies.len() {
+        return GateDecision::Fallback {
+            reason: "set of test functions changed".into(),
+        };
+    }
+    let mut changed_fns = Vec::new();
     for (name, new_hash) in &curr.private_bodies {
         match prev.private_bodies.get(name) {
             Some(old_hash) if old_hash == new_hash => {}
-            Some(_) => changed.push(name.clone()),
+            Some(_) => changed_fns.push(name.clone()),
             None => {
                 return GateDecision::Fallback {
                     reason: format!("new private function added: {name}"),
@@ -380,12 +610,25 @@ pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDeci
             }
         }
     }
-    if changed.is_empty() {
-        GateDecision::NoChange
-    } else {
-        GateDecision::BodyOnly {
-            changed_fns: changed,
+    let mut changed_tests = Vec::new();
+    for (name, new_hash) in &curr.test_bodies {
+        match prev.test_bodies.get(name) {
+            Some(old_hash) if old_hash == new_hash => {}
+            Some(_) => changed_tests.push(name.clone()),
+            None => {
+                return GateDecision::Fallback {
+                    reason: format!("new test function added: {name}"),
+                };
+            }
         }
+    }
+    match (changed_fns.is_empty(), changed_tests.is_empty()) {
+        (true, true) => GateDecision::NoChange,
+        (false, true) => GateDecision::BodyOnly { changed_fns },
+        (true, false) => GateDecision::TestOnly { changed_tests },
+        (false, false) => GateDecision::Fallback {
+            reason: "both production and test bodies changed".into(),
+        },
     }
 }
 
@@ -550,5 +793,159 @@ pub fn fast_add(x: i64, y: i64) -> i64 {
     fn syntax_error_fails_closed() {
         let bad = BASE_SRC.replace("x + y + 1", "x + y + ");
         assert!(fingerprint_source(&bad).is_err());
+    }
+
+    const TEST_MOD_SRC: &str = r#"
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+#[test]
+fn top_level_test() {
+    assert_eq!(add(1, 2), 3);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper(v: i64) -> i64 {
+        v + 1
+    }
+
+    #[test]
+    fn test_a() {
+        assert_eq!(add(2, 3), 5);
+    }
+
+    #[test]
+    fn test_b() {
+        assert_eq!(helper(4), 5);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_panics() {
+        panic!("boom");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_ignored() {
+        assert_eq!(1, 1);
+    }
+}
+"#;
+
+    #[test]
+    fn cfg_test_body_edit_is_test_only() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace("assert_eq!(add(2, 3), 5);", "assert_eq!(add(2, 4), 6);");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert_eq!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::TestOnly {
+                changed_tests: vec!["tests::test_a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn top_level_test_body_edit_is_test_only() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace("assert_eq!(add(1, 2), 3);", "assert_eq!(add(1, 3), 4);");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert_eq!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::TestOnly {
+                changed_tests: vec!["top_level_test".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn test_helper_edit_triggers_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace("v + 1", "v + 2");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn test_use_import_edit_triggers_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace("use super::*;", "use super::add;");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn should_panic_and_ignore_edits_trigger_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited_panic = TEST_MOD_SRC.replace("panic!(\"boom\");", "panic!(\"bang\");");
+        assert!(matches!(
+            evaluate_gate(&prev, &fingerprint_source(&edited_panic).unwrap()),
+            GateDecision::Fallback { .. }
+        ));
+        let added_should_panic = TEST_MOD_SRC.replace(
+            "#[test]\n    fn test_a()",
+            "#[test]\n    #[should_panic]\n    fn test_a()",
+        );
+        assert!(matches!(
+            evaluate_gate(&prev, &fingerprint_source(&added_should_panic).unwrap()),
+            GateDecision::Fallback { .. }
+        ));
+        let edited_ignore = TEST_MOD_SRC.replace("assert_eq!(1, 1);", "assert_eq!(2, 2);");
+        assert!(matches!(
+            evaluate_gate(&prev, &fingerprint_source(&edited_ignore).unwrap()),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn adding_new_test_triggers_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace(
+            "fn test_b() {\n        assert_eq!(helper(4), 5);\n    }",
+            "fn test_b() {\n        assert_eq!(helper(4), 5);\n    }\n    #[test]\n    fn test_c() { assert_eq!(1, 1); }",
+        );
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn nested_item_in_test_body_triggers_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC.replace(
+            "assert_eq!(add(2, 3), 5);",
+            "static X: i64 = 5; assert_eq!(add(2, 3), X);",
+        );
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn prod_and_test_body_edit_together_triggers_fallback() {
+        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
+        let edited = TEST_MOD_SRC
+            .replace("a + b", "a.wrapping_add(b)")
+            .replace("assert_eq!(add(2, 3), 5);", "assert_eq!(add(2, 4), 6);");
+        let curr = fingerprint_source(&edited).unwrap();
+        assert!(matches!(
+            evaluate_gate(&prev, &curr),
+            GateDecision::Fallback { .. }
+        ));
     }
 }

@@ -10,14 +10,15 @@ All interface-isolation logic lives in [crates/carnage/src/gate.rs](../crates/ca
 mtime + len scan (skips unchanged files in < 1 ms)
  ├─ File deleted, added, or syntax error? ───────────▶ Full cargo fallback
  ├─ interface_hash changed?
- │   (signature, pub / pub(crate) / pub(super) item,
+ │   (signature, visibility change,
  │    impl Trait / RPIT, const fn, async fn, unsafe fn,
  │    generics, where clause, #[inline], #[no_mangle],
  │    macro_rules!, nested impl / pub item) ─────────▶ Full cargo fallback
- └─ Only eligible private fn or inherent method body changed:
+ └─ Only eligible concrete fn or inherent method body changed:
      ├─ Real rustc typeck + mir_borrowck fails? ─────▶ Exact rustc error (exit 1)
      ├─ `carnage check` ─────────────────────────────────▶ Done (0 downstream rmeta touched)
      └─ `carnage test`:
+         ├─ Test baseline unverified / prior failure? ─▶ Full cargo test fallback
          ├─ Cranelift-eligible body ─────────────────▶ JIT + atomic patch + scoped tests
          └─ Unsupported body construct ──────────────▶ Full cargo test fallback
 ```
@@ -43,7 +44,9 @@ Every failure class below is mechanically tested in unit tests (`cargo test --wo
 | Borrow-checker error inside private body | Fails inside `carnage-driver` `mir_borrowck` | Yes |
 | Logic bug inside private body | All 8/8 call-graph-impacted tests fail in hot runner | Yes |
 | Signature edit | Triggers `fallback-full` | Yes |
-| `pub fn` body edit | Triggers `fallback-full` | Yes |
+| Concrete `pub fn` body edit (same signature) | Isolated `BodyOnly` (`gate.rs` + `nemesis_tests.rs`) | Yes |
+| `pub fn` signature / visibility edit | Triggers `fallback-full` | Yes |
+| Fresh daemon / prior failed test on no-change `test` | Forces full `cargo test` (`TestSession`) | Yes |
 | `impl Trait` / RPIT body edit | Triggers `fallback-full` | Yes |
 | `const fn` edit | Triggers `fallback-full` | Yes |
 | Generic `fn` edit | Triggers `fallback-full` | Yes |

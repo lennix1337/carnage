@@ -188,3 +188,256 @@ fn nemesis_init_refuses_symlink_overwrite() {
         assert!(res.is_err(), "init --force must refuse to write through symlink");
     }
 }
+
+/// Nemesis test: fresh daemon, failed test, and full-check fallback must NEVER return ReuseGreen.
+#[test]
+fn nemesis_test_session_prevents_false_green_across_all_transitions() {
+    use crate::daemon::{NoChangeTestAction, TestBaselineState, TestSession};
+
+    // 1. Fresh daemon starts Unverified: cannot skip or hot-patch without a passing baseline.
+    let mut session = TestSession::default();
+    assert_eq!(session.baseline, TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch());
+    assert!(matches!(
+        session.no_change_action(),
+        NoChangeTestAction::FullWorkspace(_)
+    ));
+
+    // 2. Scoped test pass cannot promote Unverified -> Verified.
+    session.record_full_test(true, &["core".into()], &[]);
+    assert_eq!(session.baseline, TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch());
+
+    // 3. Full workspace pass establishes Verified baseline.
+    session.record_full_test(true, &[], &[]);
+    assert_eq!(session.baseline, TestBaselineState::Verified);
+    assert!(session.can_hot_patch());
+    assert_eq!(session.no_change_action(), NoChangeTestAction::ReuseGreen);
+
+    // 4. Hot-patch failure locks out ReuseGreen and tracks failing test until it passes.
+    session.record_hot_patch_test(false, &[], &["core::t_fail".into()]);
+    assert_eq!(session.baseline, TestBaselineState::Failed);
+    assert!(matches!(
+        session.no_change_action(),
+        NoChangeTestAction::FullWorkspace(_)
+    ));
+    assert!(session.can_hot_patch());
+    assert!(session.failed_tests.contains("core::t_fail"));
+
+    // Passing an unrelated test does NOT clear core::t_fail or return Verified.
+    session.record_hot_patch_test(true, &["core::t_other".into()], &[]);
+    assert_eq!(session.baseline, TestBaselineState::Failed);
+    assert!(matches!(
+        session.no_change_action(),
+        NoChangeTestAction::FullWorkspace(_)
+    ));
+
+    // Re-running and passing core::t_fail restores Verified.
+    session.record_hot_patch_test(true, &["core::t_fail".into()], &[]);
+    assert_eq!(session.baseline, TestBaselineState::Verified);
+    assert_eq!(session.no_change_action(), NoChangeTestAction::ReuseGreen);
+
+    // 5. Full check fallback resets Verified -> Unverified so untested signature edits run tests.
+    session.mark_full_check_fallback();
+    assert_eq!(session.baseline, TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch());
+    assert!(matches!(
+        session.no_change_action(),
+        NoChangeTestAction::FullWorkspace(_)
+    ));
+
+    // 6. Compile failure (failed list empty) forbids hot-patch until full workspace passes.
+    session.record_full_test(false, &[], &[]);
+    assert_eq!(session.baseline, TestBaselineState::Failed);
+    assert!(!session.can_hot_patch());
+    assert!(!session.can_test_only());
+
+    // 7. TestOnly and hot-patch BOTH require empty pending_test_crates on Verified baseline.
+    session.record_full_test(true, &[], &[]);
+    assert!(session.can_test_only());
+    assert!(session.can_hot_patch());
+    session.mark_check_crates(&["core".into()]);
+    assert!(!session.can_test_only());
+    assert!(
+        !session.can_hot_patch(),
+        "pending_test_crates must block hot-patch so unchecked crates are never skipped"
+    );
+}
+
+/// Nemesis test: adversarial `#[test]` mutations MUST fail closed to `Fallback` (or parse error).
+#[test]
+fn nemesis_test_only_adversarial_mutations_fail_closed() {
+    let base = r#"
+pub fn val() -> i64 { 42 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn helper() -> i64 { val() }
+    #[test]
+    fn t_one() { assert_eq!(helper(), 42); }
+}
+"#;
+    let base_fp = fingerprint_source(base).unwrap();
+
+    // Concrete test body edit -> TestOnly.
+    let ok_edit = base.replace("assert_eq!(helper(), 42);", "assert_eq!(helper(), 40 + 2);");
+    assert_eq!(
+        evaluate_gate(&base_fp, &fingerprint_source(&ok_edit).unwrap()),
+        GateDecision::TestOnly {
+            changed_tests: vec!["tests::t_one".into()]
+        }
+    );
+
+    // Adversarial mutations -> all MUST fail closed.
+    let adversarial = [
+        base.replace("fn helper() -> i64 { val() }", "fn helper() -> i64 { val() + 0 }"),
+        base.replace("#[test]", "#[test]\n    #[should_panic]"),
+        base.replace("#[test]", "#[test]\n    #[ignore]"),
+        base.replace("fn t_one()", "async fn t_one()"),
+        base.replace("fn t_one()", "fn t_one<T>()"),
+        base.replace("assert_eq!(helper(), 42);", "macro_rules! m { () => {}; } assert_eq!(helper(), 42);"),
+        base.replace("assert_eq!(helper(), 42);", "struct L; impl Default for L { fn default() -> Self { L } } assert_eq!(helper(), 42);"),
+        base.replace("assert_eq!(helper(), 42);", "pub fn leak() {} assert_eq!(helper(), 42);"),
+        base.replace("assert_eq!(helper(), 42);", "static S: i64 = 1; assert_eq!(helper(), 42);"),
+        base.replace("fn t_one() { assert_eq!(helper(), 42); }", "fn t_one() { assert_eq!(helper(), 42); }\n    #[test]\n    fn t_new() {}"),
+        base.replace("fn t_one()", "pub fn t_one()"),
+    ];
+    for (idx, src) in adversarial.iter().enumerate() {
+        let fp = fingerprint_source(src).unwrap();
+        assert!(
+            matches!(evaluate_gate(&base_fp, &fp), GateDecision::Fallback { .. }),
+            "test-only nemesis case #{idx} MUST fail closed"
+        );
+    }
+
+    // Syntax error fails closed at parse time.
+    let broken = base.replace("assert_eq!(helper(), 42);", "assert_eq!(helper(), ");
+    assert!(fingerprint_source(&broken).is_err());
+}
+
+/// End-to-end test: `GateDecision::TestOnly` runs ONLY the edited test (`executed=1 cached=2`),
+/// catches an injected assertion failure, locks out `ReuseGreen`, and skips downstream rdeps on `check`.
+#[test]
+fn e2e_test_only_executes_only_changed_test_and_catches_failure() {
+    use crate::daemon::TestDaemonHarness;
+
+    let ws = std::env::temp_dir().join(format!(
+        "carnage_e2e_test_only_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(ws.join("core_lib/src")).unwrap();
+    fs::create_dir_all(ws.join("app_bin/src")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"app_bin\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin/src/lib.rs"),
+        "pub fn use_core() -> i64 { core_lib::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn app_test() { assert_eq!(super::use_core(), 3); }\n}\n",
+    )
+    .unwrap();
+
+    let core_lib_rs = ws.join("core_lib/src/lib.rs");
+    let initial_src = r#"pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_one() {
+        assert_eq!(add(1, 1), 2);
+    }
+
+    #[test]
+    fn t_two() {
+        assert_eq!(add(2, 2), 4);
+    }
+
+    #[test]
+    fn t_three() {
+        assert_eq!(add(3, 3), 6);
+    }
+}
+"#;
+    fs::write(&core_lib_rs, initial_src).unwrap();
+
+    let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+    // 1. Initial `test` establishes Verified baseline (runs all 4 workspace tests).
+    let base_rep = daemon.test().unwrap();
+    assert!(base_rep.ok, "initial baseline failed: {}", base_rep.stderr);
+    assert_eq!(base_rep.mode, "fallback-full-test");
+    assert_eq!(base_rep.tests_run.len(), 4);
+
+    // 2. Edit ONLY `tests::t_two` body (still passing) -> executed=1 cached=3.
+    let pass_edit = initial_src.replace(
+        "assert_eq!(add(2, 2), 4);",
+        "assert_eq!(add(2, 3), 5); // passing edit",
+    );
+    fs::write(&core_lib_rs, &pass_edit).unwrap();
+
+    let pass_rep = daemon.test().unwrap();
+    assert!(pass_rep.ok, "test-only pass failed: {}", pass_rep.stderr);
+    assert_eq!(pass_rep.mode, "daemon-test-only");
+    assert_eq!(pass_rep.tests_run, vec!["tests::t_two"]);
+    assert_eq!(pass_rep.tests_passed, vec!["tests::t_two"]);
+    assert!(pass_rep.tests_failed.is_empty());
+    assert_eq!(pass_rep.tests_skipped.len(), 3);
+
+    // 3. Inject an assertion failure into ONLY `tests::t_two` -> caught by daemon-test-only!
+    let fail_edit = initial_src.replace(
+        "assert_eq!(add(2, 2), 4);",
+        "assert_eq!(add(2, 2), 999); // injected failure",
+    );
+    fs::write(&core_lib_rs, &fail_edit).unwrap();
+
+    let fail_rep = daemon.test().unwrap();
+    assert!(!fail_rep.ok, "injected assertion failure MUST fail");
+    assert_eq!(fail_rep.mode, "daemon-test-only");
+    assert_eq!(fail_rep.tests_run, vec!["tests::t_two"]);
+    assert_eq!(fail_rep.tests_failed, vec!["tests::t_two"]);
+    assert_eq!(fail_rep.tests_skipped.len(), 3);
+
+    // 4. Re-running `test` with NO edit MUST NOT return ReuseGreen (locked out by failure).
+    let locked_rep = daemon.test().unwrap();
+    assert!(!locked_rep.ok);
+    assert_ne!(locked_rep.mode, "daemon-no-change");
+    assert_eq!(locked_rep.mode, "fallback-full-test");
+
+    // 5. Fix the test -> fails closed to full workspace test since baseline was Failed, restoring Verified.
+    fs::write(&core_lib_rs, initial_src).unwrap();
+    let recovered_rep = daemon.test().unwrap();
+    assert!(recovered_rep.ok, "recovery failed: {}", recovered_rep.stderr);
+    assert_eq!(recovered_rep.mode, "fallback-full-test");
+
+    // 6. TestOnly edit on `check` runs single-crate check and skips downstream rdep `app_bin`.
+    let check_edit = initial_src.replace(
+        "assert_eq!(add(3, 3), 6);",
+        "assert_eq!(add(3, 4), 7); // check edit",
+    );
+    fs::write(&core_lib_rs, &check_edit).unwrap();
+    let check_rep = daemon.check().unwrap();
+    assert!(check_rep.ok, "check test-only failed: {}", check_rep.stderr);
+    assert_eq!(check_rep.mode, "daemon-test-only");
+    assert_eq!(check_rep.edited_crates, vec!["core_lib"]);
+    assert_eq!(check_rep.skipped_rdeps, vec!["app_bin"]);
+
+    let _ = fs::remove_dir_all(&ws);
+}

@@ -15,7 +15,7 @@ macro_rules! define_soa {
 
         #[derive(Debug, Default, Clone, PartialEq, Eq)]
         pub struct $soa {
-            $(pub $field: Vec<$ty>),*
+            $($field: Vec<$ty>),*
         }
 
         impl $soa {
@@ -32,6 +32,13 @@ macro_rules! define_soa {
             pub fn push(&mut self, row: $name) {
                 $(self.$field.push(row.$field);)*
             }
+
+            $(
+                #[inline]
+                pub fn $field(&self) -> &[$ty] {
+                    &self.$field
+                }
+            )*
 
             pub fn len(&self) -> usize {
                 [$(self.$field.len()),*].into_iter().next().unwrap_or(0)
@@ -68,8 +75,8 @@ mod tests {
     fn generated_star_columns_keep_row_order() {
         let rows = [Star { x: 3, y: 8 }, Star { x: 6, y: 1 }];
         let stars = pack(&rows);
-        assert_eq!(stars.x, vec![3, 6]);
-        assert_eq!(stars.y, vec![8, 1]);
+        assert_eq!(stars.x(), &[3, 6]);
+        assert_eq!(stars.y(), &[8, 1]);
         assert_eq!(stars.len(), 2);
     }
 }

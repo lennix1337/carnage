@@ -107,6 +107,10 @@ impl CraneliftCache {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Compile or fetch from memoized cache a private Rust function with supported scalar signature.
     pub fn compile_or_get(
         &mut self,
@@ -229,38 +233,38 @@ impl CraneliftCache {
 
     /// Invoke a compiled 1-arg `fn(i64) -> i64` natively.
     #[cfg(test)]
-    pub unsafe fn call_i64_1(ptr: usize, a: i64) -> i64 {
+    unsafe fn call_i64_1(ptr: usize, a: i64) -> i64 {
         let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         f(a)
     }
 
     /// Invoke a compiled 2-arg `fn(i64, i64) -> i64` natively.
     #[cfg(test)]
-    pub unsafe fn call_i64_2(ptr: usize, a: i64, b: i64) -> i64 {
+    unsafe fn call_i64_2(ptr: usize, a: i64, b: i64) -> i64 {
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         f(a, b)
     }
 
     #[cfg(test)]
-    pub unsafe fn call_i32_2(ptr: usize, a: i32, b: i32) -> i32 {
+    unsafe fn call_i32_2(ptr: usize, a: i32, b: i32) -> i32 {
         let f: extern "C" fn(i32, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
         f(a, b)
     }
 
     #[cfg(test)]
-    pub unsafe fn call_u64_2(ptr: usize, a: u64, b: u64) -> u64 {
+    unsafe fn call_u64_2(ptr: usize, a: u64, b: u64) -> u64 {
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(ptr) };
         f(a, b)
     }
 
     #[cfg(test)]
-    pub unsafe fn call_i64_to_bool(ptr: usize, a: i64) -> bool {
+    unsafe fn call_i64_to_bool(ptr: usize, a: i64) -> bool {
         let f: extern "C" fn(i64) -> bool = unsafe { std::mem::transmute(ptr) };
         f(a)
     }
 
     #[cfg(test)]
-    pub unsafe fn call_bool_i32_2(ptr: usize, flag: bool, a: i32, b: i32) -> i32 {
+    unsafe fn call_bool_i32_2(ptr: usize, flag: bool, a: i32, b: i32) -> i32 {
         let f: extern "C" fn(bool, i32, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
         f(flag, a, b)
     }

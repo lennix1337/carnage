@@ -32,7 +32,7 @@ fn soa_1m_star_pack(bencher: Bencher) {
         .counter(divan::counter::ItemsCount::new(rows.len()))
         .bench_local(|| {
             let soa = derive_soa::pack(black_box(&rows));
-            assert_eq!(soa.x.len(), rows.len());
+            assert_eq!(soa.x().len(), rows.len());
             soa
         });
 }
