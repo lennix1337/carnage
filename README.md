@@ -28,7 +28,7 @@ Spoiler: Rust does none of that.
 
 ## The Waste, and How We Deal With It
 
-When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), each block in the red flame row can be cut safely.
+When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence. Every fast-path edit still runs real `rustc` `typeck` and `mir_borrowck`, and 15 unit tests plus fault injection in [scripts/bench_all.py](scripts/bench_all.py) verify that type errors, borrow errors, logic bugs, and all interface/macro edits fail closed ([docs/soundness.md](docs/soundness.md)).
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
