@@ -85,13 +85,13 @@ Here's how,
 
 Warm 1-line `fn` body edit (p50, Apple M5 Ultra, [full benchmarks & methodology](../../docs/benchmarks.md)):
 
-| Project | Baseline (`cargo`) | Blood (`blood 0.0.24`) | `carnage` | Speedup vs Cargo | Benchmark |
+| Project | Baseline (`cargo`) | Blood 0.0.24 | `carnage` | Speedup | Benchmark |
 |---|---:|---:|---:|---:|---|
-| **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/](../../examples/) |
-| **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](../../fixtures/bench-ws/) |
-| **BurntSushi/ripgrep** (`globset`, 10 crates) | 305.88 ms *(575.94 ms nightly)* | n/a | **12.27 ms** *(nightly)* | **24.9x** *(46.9x nightly)* | [benchmarks/ripgrep/](../../benchmarks/ripgrep/) |
-| **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** *(stable)* | **9.4x** | [benchmarks/clap/](../../benchmarks/clap/) |
-| **ratatui/ratatui** (`ratatui-core`, 45 crates) | 1,195.90 ms | n/a | **177.82 ms** *(stable)* | **6.7x** | [benchmarks/ratatui/](../../benchmarks/ratatui/) |
-| **tokio-rs/tokio** (`tokio`, 503 files) | 605.73 ms *(1,022.99 ms nightly)* | n/a | **188.13 ms** *(nightly)* | **3.2x** *(5.4x nightly)* | [benchmarks/tokio/](../../benchmarks/tokio/) |
+| **incremental** | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** | [examples/](../../examples/) |
+| **bench-ws** *(test)* | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** | [fixtures/bench-ws/](../../fixtures/bench-ws/) |
+| **ripgrep** | 305.88 ms *(575.94 ms nightly)* | n/a | **12.27 ms** *(nightly)* | **24.9x** *(46.9x)* | [benchmarks/ripgrep/](../../benchmarks/ripgrep/) |
+| **clap** | 420.29 ms | n/a | **44.96 ms** | **9.4x** | [benchmarks/clap/](../../benchmarks/clap/) |
+| **ratatui** | 1,195.90 ms | n/a | **177.82 ms** | **6.7x** | [benchmarks/ratatui/](../../benchmarks/ratatui/) |
+| **tokio** | 605.73 ms *(1,022.99 ms nightly)* | n/a | **188.13 ms** *(nightly)* | **3.2x** *(5.4x)* | [benchmarks/tokio/](../../benchmarks/tokio/) |
 
 See all 12 official Blood examples in safe Rust in [examples/](../../examples/) ([3-way results](../../docs/blood-parity.md)).
