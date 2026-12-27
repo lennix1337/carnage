@@ -28,12 +28,21 @@ Spoiler: Rust does none of that.
 
 ## Cutting Each Slice Safely
 
-When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), each block in the red flame row can be cut safely:
+When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), each block in the red flame row can be cut safely.
 
-- **Cargo (`~42 ms` + cascades):** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)); when unchanged, skip Cargo and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).
-- **`expand + resolve` (`~34 ms`):** Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)), keeping `const`, `async`, RPIT, and macros intact.
-- **`.rmeta` (`~24 ms`):** Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)); no downstream metadata changed.
-- **`lints` + coherence (`~14 ms`):** Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.
-- **`incr` disk write (`~12 ms`):** Keep `rustc_driver` resident in RAM and exit before persisting the dep-graph.
+**Cargo (`~42 ms` + cascades)**
+Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)); when unchanged, skip Cargo and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).
+
+**`expand + resolve` (`~34 ms`)**
+Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)), keeping `const`, `async`, RPIT, and macros intact.
+
+**`.rmeta` (`~24 ms`)**
+Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)); no downstream metadata changed.
+
+**`lints` + coherence (`~14 ms`)**
+Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.
+
+**`incr` disk write (`~12 ms`)**
+Keep `rustc_driver` resident in RAM and exit before persisting the dep-graph.
 
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
