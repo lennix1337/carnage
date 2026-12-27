@@ -52,9 +52,24 @@ Profiling a 1-line edit with `rustc -Z time-passes` separates the irreducible sa
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/time-breakdown-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/time-breakdown-light.svg">
-    <img alt="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is irreducible typeck and borrowck of the edited function, while 98.7% (396 ms) is eliminable repeated work" src="docs/time-breakdown-light.svg" width="1060">
+    <img alt="Profiler flame-chart and donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is irreducible typeck and borrowck of the edited function, while 396 ms (98.7%) is eliminable repeated work" src="docs/time-breakdown-light.svg" width="1060">
   </picture>
 </p>
+
+#### `expand_crate` and `resolve_crate` (119 ms + 45 ms)
+`rustc` re-parses, macro-expands, and resolves every `.rs` file in the crate on every invocation. **Safe to cut** for unchanged sibling files whenever `const`, `async`, RPIT, and macro definitions stay intact (stubbing concrete sibling bodies with `{ loop {} }` in RAM).
+
+#### `generate_crate_metadata` (82 ms)
+`rustc` re-encodes `.rmeta` for downstream crates on every run. **Safe to cut** whenever the crate's public interface hash is unchanged (all private, non-opaque body edits).
+
+#### `misc checks, lints` and `coherence_checking` (74 ms + 38 ms)
+`rustc` re-checks privacy, lints, and global trait-impl overlap across untouched items. **Safe to cut** whenever the edit touches only a private body with no nested `impl` or `pub` items.
+
+#### `serialize incr cache` (38 ms)
+`rustc` writes its incremental dependency graph back to disk before exiting. **Safe to cut** in all cases where the compiler stays resident in RAM (`brs-driver` stopping before persistence).
+
+#### Cross-crate cascades and relinking (Cargo + LLVM + `ld_prime`, ~250 to 1,000+ ms)
+Outside that single `rustc` run, Cargo invalidates downstream crates and relinks every test binary. **Safe to cut** whenever `interface_hash` is unchanged (skip downstream crates) and the edited body can be JIT-compiled and patched into a warm test runner.
 
 ---
 
