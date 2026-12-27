@@ -411,6 +411,52 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
     }
 }
 
+fn count_pub_items(items: &[Item]) -> usize {
+    items
+        .iter()
+        .filter(|item| match item {
+            Item::Fn(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Struct(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Enum(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Trait(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Type(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Const(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Static(i) => matches!(i.vis, Visibility::Public(_)),
+            Item::Mod(i) => !is_test_attr(&i.attrs) && matches!(i.vis, Visibility::Public(_)),
+            _ => false,
+        })
+        .count()
+}
+
+fn check_pub_fanout_hotspot(
+    crate_name: &str,
+    root_rel: &str,
+    pub_items: usize,
+    rdeps: usize,
+) -> Option<VelocityHotspot> {
+    const MIN_FANOUT_RDEPS: usize = 3;
+    const MIN_FANOUT_PUB_ITEMS: usize = 20;
+    if rdeps < MIN_FANOUT_RDEPS || pub_items < MIN_FANOUT_PUB_ITEMS {
+        return None;
+    }
+    Some(VelocityHotspot {
+        crate_name: crate_name.to_string(),
+        file: root_rel.to_string(),
+        start_line: 1,
+        end_line: 1,
+        fn_name: format!("<pub-fanout:{pub_items}-items>"),
+        blast_radius: "pub-fanout".to_string(),
+        reason: format!("fat shared crate ({pub_items} pub items, {rdeps} rdeps)"),
+        rdeps,
+        body_lines: pub_items,
+        score: pub_items * rdeps,
+        verify_cmd: format!("carnage check -w . -p {crate_name}"),
+        suggestion: format!(
+            "Split unrelated pub modules out of `{crate_name}` ({pub_items} pub items x {rdeps} rdeps) so pub signature edits do not rebuild all {rdeps} downstream crates"
+        ),
+    })
+}
+
 fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1"])
@@ -477,6 +523,12 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
 
     for (crate_name, info) in &state.crates {
         let rdeps = info.rdeps.len();
+        let mut crate_pub_items: usize = 0;
+        let crate_root_rel = info
+            .rs_files
+            .first()
+            .map(|p| p.strip_prefix(workspace).unwrap_or(p).display().to_string())
+            .unwrap_or_else(|| format!("{crate_name}/src/lib.rs"));
         for file_path in &info.rs_files {
             let Ok(src) = fs::read_to_string(file_path) else {
                 continue;
@@ -498,6 +550,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 continue;
             }
             let skip_sans_io = rel.contains("/bin/") || rel.ends_with("/main.rs");
+            crate_pub_items += count_pub_items(&parsed.items);
 
             let mut visitor = AstAuditVisitor {
                 crate_name,
@@ -534,6 +587,11 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     suggestion: suggestion.to_string(),
                 });
             }
+        }
+        if let Some(fanout) =
+            check_pub_fanout_hotspot(crate_name, &crate_root_rel, crate_pub_items, rdeps)
+        {
+            velocity_hotspots.push(fanout);
         }
     }
 
@@ -874,5 +932,26 @@ mod tests {
         let clean = audit_build_config(&tmp);
         let _ = fs::remove_dir_all(&tmp);
         assert!(clean.is_empty(), "expected 0 gaps, got: {clean:?}");
+    }
+
+    #[test]
+    fn pub_fanout_hotspot_flags_fat_shared_crate_and_clears_after_split() {
+        let fat = check_pub_fanout_hotspot(
+            "starlift-common",
+            "crates/starlift-common/src/lib.rs",
+            40,
+            12,
+        );
+        let h = fat.expect("fat shared crate must be flagged");
+        assert_eq!(h.blast_radius, "pub-fanout");
+        assert_eq!(h.score, 480);
+
+        assert!(
+            check_pub_fanout_hotspot("starlift-time", "crates/starlift-time/src/lib.rs", 8, 12)
+                .is_none()
+        );
+        assert!(
+            check_pub_fanout_hotspot("leaf-crate", "crates/leaf/src/lib.rs", 50, 1).is_none()
+        );
     }
 }
