@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 280" width="1060" height="280" role="img" aria-label="Profiler flame-chart comparison on the same 0 to 401 ms scale: Blood 0.0.24 check takes 22.96 ms while single-crate rustc on 503-file tokio takes 401.3 ms, of which only 5.3 ms (1.3%) is required typeck and borrowck">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+      .ruler { font-size: 10.5px; font-weight: 500; }
+      .row-title { font-size: 13px; font-weight: 700; }
+      .flame-lbl { font-size: 11.5px; font-weight: 600; }
+      .leg-lbl { font-size: 12px; font-weight: 600; }
+      .leg-val { font-size: 11.5px; font-weight: 500; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1059" height="279" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <text x="32" y="30" class="sans eyebrow" fill="#8b949e">1-LINE PRIVATE BODY EDIT · SHARED 0–401 MS TIMELINE</text>
+
+  <line x1="32" y1="44" x2="1028" y2="44" stroke="#30363d" stroke-width="1"/>
+  <text x="32" y="57" class="mono ruler" fill="#6e7681">0 ms</text>
+  <text x="280" y="57" text-anchor="middle" class="mono ruler" fill="#6e7681">100 ms</text>
+  <text x="528" y="57" text-anchor="middle" class="mono ruler" fill="#6e7681">200 ms</text>
+  <text x="777" y="57" text-anchor="middle" class="mono ruler" fill="#6e7681">300 ms</text>
+  <text x="1028" y="57" text-anchor="end" class="mono ruler" fill="#6e7681">401 ms</text>
+
+  <!-- ROW 1: BLOOD -->
+  <text x="32" y="80" class="sans row-title" fill="#56d364">Blood 0.0.24 (22.96 ms)</text>
+  <rect x="32" y="88" width="13" height="30" rx="3" fill="#6e7681"/>
+  <rect x="46" y="88" width="43" height="30" rx="4" fill="#3fb950"/>
+  <rect x="92" y="88" width="936" height="30" rx="4" fill="#161b22" stroke="#30363d" stroke-dasharray="5 4"/>
+  <text x="106" y="107" class="mono ruler" fill="#56d364">5.3 ms spawn + 17.7 ms query-v2 body check (0 ms untouched files, 0 ms unused metadata)</text>
+
+  <!-- ROW 2: RUSTC -->
+  <text x="32" y="146" class="sans row-title" fill="#e6edf3">rustc on 503-file tokio (401.3 ms)</text>
+  <rect x="32" y="154" width="294" height="32" rx="4" fill="#1f6feb"/>
+  <text x="42" y="174" class="mono flame-lbl" fill="#ffffff">expand_crate 119ms</text>
+
+  <rect x="328" y="154" width="111" height="32" rx="4" fill="#da3633"/>
+  <text x="336" y="174" class="mono flame-lbl" fill="#ffffff">resolve 45ms</text>
+
+  <rect x="441" y="154" width="93" height="32" rx="4" fill="#23869b"/>
+  <text x="449" y="174" class="mono flame-lbl" fill="#ffffff">coher. 38ms</text>
+
+  <rect x="536" y="154" width="13" height="32" rx="3" fill="#3fb950"/>
+
+  <rect x="551" y="154" width="183" height="32" rx="4" fill="#8957e5"/>
+  <text x="560" y="174" class="mono flame-lbl" fill="#ffffff">misc + lints 74ms</text>
+
+  <rect x="736" y="154" width="202" height="32" rx="4" fill="#9e6a03"/>
+  <text x="746" y="174" class="mono flame-lbl" fill="#ffffff">metadata (.rmeta) 82ms</text>
+
+  <rect x="940" y="154" width="88" height="32" rx="4" fill="#484f58"/>
+  <text x="947" y="174" class="mono flame-lbl" fill="#ffffff">incr 38ms</text>
+
+  <line x1="542" y1="186" x2="542" y2="203" stroke="#3fb950" stroke-width="1.8"/>
+  <text x="550" y="206" class="mono ruler" fill="#56d364">5.3 ms REQUIRED typeck + mir_borrowck (1.3% of 401 ms)</text>
+
+  <line x1="32" y1="224" x2="1028" y2="224" stroke="#30363d" stroke-width="1"/>
+  <rect x="32" y="240" width="12" height="12" rx="3" fill="#3fb950"/>
+  <text x="50" y="250" class="sans leg-lbl" fill="#56d364">Required body check</text>
+  <text x="190" y="250" class="sans leg-val" fill="#8b949e">(5.3 ms rustc / 17.7 ms Blood)</text>
+
+  <rect x="410" y="240" width="12" height="12" rx="3" fill="#58a6ff"/>
+  <text x="428" y="250" class="sans leg-lbl" fill="#e6edf3">Eliminable repeated work in rustc</text>
+  <text x="648" y="250" class="sans leg-val" fill="#8b949e">(396 ms = 98.7%, plus Cargo cross-crate cascades)</text>
+</svg>

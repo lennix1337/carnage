@@ -20,15 +20,7 @@
 
 ## Why Blood Feels Instant
 
-When you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`):
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/blood-breakdown-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/blood-breakdown-light.svg">
-    <img alt="Profiler flame-chart and donut chart of blood 0.0.24 check on a 1-line private body edit: 22.96 ms total (5.3 ms spawn, 17.7 ms query-v2 single-body check)" src="docs/blood-breakdown-light.svg" width="1060">
-  </picture>
-</p>
+When you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`). Even editing a `pub fn` body with an unchanged signature stays fast in Blood (**30.05 ms** check, **221.97 ms** test).
 
 ---
 
@@ -36,9 +28,9 @@ When you change one line inside a private function, its signature, callers, and 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/time-breakdown-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/time-breakdown-light.svg">
-    <img alt="Profiler flame-chart and donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is required typeck and borrowck of the edited function, while 396 ms (98.7%) is eliminable repeated work" src="docs/time-breakdown-light.svg" width="1060">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/blood-vs-rust-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/blood-vs-rust-light.svg">
+    <img alt="Profiler flame-chart comparison on the same 0 to 401 ms scale: Blood 0.0.24 check takes 22.96 ms while single-crate rustc on 503-file tokio takes 401.3 ms, of which only 5.3 ms (1.3%) is required typeck and borrowck" src="docs/blood-vs-rust-light.svg" width="1060">
   </picture>
 </p>
 
@@ -142,8 +134,9 @@ cargo run --release --bin blood_bench
 
 ## Tomorrow
 
-Three steps close the remaining gap to the **5.3 ms** floor on arbitrary Rust:
+Four steps close the remaining gap to the **5.3 ms** floor on arbitrary Rust:
 
+- **Non-opaque `pub fn` body edits.** Today `brs` conservatively falls back on `pub fn` edits, while Blood checks a `pub fn` body edit in **30.05 ms**. In Rust, a non-generic, non-`#[inline]`, non-`const`, non-`async`, non-RPIT `pub fn` also hides its body from `.rmeta` and can be safely isolated the same way.
 - **MIR to `cg_clif` hot-patching.** Cranelift lowering currently handles `(i64, ...) -> i64` bodies and falls back to `cargo test` for richer signatures. Feeding `tcx.optimized_mir(def_id)` straight into `rustc_codegen_cranelift` generalizes atomic hot-patching to any concrete Rust type.
 - **`DefId`-exact call graphs.** Replacing AST name edges in [callgraph.rs](crates/brs/src/callgraph.rs) with resolved `tcx` `DefId` edges handles trait objects and function pointers without conservative over-selection.
 - **Persistent in-memory HIR in `rustc`.** Even with sibling body stubbing, `brs-driver` still re-parses and re-expands unchanged signatures on 503-file `tokio` (~183 ms). Keeping expanded HIR resident across edits in `rustc` pushes monolithic crates from **188 ms** toward their **5.3 ms** safety floor.
