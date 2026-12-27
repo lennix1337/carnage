@@ -1,5 +1,21 @@
 # Scenario 1: Warm `check` for a Function-Body-Only Edit
 
+On a **warm `check`** where you change one line inside a function body (`fn` body edit), its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms** private, **30.05 ms** `pub fn`), and its test runner executes only reachable tests (**202–222 ms**, `executed=8 cached=3`).
+
+Spoiler: Cargo does none of that.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../docs/blood-vs-rust-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../../docs/blood-vs-rust-light.svg">
+    <img alt="1-line body change, from Blood's own examples: carnage takes 15.4 ms, Blood 0.0.24 takes 28.5 ms, and Rust 1.101.0 cargo check takes 127.8 ms" src="../../docs/blood-vs-rust-light.svg" width="1060">
+  </picture>
+</p>
+
+[Runnable examples](../../examples/) · [Rust benchmark](../../examples/src/bin/bench.rs)
+
+---
+
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence.
 
 This looked doable in Rust, so we built **[brs](../../crates/brs/)**. It did not just work: it beat Blood too.
