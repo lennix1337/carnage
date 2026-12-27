@@ -27,6 +27,11 @@ Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes —
 | **[ratatui](benchmarks/ratatui/)** | 1,195.90 ms | **177.82 ms** | **6.7x** *(85%)* |
 | **[tokio](benchmarks/tokio/)** | 605.73 ms | **188.13 ms** | **3.2x** *(69%)* |
 
+**Tips for maximum speed** (from these workspaces):
+- **Split monolithic crates:** `ripgrep`'s small `globset` crate checks in **12.27 ms**, while `tokio`'s 503-file monolith spends ~183 ms parsing signatures before `typeck` even starts.
+- **Keep hot logic in concrete functions:** Extract frequently edited logic out of generic, `#[inline]`, `const`, `async`, or `impl Trait` functions into concrete `*_inner` helpers so edits stay on the fast path.
+- **Install nightly `carnage-driver`:** Drops warm `check` from ~45 ms (stable) to **12–15 ms** (resident RAM, zero `.rmeta` writes).
+
 ## Try It
 
 Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it will figure it out for you, or run it directly:

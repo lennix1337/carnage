@@ -702,9 +702,19 @@ fn transform_crate_lib(
     let mut out = String::new();
 
     for attr in &file.attrs {
-        out.push_str(&attr.to_token_stream().to_string());
+        // Strip `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` in the shadow AST ONLY
+        // (never the real crate) so injected atomic trampoline `transmute`s compile.
+        let attr_str = attr.to_token_stream().to_string();
+        if attr_str.contains("unsafe_code")
+            && (attr_str.contains("forbid") || attr_str.contains("deny"))
+        {
+            continue;
+        }
+        out.push_str(&attr_str);
         out.push('\n');
     }
+
+    let mut test_mod_idx = 0usize;
 
     for item in &file.items {
         match item {
@@ -760,10 +770,12 @@ fn transform_crate_lib(
                 out.push('\n');
             }
             Item::Mod(item_mod) if is_cfg_test_mod(item_mod) => {
-                // Expose #[cfg(test)] mod tests as pub mod __brs_tests with pub fn test_*
+                // Expose each #[cfg(test)] mod as a uniquely named pub mod __brs_tests_<idx>
                 let mod_name = item_mod.ident.to_string();
+                let brs_mod = format!("__brs_tests_{test_mod_idx}");
+                test_mod_idx += 1;
                 if let Some((_, sub_items)) = &item_mod.content {
-                    out.push_str("pub mod __brs_tests {\n");
+                    out.push_str(&format!("pub mod {brs_mod} {{\n"));
                     for sub in sub_items {
                         if let Item::Fn(tf) = sub {
                             let is_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
@@ -772,7 +784,7 @@ fn transform_crate_lib(
                                 let qual_test = format!("{crate_name}::{mod_name}::{tname}");
                                 registered_tests.insert(qual_test.clone());
                                 test_arms.push(format!(
-                                    "            \"{qual_test}\" => {{ {lib_name}::__brs_tests::{tname}(); }}"
+                                    "            \"{qual_test}\" => {{ {lib_name}::{brs_mod}::{tname}(); }}"
                                 ));
                                 let sig_str = tf.sig.to_token_stream().to_string();
                                 let blk_str = tf.block.to_token_stream().to_string();
@@ -1082,5 +1094,42 @@ cyclic_parent = { path = "../cyclic_parent" }
         assert!(patchable.contains("label::check_target_name"));
         assert!(out.contains("let __brs_f: fn(& str) -> Result < () , String >"));
         assert!(out.contains("Ordering::Acquire"));
+    }
+
+    #[test]
+    fn transform_strips_forbid_unsafe_and_dedups_multiple_cfg_test_mods() {
+        let src = r#"
+#![forbid(unsafe_code)]
+pub fn add(a: i64, b: i64) -> i64 { a + b }
+#[cfg(test)]
+mod tests_a {
+    #[test]
+    fn t1() {}
+}
+#[cfg(test)]
+mod tests_b {
+    #[test]
+    fn t2() {}
+}
+"#;
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "label",
+            "label",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert!(!out.contains("forbid"));
+        assert!(out.contains("pub mod __brs_tests_0"));
+        assert!(out.contains("pub mod __brs_tests_1"));
+        assert!(tests.contains("label::tests_a::t1"));
+        assert!(tests.contains("label::tests_b::t2"));
     }
 }
