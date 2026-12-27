@@ -33,7 +33,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
-**Why it is safe:** Downstream crates never read concrete bodies during `check`, `brs` never touches `target/` (so `cargo build` always sees the edit), and any interface, generic, `#[inline]`, `const`, `async`, or macro edit falls back to full `cargo`.  
+**Why it is safe:** Downstream crates never read concrete bodies during `check`, the fast check never touches `target/` (so `cargo build` always sees the edit), and any interface, generic, `#[inline]`, `const`, `async`, or macro edit falls back to full `cargo`.  
 **Impact:** Runs in **0.36 ms** instead of **~42 ms** + downstream cascades (**99%** reduction).
 
 *Prior art: [Bazel Turbine](https://github.com/google/turbine) (java-only), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI).*
@@ -73,8 +73,8 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
 
 ### How the Final Binary Still Gets Your Edit
-**`cargo build` / `cargo run`:** `brs check` writes only to `.brs/scratch/` and never touches Cargo's `target/`. Because `target/` still sees the modified `.rs` file as newer than its compiled artifacts, the next `cargo build` or `cargo run` always recompiles and links the new body into the final binary.  
-**`brs test`:** Instead of relinking, `brs test` JIT-compiles the edited body with Cranelift (**0.41 ms**), atomically swaps its function-pointer slot in the resident test runner (**1.3 us**), and runs only impacted tests so consumers execute the new body immediately.
+**Build and run:** The fast check writes only to an isolated scratch directory and never touches Cargo's `target/`. Because `target/` still sees the modified `.rs` file as newer than its compiled artifacts, the next `cargo build` or `cargo run` always recompiles and links the new body into the final binary.  
+**Tests:** Instead of relinking, the test loop JIT-compiles the edited body with Cranelift (**0.41 ms**), atomically swaps its function-pointer slot in a resident test runner (**1.3 us**), and runs only impacted tests so consumers execute the new body immediately.
 
 ---
 
