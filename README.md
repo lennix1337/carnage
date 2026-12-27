@@ -35,7 +35,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
 **Result:** Costs **0.36 ms**, eliminates nearly **100%** of Cargo and cross-crate cascade overhead.
 
-*Prior art: [Bazel Turbine](https://github.com/google/turbine), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI).*
+*Prior art: [Bazel Turbine](https://github.com/google/turbine) (java-only), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI).*
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
