@@ -25,6 +25,50 @@ pub struct HotRunner {
 
 unsafe impl Send for HotRunner {}
 
+/// Strip `[[example]]`, `[[bench]]`, `[[bin]]`, and `[[test]]` sections from a shadow
+/// member's `Cargo.toml` and disable Cargo's auto-discovery of non-lib targets so the
+/// shadow workspace only builds library targets for `__brs_harness`.
+fn sanitize_member_manifest(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 128);
+    let mut skip_section = false;
+    let mut injected_auto = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            skip_section = matches!(
+                trimmed,
+                "[[example]]" | "[[bench]]" | "[[bin]]" | "[[test]]"
+            );
+            if !skip_section {
+                out.push_str(line);
+                out.push('\n');
+                if trimmed == "[package]" && !injected_auto {
+                    out.push_str("autobins = false\n");
+                    out.push_str("autoexamples = false\n");
+                    out.push_str("autotests = false\n");
+                    out.push_str("autobenches = false\n");
+                    injected_auto = true;
+                }
+            }
+            continue;
+        }
+        if skip_section {
+            continue;
+        }
+        // Avoid duplicate keys if the original manifest already set auto* flags.
+        if trimmed.starts_with("autobins")
+            || trimmed.starts_with("autoexamples")
+            || trimmed.starts_with("autotests")
+            || trimmed.starts_with("autobenches")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Extract `[workspace.package]`, `[workspace.dependencies]`, and `[patch.*]` sections
 /// from the real root `Cargo.toml`, rewriting relative `path = "..."` entries to absolute paths.
 fn extract_root_workspace_sections(root: &Path) -> String {
@@ -95,11 +139,13 @@ impl HotRunner {
             let dst_src_dir = dst_crate_dir.join("src");
             fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create shadow src: {e}"))?;
 
-            // Copy Cargo.toml
+            // Copy & sanitize Cargo.toml (strip [[example]]/[[bench]]/[[bin]]/[[test]] targets)
             let src_toml = cinfo.manifest_dir.join("Cargo.toml");
             let dst_toml = dst_crate_dir.join("Cargo.toml");
-            fs::copy(&src_toml, &dst_toml)
-                .map_err(|e| format!("copy {}: {e}", src_toml.display()))?;
+            let raw_toml = fs::read_to_string(&src_toml)
+                .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
+            fs::write(&dst_toml, sanitize_member_manifest(&raw_toml))
+                .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
 
             // Copy & instrument src/lib.rs (and any sibling .rs files)
             let lib_src = fs::read_to_string(&cinfo.src_root)
@@ -436,4 +482,46 @@ pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn,
         }
     }
     Err(format!("fn {target_fn_name} not found in {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_member_manifest_strips_non_lib_targets() {
+        let raw = r#"[package]
+name = "exec"
+version = "0.1.0"
+edition = "2021"
+
+[[example]]
+name = "digests"
+path = "examples/digests.rs"
+
+[[bench]]
+name = "perf"
+
+[[bin]]
+name = "exec-cli"
+
+[[test]]
+name = "integration"
+
+[dependencies]
+label = { path = "../label" }
+"#;
+        let out = sanitize_member_manifest(raw);
+        assert!(out.contains("autobins = false"));
+        assert!(out.contains("autoexamples = false"));
+        assert!(out.contains("autotests = false"));
+        assert!(out.contains("autobenches = false"));
+        assert!(!out.contains("[[example]]"));
+        assert!(!out.contains("digests"));
+        assert!(!out.contains("[[bench]]"));
+        assert!(!out.contains("[[bin]]"));
+        assert!(!out.contains("[[test]]"));
+        assert!(out.contains("[dependencies]"));
+        assert!(out.contains("label = { path = \"../label\" }"));
+    }
 }

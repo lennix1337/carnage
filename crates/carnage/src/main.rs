@@ -42,13 +42,13 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn daemon: {e}"))?;
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..600 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
         if daemon::send_request(ws_dir, &DaemonRequest::Status).is_ok() {
             return Ok(());
         }
     }
-    Err("daemon did not become ready within 2s".to_string())
+    Err("daemon did not become ready within 60s".to_string())
 }
 
 fn main() -> ExitCode {
