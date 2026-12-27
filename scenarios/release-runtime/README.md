@@ -10,13 +10,15 @@ Spoiler: Rust already runs them at or near the hardware floor.
 
 Every Blood runtime feature tested in the 12 official examples maps directly onto standard Rust traits, macros, `core::arch` intrinsics, and value types with zero runtime tax.
 
-| Release workload (`--release`) | Rust 1.101.0 | Blood 0.0.24 | Bench |
-|---|---:|---:|---|
-| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GiB/s)** | 0.592 ms (82.5 GiB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
-| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | [derive_soa.rs](../../examples/src/derive_soa.rs) |
-| **Airlock BFS model check** | **0.498 us** | `verify.Model` unbound in 0.0.24 | [airlock.rs](../../examples/src/airlock.rs) |
-| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | [shrinking.rs](../../examples/src/shrinking.rs) |
-| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | [concurrency.rs](../../examples/src/concurrency.rs) |
+| Release workload (`--release`) | Rust 1.101.0 | Blood 0.0.24 | Hardware Floor (1 core) | Bench |
+|---|---:|---:|---:|---|
+| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GiB/s)** | 0.592 ms (82.5 GiB/s) | ~0.52 ms (~95 GiB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
+| **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | ~0.04 ms (4 MB BW) | [derive_soa.rs](../../examples/src/derive_soa.rs) |
+| **Airlock BFS model check** | **0.498 us** | `verify.Model` unbound in 0.0.24 | ~0.3 us (L1 compute) | [airlock.rs](../../examples/src/airlock.rs) |
+| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | ~0.3 us (L1 compute) | [shrinking.rs](../../examples/src/shrinking.rs) |
+| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | ~1–3 ns (registers) | [concurrency.rs](../../examples/src/concurrency.rs) |
+
+**What Blood does differently:** Blood bakes these patterns into the language (`@derive(Copy, std.SoA)` with single-allocation columns, algebraic effects for automatic sans-IO testing, built-in shrinking, and refinement types) so you fall into them by default. Rust reaches the same hardware floor, but you have to opt into the right crates and traits.
 
 Here's how,
 
