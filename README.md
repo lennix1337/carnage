@@ -6,7 +6,7 @@
 
 ---
 
-Blood caches work at the definition level, so small edits only check and test what changed. Cargo and `rustc` still repeat workspace, crate, and metadata work around the real typecheck and borrowcheck.
+Blood feels instant because it isolates work per definition, while Rust still pays crate-wide costs for small edits. This repo measures each part of that gap and brings those speedups back into Rust without giving up Rust's safety or ecosystem.
 
 ### Compile & Edit Loop
 
