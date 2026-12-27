@@ -29,8 +29,13 @@ fn print_usage() {
 }
 
 fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
-    if daemon::send_request(ws_dir, &DaemonRequest::Status).is_ok() {
-        return Ok(());
+    if let Ok(DaemonResponse::Status(st)) = daemon::send_request(ws_dir, &DaemonRequest::Status) {
+        if st.binary_id == daemon::current_binary_id() {
+            return Ok(());
+        }
+        // Stale daemon binary detected after upgrade: shut it down and restart cleanly.
+        let _ = daemon::send_request(ws_dir, &DaemonRequest::Shutdown);
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let _child = Command::new(exe)

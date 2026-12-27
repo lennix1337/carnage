@@ -61,6 +61,27 @@ pub struct DaemonStatus {
     pub rss_mb: f64,
     pub crates: usize,
     pub tracked_files: usize,
+    #[serde(default)]
+    pub binary_id: String,
+}
+
+/// Lightweight identity of the current `carnage` binary (`<len>:<mtime_secs>`) used by
+/// `ensure_daemon` to auto-restart stale daemons after `cargo install`.
+#[allow(clippy::disallowed_types)]
+pub fn current_binary_id() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return String::new();
+    };
+    let Ok(meta) = fs::metadata(exe) else {
+        return String::new();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{}:{mtime}", meta.len())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -877,6 +898,7 @@ impl ResidentWorker {
             rss_mb: current_rss_mb(),
             crates: self.state.crates.len(),
             tracked_files: self.state.fingerprints.len(),
+            binary_id: current_binary_id(),
         }
     }
 }
