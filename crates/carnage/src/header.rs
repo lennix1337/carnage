@@ -22,7 +22,41 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
         strip_item_bodies(item, &stub_block);
     }
 
+    // Collect identifiers referenced in any remaining (unstripped) item bodies/signatures
+    // so we can safely drop unreferenced private `fn` helpers (multiplying RBE early-cutoff
+    // hit rate on commits that add or refactor private helpers without touching `pub` APIs).
+    let kept_tokens: String = file
+        .items
+        .iter()
+        .filter(|item| !is_droppable_private_fn(item))
+        .map(|item| item.to_token_stream().to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    file.items.retain(|item| {
+        if let Item::Fn(f) = item
+            && is_droppable_private_fn(item)
+        {
+            let name = f.sig.ident.to_string();
+            return kept_tokens.contains(&name);
+        }
+        true
+    });
+
     Some(file.to_token_stream().to_string())
+}
+
+fn is_droppable_private_fn(item: &Item) -> bool {
+    if let Item::Fn(f) = item {
+        matches!(f.vis, syn::Visibility::Inherited)
+            && check_fn_isolation_eligibility(f).is_ok()
+            && !f.attrs.iter().any(|a| {
+                a.path().is_ident("no_mangle")
+                    || a.path().is_ident("export_name")
+                    || a.path().is_ident("test")
+            })
+    } else {
+        false
+    }
 }
 
 fn is_cfg_test_item(item: &Item) -> bool {
@@ -390,10 +424,10 @@ mod tests {
         .unwrap();
         let h1 = emit(&rmeta_v1);
 
-        // v2: 10-line body edit + comments + brand new #[cfg(test)] module (signatures unchanged)
+        // v2: 10-line body edit + comments + brand new private helper fn + #[cfg(test)] module
         fs::write(
             &lib_rs,
-            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 {\n        // multi-line body change\n        let tmp = self.0.wrapping_add(x);\n        let tmp2 = tmp.wrapping_mul(3);\n        tmp2 ^ 0xdeadbeef\n    }\n}\npub fn add(a: i64, b: i64) -> i64 {\n    let s = a.saturating_add(b);\n    s.saturating_add(42)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_add() { assert_eq!(add(1, 2), 3); }\n}\n",
+            "pub struct Counter(u64);\nimpl Counter {\n    pub fn next(&self, x: u64) -> u64 {\n        // multi-line body change\n        let tmp = self.0.wrapping_add(x);\n        helper(tmp)\n    }\n}\nfn helper(v: u64) -> u64 { v.wrapping_mul(3) ^ 0xdeadbeef }\npub fn add(a: i64, b: i64) -> i64 {\n    let s = a.saturating_add(b);\n    s.saturating_add(42)\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_add() { assert_eq!(add(1, 2), 3); }\n}\n",
         )
         .unwrap();
         let h2 = emit(&rmeta_v2);
