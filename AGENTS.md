@@ -23,7 +23,7 @@ carnage stop   -w <ws>          # stop resident worker
 
 ## Verify This Repo
 ```bash
-cargo test --workspace                                      # 50 unit tests
+cargo test --workspace                                      # 55 unit tests
 cargo run --release --bin bench -- all                      # check + test + fault injection
 cargo bench -p blood-examples --bench release_runtime       # SIMD + SoA divan benches
 cargo bench -p blood-examples --bench deterministic_testing # test-VM parity divan benches
