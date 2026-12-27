@@ -4,7 +4,7 @@
   Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast, and what could be brought back to Rust proper without losing what makes Rust good. <strong>This project is that exploration.</strong>
 </p>
 
-Blood feels instant because it isolates work per definition, while Rust still pays crate-wide costs for small edits. This repo measures each part of that gap and brings those speedups back into Rust without giving up Rust's safety or ecosystem.
+Blood feels instant because it isolates work per definition, while Rust still pays crate-wide costs for small edits. This repo aims to bring those speedups back into Rust without giving up Rust's safety or ecosystem, by measuring each part of that gap.
 
 ## Compile & Edit Loop
 
