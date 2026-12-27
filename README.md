@@ -4,11 +4,9 @@
   Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast, and what could be brought back to Rust proper without losing what makes Rust good. <strong>This project is that exploration.</strong>
 </p>
 
----
-
 Blood feels instant because it isolates work per definition, while Rust still pays crate-wide costs for small edits. This repo measures each part of that gap and brings those speedups back into Rust without giving up Rust's safety or ecosystem.
 
-### Compile & Edit Loop
+## Compile & Edit Loop
 
 - **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)**
 - **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)**
@@ -17,7 +15,7 @@ Blood feels instant because it isolates work per definition, while Rust still pa
 - **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)**
 - **[Cold builds from a clean target directory](scenarios/cold-builds/)**
 
-### Runtime & Ecosystem
+## Runtime & Ecosystem
 
 - **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)**
 - **[Why bring Blood's speed into Rust instead of switching](scenarios/maturity-and-ecosystem/)**
