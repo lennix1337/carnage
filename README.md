@@ -33,6 +33,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
+**Why it is safe:** Downstream crates never read concrete bodies during `check`, `brs` never touches `target/` (so `cargo build` always sees the edit), and any interface, generic, `#[inline]`, `const`, `async`, or macro edit falls back to full `cargo`.  
 **Impact:** Runs in **0.36 ms** instead of **~42 ms** + downstream cascades (**99%** reduction).
 
 *Prior art: [Bazel Turbine](https://github.com/google/turbine) (java-only), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI).*
@@ -40,6 +41,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
 **Fix:** Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
+**Why it is safe:** `{ loop {} }` has the never type (`!`), which unifies with every return type, so stubbing unchanged concrete sibling bodies preserves every signature visible to the edited function.  
 **Impact:** Stubs unchanged sibling bodies in **< 0.1 ms**, cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
 
 *Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (Salsa), [Blood](https://blood-lang.org/) (`query-v2`), and [Zig](https://ziglang.org/) (not drop-in: `rustc` parses and macro-expands the whole crate before query caching).*
@@ -47,6 +49,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### `.rmeta` (`~24 ms`)
 **Waste:** Re-encodes crate metadata for downstream crates even though no interface changed.  
 **Fix:** Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)).  
+**Why it is safe:** Concrete non-inline function bodies are never encoded into `.rmeta`, so the existing `.rmeta` on disk remains valid for every downstream crate.  
 **Impact:** Costs **0 ms** instead of **~24 ms** (**100%** reduction).
 
 *Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: `rustc` writes `.rmeta` unconditionally on `cargo check`, with no flag to skip unchanged interfaces).*
@@ -54,6 +57,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### `lints` + coherence (`~14 ms`)
 **Waste:** Re-runs privacy checks, lints, and global trait-impl coherence across untouched items.  
 **Fix:** Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.  
+**Why it is safe:** A concrete function body cannot add or change trait impls, visibility, or item signatures, so global coherence and untouched items cannot break.  
 **Impact:** Checks only the edited body (**0.8–5.3 ms**), cutting **100%** of untouched-item lints and coherence.
 
 *Prior art: [rustc incremental](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html) (drop-in, caches per-`LocalDefId` queries, still runs crate-level lint and coherence passes) and [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: skips borrowck and full coherence).*
@@ -61,6 +65,7 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### `incr` disk write (`~12 ms`)
 **Waste:** Serializes the incremental dependency graph to disk on every exit.  
 **Fix:** Keep `rustc_driver` resident in RAM and stop before persistence.  
+**Why it is safe:** Skipping persistence only omits the on-disk incremental snapshot for this check while still running real `rustc` `typeck` and `mir_borrowck` on the edited body.  
 **Impact:** Writes **0 KB/edit** instead of **~12 ms** disk serialization (**100%** reduction, at **~15–32 MB** RSS).
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
