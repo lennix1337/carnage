@@ -2,24 +2,43 @@ mod callgraph;
 mod check;
 mod cranelift_cache;
 mod daemon;
+mod driver_client;
 mod gate;
 mod hot_runner;
 mod workspace;
 
 use std::env;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use daemon::{DaemonRequest, DaemonResponse};
+
+fn print_usage() {
+    eprintln!("brs — sub-second body-only Rust check and test loop");
+    eprintln!();
+    eprintln!("Usage: brs <command> [--workspace <dir>] [--json]");
+    eprintln!();
+    eprintln!("Commands:");
+    eprintln!("  check    Check edited private bodies (uses warm daemon or standalone gate)");
+    eprintln!("  test     Run hot-patched Cranelift + call-graph-scoped tests via daemon");
+    eprintln!("  daemon   Start the resident worker for a workspace");
+    eprintln!("  status   Show daemon and workspace cache status");
+    eprintln!("  stop     Shut down the resident worker");
+    eprintln!("  doctor   Check rustc, brs-driver, and workspace readiness");
+}
 
 fn main() -> ExitCode {
     if let Some(code) = check::maybe_run_rustc_wrapper() {
         return code;
     }
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: brs <check|test|daemon|status|stop> [--workspace <dir>] [--json]");
-        return ExitCode::from(2);
+    if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
+        print_usage();
+        return if args.len() < 2 {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let cmd = args[1].as_str();
@@ -42,6 +61,10 @@ fn main() -> ExitCode {
                 json_out = true;
                 i += 1;
             }
+            "-h" | "--help" => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
             other => {
                 eprintln!("unknown arg: {other}");
                 return ExitCode::from(2);
@@ -50,6 +73,32 @@ fn main() -> ExitCode {
     }
 
     match cmd {
+        "doctor" => {
+            let rustc_ver = Command::new("rustc")
+                .arg("--version")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|_| "missing".into());
+            let driver_bin = driver_client::locate_driver_binary()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not installed (optional nightly fast-path)".into());
+            let daemon_up = daemon::send_request(&ws_dir, &DaemonRequest::Status).is_ok();
+            if json_out {
+                let info = serde_json::json!({
+                    "rustc": rustc_ver,
+                    "brs_driver": driver_bin,
+                    "daemon_running": daemon_up,
+                    "workspace": ws_dir,
+                });
+                println!("{}", serde_json::to_string(&info).unwrap());
+            } else {
+                println!("rustc:          {rustc_ver}");
+                println!("brs-driver:     {driver_bin}");
+                println!("daemon_running: {daemon_up}");
+                println!("workspace:      {}", ws_dir.display());
+            }
+            ExitCode::SUCCESS
+        }
         "daemon" => match daemon::serve(&ws_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -74,7 +123,6 @@ fn main() -> ExitCode {
             }
         },
         "check" => {
-            // Prefer warm resident daemon if running; fall back to T1 standalone check.
             let report_res = match daemon::send_request(&ws_dir, &DaemonRequest::Check) {
                 Ok(DaemonResponse::Check(rep)) => Ok(rep),
                 Ok(DaemonResponse::Error(e)) => Err(e),
@@ -161,7 +209,7 @@ fn main() -> ExitCode {
                     println!("{}", serde_json::to_string(&st).unwrap());
                 } else {
                     println!(
-                        "brs daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} rss={:.2} MB",
+                        "brs daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
                         st.pid,
                         st.uptime_secs,
                         st.edits_handled,
@@ -169,6 +217,7 @@ fn main() -> ExitCode {
                         st.clif_cache_hits,
                         st.clif_cache_misses,
                         st.hot_runner_ready,
+                        st.driver_ready,
                         st.rss_mb
                     );
                 }
@@ -191,6 +240,7 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!("unknown command: {other}");
+            print_usage();
             ExitCode::from(2)
         }
     }

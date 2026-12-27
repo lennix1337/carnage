@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::callgraph::CallGraph;
 use crate::check::{CheckReport, run_cargo_check_with_capture, run_direct_rustc_check};
 use crate::cranelift_cache::CraneliftCache;
+use crate::driver_client::DriverClient;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::hot_runner::{HotRunner, find_item_fn_in_file};
 use crate::workspace::WorkspaceState;
@@ -54,6 +55,7 @@ pub struct DaemonStatus {
     pub clif_cache_hits: u64,
     pub clif_cache_misses: u64,
     pub hot_runner_ready: bool,
+    pub driver_ready: bool,
     pub rss_mb: f64,
     pub crates: usize,
     pub tracked_files: usize,
@@ -130,13 +132,15 @@ struct ResidentWorker {
     callgraph: CallGraph,
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
+    driver: Option<DriverClient>,
     edits_handled: u64,
 }
 
 impl ResidentWorker {
     fn new(workspace_dir: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-        fs::create_dir_all(root.join(".brs")).map_err(|e| format!("create .brs: {e}"))?;
+        let scratch_dir = root.join(".brs").join("scratch");
+        fs::create_dir_all(&scratch_dir).map_err(|e| format!("create .brs: {e}"))?;
 
         // Ensure baseline workspace is compiled once with RUSTC_WORKSPACE_WRAPPER capture
         let (ok, stderr) = run_cargo_check_with_capture(&root)?;
@@ -150,6 +154,7 @@ impl ResidentWorker {
         let callgraph = CallGraph::build(&state);
         let clif = CraneliftCache::new()?;
         let hot_runner = HotRunner::build_and_load(&state).ok();
+        let driver = DriverClient::spawn(&scratch_dir);
 
         Ok(Self {
             root,
@@ -159,6 +164,7 @@ impl ResidentWorker {
             callgraph,
             clif,
             hot_runner,
+            driver,
             edits_handled: 0,
         })
     }
@@ -302,21 +308,43 @@ impl ResidentWorker {
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
 
         let mut skipped_rdeps = Vec::new();
+        let mut used_driver = false;
         for cname in &edited_crates {
             let cinfo = self
                 .state
                 .crates
                 .get(cname)
+                .cloned()
                 .ok_or_else(|| format!("unknown crate {cname}"))?;
             for rdep in self.state.transitive_rdeps(cname) {
                 if !edited_crates.contains(&rdep) && !skipped_rdeps.contains(&rdep) {
                     skipped_rdeps.push(rdep);
                 }
             }
-            let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+            let crate_fns: Vec<String> = changed_fn_details
+                .iter()
+                .filter_map(|(q, _, _)| q.strip_prefix(&format!("{cname}::")).map(str::to_string))
+                .collect();
+            let crate_files: Vec<PathBuf> = updated_fps
+                .iter()
+                .filter(|(_, c, _)| c == cname)
+                .map(|(p, _, _)| p.clone())
+                .collect();
+
+            let (ok, stderr) = self.check_single_crate(
+                &cinfo,
+                &scratch_dir,
+                &crate_fns,
+                &crate_files,
+                &mut used_driver,
+            )?;
             if !ok {
                 return Ok(CheckReport {
-                    mode: "daemon-body-only-error".into(),
+                    mode: if used_driver {
+                        "daemon-driver-error".into()
+                    } else {
+                        "daemon-body-only-error".into()
+                    },
                     elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                     gate_ms,
                     rustc_ms: rustc_t0.elapsed().as_secs_f64() * 1000.0,
@@ -340,7 +368,11 @@ impl ResidentWorker {
         self.edits_handled += 1;
 
         Ok(CheckReport {
-            mode: "daemon-body-only".into(),
+            mode: if used_driver {
+                "daemon-driver-targeted".into()
+            } else {
+                "daemon-body-only".into()
+            },
             elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
             gate_ms,
             rustc_ms,
@@ -562,6 +594,37 @@ impl ResidentWorker {
         })
     }
 
+    fn check_single_crate(
+        &mut self,
+        cinfo: &crate::workspace::CrateInfo,
+        scratch_dir: &Path,
+        target_fns: &[String],
+        edited_files: &[PathBuf],
+        used_driver: &mut bool,
+    ) -> Result<(bool, String), String> {
+        if let (Some(drv), Some(cap)) = (
+            self.driver.as_mut(),
+            self.state.rustc_invocations.get(&cinfo.lib_name),
+        ) {
+            if DriverClient::is_compatible(cap) && !target_fns.is_empty() {
+                if let Ok((resp, stderr)) =
+                    drv.check_targeted(cap, &cinfo.lib_name, scratch_dir, target_fns, edited_files)
+                {
+                    if resp.targeted {
+                        *used_driver = true;
+                        let err_msg = if !resp.ok && stderr.is_empty() {
+                            resp.error.unwrap_or_else(|| "brs-driver reported error".into())
+                        } else {
+                            stderr
+                        };
+                        return Ok((resp.ok, err_msg));
+                    }
+                }
+            }
+        }
+        run_direct_rustc_check(&self.state, cinfo, scratch_dir)
+    }
+
     fn status(&self) -> DaemonStatus {
         DaemonStatus {
             pid: std::process::id(),
@@ -571,6 +634,7 @@ impl ResidentWorker {
             clif_cache_hits: self.clif.hits,
             clif_cache_misses: self.clif.misses,
             hot_runner_ready: self.hot_runner.is_some(),
+            driver_ready: self.driver.is_some(),
             rss_mb: current_rss_mb(),
             crates: self.state.crates.len(),
             tracked_files: self.state.fingerprints.len(),

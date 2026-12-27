@@ -5,10 +5,13 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_span;
 
-use std::collections::BTreeMap;
+mod stub;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -16,7 +19,10 @@ use std::time::Instant;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::source_map::FileLoader;
 use serde::{Deserialize, Serialize};
+
+use stub::StubCache;
 
 #[derive(Debug, Deserialize)]
 struct DriverRequest {
@@ -25,6 +31,16 @@ struct DriverRequest {
     env: BTreeMap<String, String>,
     cwd: PathBuf,
     target_fns: Vec<String>,
+    /// Files currently edited (must be read verbatim from disk, never stubbed).
+    #[serde(default)]
+    edited_files: Vec<PathBuf>,
+    /// Enable RAM-cached sibling body stubbing (default true when edited_files is non-empty).
+    #[serde(default = "default_true")]
+    stub_siblings: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize)]
@@ -34,11 +50,44 @@ struct DriverResponse {
     typeck_borrowck_ms: f64,
     checked_defs: usize,
     targeted: bool,
+    stubbed: bool,
     error: Option<String>,
+}
+
+struct StubbingFileLoader {
+    edited_files: BTreeSet<PathBuf>,
+    cache: StubCache,
+}
+
+impl FileLoader for StubbingFileLoader {
+    fn file_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<String> {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.edited_files.contains(&canon)
+            || path.extension().and_then(|s| s.to_str()) != Some("rs")
+        {
+            return fs::read_to_string(path);
+        }
+        self.cache.get_or_stub(&canon)
+    }
+
+    fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
+        let bytes = fs::read(path)?;
+        Ok(Arc::from(bytes))
+    }
+
+    fn current_directory(&self) -> io::Result<PathBuf> {
+        env::current_dir()
+    }
 }
 
 struct BodyOnlyCallbacks {
     target_fns: Vec<String>,
+    edited_files: BTreeSet<PathBuf>,
+    stub_cache: Option<StubCache>,
     checked_defs: Arc<AtomicUsize>,
     targeted: Arc<AtomicBool>,
     had_errors: Arc<AtomicBool>,
@@ -46,6 +95,15 @@ struct BodyOnlyCallbacks {
 }
 
 impl Callbacks for BodyOnlyCallbacks {
+    fn config(&mut self, config: &mut interface::Config) {
+        if let Some(cache) = self.stub_cache.take() {
+            config.file_loader = Some(Box::new(StubbingFileLoader {
+                edited_files: self.edited_files.clone(),
+                cache,
+            }));
+        }
+    }
+
     fn after_expansion<'tcx>(
         &mut self,
         _compiler: &interface::Compiler,
@@ -71,7 +129,6 @@ impl Callbacks for BodyOnlyCallbacks {
         }
 
         if matched.is_empty() {
-            // Fail closed: run full analysis if we couldn't locate the target function(s).
             return Compilation::Continue;
         }
 
@@ -89,8 +146,6 @@ impl Callbacks for BodyOnlyCallbacks {
             self.had_errors.store(true, Ordering::Relaxed);
         }
 
-        // Stop immediately: skip coherence, all other items' typeck/borrowck,
-        // lints, generate_crate_metadata, and incremental cache persistence!
         Compilation::Stop
     }
 
@@ -102,24 +157,17 @@ impl Callbacks for BodyOnlyCallbacks {
         if tcx.dcx().has_errors().is_some() {
             self.had_errors.store(true, Ordering::Relaxed);
         }
-        // Even in fallback full-analysis mode, skip generate_crate_metadata & codegen!
         Compilation::Stop
     }
 }
 
-fn run_one(req: DriverRequest) -> DriverResponse {
+fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let total_t0 = Instant::now();
     let checked_defs = Arc::new(AtomicUsize::new(0));
     let targeted = Arc::new(AtomicBool::new(false));
     let had_errors = Arc::new(AtomicBool::new(false));
     let typeck_us = Arc::new(AtomicUsize::new(0));
 
-    let checked_defs_c = Arc::clone(&checked_defs);
-    let targeted_c = Arc::clone(&targeted);
-    let had_errors_c = Arc::clone(&had_errors);
-    let typeck_us_c = Arc::clone(&typeck_us);
-
-    // Apply cwd and env for this crate invocation
     if let Err(e) = env::set_current_dir(&req.cwd) {
         return DriverResponse {
             ok: false,
@@ -127,6 +175,7 @@ fn run_one(req: DriverRequest) -> DriverResponse {
             typeck_borrowck_ms: 0.0,
             checked_defs: 0,
             targeted: false,
+            stubbed: false,
             error: Some(format!("set_current_dir: {e}")),
         };
     }
@@ -136,17 +185,33 @@ fn run_one(req: DriverRequest) -> DriverResponse {
         }
     }
 
+    let edited_files: BTreeSet<PathBuf> = req
+        .edited_files
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let use_stubbing = req.stub_siblings && !edited_files.is_empty();
+
+    let checked_defs_c = Arc::clone(&checked_defs);
+    let targeted_c = Arc::clone(&targeted);
+    let had_errors_c = Arc::clone(&had_errors);
+    let typeck_us_c = Arc::clone(&typeck_us);
     let args = req.args;
     let target_fns = req.target_fns;
+    let stub_cache = if use_stubbing {
+        Some(cache.clone())
+    } else {
+        None
+    };
 
-    // Run rustc_driver on a fresh 16 MB stack thread so TLS session globals are clean
-    // while librustc_driver.dylib stays permanently loaded in this resident process.
     let handle = std::thread::Builder::new()
         .name("brs-rustc".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let mut callbacks = BodyOnlyCallbacks {
                 target_fns,
+                edited_files,
+                stub_cache,
                 checked_defs: checked_defs_c,
                 targeted: targeted_c,
                 had_errors: had_errors_c,
@@ -167,6 +232,7 @@ fn run_one(req: DriverRequest) -> DriverResponse {
                 typeck_borrowck_ms: 0.0,
                 checked_defs: 0,
                 targeted: false,
+                stubbed: use_stubbing,
                 error: Some(format!("spawn thread: {e}")),
             };
         }
@@ -184,11 +250,13 @@ fn run_one(req: DriverRequest) -> DriverResponse {
         typeck_borrowck_ms: (typeck_us.load(Ordering::Relaxed) as f64) / 1000.0,
         checked_defs: checked_defs.load(Ordering::Relaxed),
         targeted: targeted.load(Ordering::Relaxed),
+        stubbed: use_stubbing,
         error,
     }
 }
 
 fn main() {
+    let stub_cache = StubCache::default();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -203,13 +271,14 @@ fn main() {
             break;
         }
         let resp = match serde_json::from_str::<DriverRequest>(trimmed) {
-            Ok(req) => run_one(req),
+            Ok(req) => run_one(req, &stub_cache),
             Err(e) => DriverResponse {
                 ok: false,
                 elapsed_ms: 0.0,
                 typeck_borrowck_ms: 0.0,
                 checked_defs: 0,
                 targeted: false,
+                stubbed: false,
                 error: Some(format!("invalid json request: {e}")),
             },
         };
