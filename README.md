@@ -33,31 +33,36 @@ When a concrete `fn` body changes without changing its signature (not generic, `
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
-**Result:** Costs **0.36 ms**, eliminates nearly **100%** of Cargo and cross-crate cascade overhead.  
+**Result:** Costs **0.36 ms**, eliminates nearly **100%** of Cargo and cross-crate cascade overhead.
+
 *Prior art: [Bazel Turbine](https://github.com/google/turbine), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI). [Cargo pipelining](https://doc.rust-lang.org/cargo/reference/timings.html) (drop-in, still cascades downstream rebuilds on body edits).*
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
 **Fix:** Cache unchanged sibling files in RAM with concrete bodies stubbed as `{ loop {} }` ([stub.rs](crates/brs-driver/src/stub.rs)).  
-**Result:** Costs **< 0.1 ms** on warm hits, cuts untouched-body parsing.  
+**Result:** Costs **< 0.1 ms** on warm hits, cuts untouched-body parsing.
+
 *Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (Salsa), [Blood](https://blood-lang.org/) (`query-v2`), and [Zig](https://ziglang.org/) (not drop-in: `rustc` parses and macro-expands the whole crate before query caching).*
 
 ### `.rmeta` (`~24 ms`)
 **Waste:** Re-encodes crate metadata for downstream crates even though no interface changed.  
 **Fix:** Stop `rustc_driver` right after checking the edited function ([brs-driver](crates/brs-driver/src/main.rs)).  
-**Result:** Costs **0 ms**, eliminates **100%** of `.rmeta` encoding.  
+**Result:** Costs **0 ms**, eliminates **100%** of `.rmeta` encoding.
+
 *Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: `rustc` writes `.rmeta` unconditionally on `cargo check`, with no flag to skip unchanged interfaces).*
 
 ### `lints` + coherence (`~14 ms`)
 **Waste:** Re-runs privacy checks, lints, and global trait-impl coherence across untouched items.  
 **Fix:** Run `tcx.typeck(def_id)` and `tcx.mir_borrowck(def_id)` on only the edited `LocalDefId`.  
-**Result:** Checks only the edited body, eliminates untouched-item analysis.  
+**Result:** Checks only the edited body, eliminates untouched-item analysis.
+
 *Prior art: [rustc incremental](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html) (drop-in, caches per-`LocalDefId` queries, still runs crate-level lint and coherence passes) and [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: skips borrowck and full coherence).*
 
 ### `incr` disk write (`~12 ms`)
 **Waste:** Serializes the incremental dependency graph to disk on every exit.  
 **Fix:** Keep `rustc_driver` resident in RAM and stop before persistence.  
-**Result:** Costs **~15–32 MB** RSS, eliminates **100%** of incremental cache disk writes (**0 KB/edit**).  
+**Result:** Costs **~15–32 MB** RSS, eliminates **100%** of incremental cache disk writes (**0 KB/edit**).
+
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 
 Any edit outside a concrete function body falls back to full `cargo` ([docs/soundness.md](docs/soundness.md)).
