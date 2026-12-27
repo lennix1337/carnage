@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 280" width="760" height="280" role="img" aria-label="Donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is actual typeck and borrowck of the edited body, while 98.7% is repeated work around it">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+      .center-num { font-size: 26px; font-weight: 700; }
+      .center-sub { font-size: 11.5px; font-weight: 500; }
+      .lbl { font-size: 13px; font-weight: 500; }
+      .lbl-bold { font-size: 13px; font-weight: 700; }
+      .val { font-size: 12.5px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="759" height="279" rx="12" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Donut chart centered at (150, 148), r=86, C=540.35 -->
+  <g transform="translate(150,148) rotate(-90)">
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#3fb950" stroke-width="34" stroke-dasharray="7.1 533.3" stroke-dashoffset="0"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#58a6ff" stroke-width="34" stroke-dasharray="160.2 380.2" stroke-dashoffset="-7.1"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#d29922" stroke-width="34" stroke-dasharray="110.4 430.0" stroke-dashoffset="-167.3"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#a371f7" stroke-width="34" stroke-dasharray="99.6 440.8" stroke-dashoffset="-277.7"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#f85149" stroke-width="34" stroke-dasharray="60.6 479.8" stroke-dashoffset="-377.3"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#39c5cf" stroke-width="34" stroke-dasharray="51.2 489.2" stroke-dashoffset="-437.9"/>
+    <circle r="86" cx="0" cy="0" fill="none" stroke="#6e7681" stroke-width="34" stroke-dasharray="51.2 489.2" stroke-dashoffset="-489.1"/>
+  </g>
+
+  <text x="150" y="143" text-anchor="middle" class="sans center-num" fill="#56d364">1.3%</text>
+  <text x="150" y="162" text-anchor="middle" class="sans center-sub" fill="#8b949e">edited body</text>
+  <text x="150" y="177" text-anchor="middle" class="mono center-sub" fill="#8b949e">5.3 / 401 ms</text>
+
+  <!-- Legend -->
+  <text x="296" y="38" class="sans eyebrow" fill="#8b949e">RUSTC -Z TIME-PASSES · 1-LINE EDIT IN 503-FILE TOKIO</text>
+
+  <rect x="296" y="56" width="12" height="12" rx="3" fill="#3fb950"/>
+  <text x="318" y="67" class="sans lbl-bold" fill="#56d364">Edited body typeck + mir_borrowck</text>
+  <text x="726" y="67" text-anchor="end" class="mono val" fill="#56d364">5.3 ms (1.3%)</text>
+
+  <rect x="296" y="86" width="12" height="12" rx="3" fill="#58a6ff"/>
+  <text x="318" y="97" class="sans lbl" fill="#e6edf3">expand_crate (re-parse all 503 files)</text>
+  <text x="726" y="97" text-anchor="end" class="mono val" fill="#8b949e">119 ms (29.7%)</text>
+
+  <rect x="296" y="116" width="12" height="12" rx="3" fill="#d29922"/>
+  <text x="318" y="127" class="sans lbl" fill="#e6edf3">generate_crate_metadata (unused .rmeta)</text>
+  <text x="726" y="127" text-anchor="end" class="mono val" fill="#8b949e">82 ms (20.4%)</text>
+
+  <rect x="296" y="146" width="12" height="12" rx="3" fill="#a371f7"/>
+  <text x="318" y="157" class="sans lbl" fill="#e6edf3">misc checks, privacy, lints</text>
+  <text x="726" y="157" text-anchor="end" class="mono val" fill="#8b949e">74 ms (18.4%)</text>
+
+  <rect x="296" y="176" width="12" height="12" rx="3" fill="#f85149"/>
+  <text x="318" y="187" class="sans lbl" fill="#e6edf3">resolve_crate</text>
+  <text x="726" y="187" text-anchor="end" class="mono val" fill="#8b949e">45 ms (11.2%)</text>
+
+  <rect x="296" y="206" width="12" height="12" rx="3" fill="#39c5cf"/>
+  <text x="318" y="217" class="sans lbl" fill="#e6edf3">coherence_checking</text>
+  <text x="726" y="217" text-anchor="end" class="mono val" fill="#8b949e">38 ms (9.5%)</text>
+
+  <rect x="296" y="236" width="12" height="12" rx="3" fill="#6e7681"/>
+  <text x="318" y="247" class="sans lbl" fill="#e6edf3">serialize dep-graph &amp; incremental cache</text>
+  <text x="726" y="247" text-anchor="end" class="mono val" fill="#8b949e">38 ms (9.5%)</text>
+</svg>
