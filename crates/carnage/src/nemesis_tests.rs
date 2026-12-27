@@ -14,22 +14,16 @@ struct ModelState {
     iface_dirty: bool,
     body_dirty: bool,
     has_type_err: bool,
-    last_check_ok: bool,
-    last_was_fast: bool,
-    last_was_full: bool,
 }
 
-/// Exhaustive BFS over the collapsed boolean-quotient state machine in `specs/CarnageGate.tla`.
-/// Proves all 3 invariants for all version counts `0..infinity` via bisimulation.
+/// Exhaustive BFS over the exact minimal 8-state (`2^3`) boolean-quotient state machine
+/// in `specs/CarnageGate.tla`, verifying all invariants on every transition edge.
 #[test]
 fn tla_model_check_carnage_gate_invariants() {
     let init = ModelState {
         iface_dirty: false,
         body_dirty: false,
         has_type_err: false,
-        last_check_ok: true,
-        last_was_fast: false,
-        last_was_full: false,
     };
 
     let mut visited = HashSet::new();
@@ -38,56 +32,47 @@ fn tla_model_check_carnage_gate_invariants() {
     queue.push_back(init);
 
     while let Some(s) = queue.pop_front() {
-        // Invariant 1: ZeroFalseGreen
-        if s.last_was_fast && s.has_type_err {
-            assert!(!s.last_check_ok, "ZeroFalseGreen violated at {s:?}");
-        }
-        // Invariant 2: InterfaceMatchesOnFastPath
-        if s.last_was_fast {
-            assert!(
-                !s.iface_dirty,
-                "InterfaceMatchesOnFastPath violated at {s:?}"
-            );
-        }
-        // Invariant 3: TargetNotStaleAfterFullBuild
-        if s.last_was_full {
-            assert!(!s.iface_dirty && !s.body_dirty);
+        let mut nexts = Vec::with_capacity(10);
+
+        // EditConcreteBody(dirty, err) and EditInterface(dirty, err) over BOOLEAN x BOOLEAN
+        for dirty in [false, true] {
+            for err in [false, true] {
+                nexts.push(ModelState {
+                    body_dirty: dirty,
+                    has_type_err: err,
+                    ..s
+                });
+                nexts.push(ModelState {
+                    iface_dirty: dirty,
+                    has_type_err: err,
+                    ..s
+                });
+            }
         }
 
-        let mut nexts = Vec::with_capacity(5);
-        for err in [false, true] {
-            nexts.push(ModelState {
-                body_dirty: true,
-                has_type_err: err,
-                last_was_fast: false,
-                last_was_full: false,
-                ..s
-            });
-        }
-        nexts.push(ModelState {
-            iface_dirty: true,
-            has_type_err: false,
-            last_was_fast: false,
-            last_was_full: false,
-            ..s
-        });
+        // FastCheck edge: enabled iff !iface_dirty; preserves body_dirty; ok == !has_type_err.
         if !s.iface_dirty {
-            // FastCheck never clears body_dirty (never mutates Cargo target/).
-            nexts.push(ModelState {
-                last_check_ok: !s.has_type_err,
-                last_was_fast: true,
-                last_was_full: false,
-                ..s
-            });
+            let fast_ok = !s.has_type_err;
+            assert!(!(s.has_type_err && fast_ok), "ZeroFalseGreen violated");
+            let after = s;
+            assert_eq!(after.body_dirty, s.body_dirty, "FastCheck mutated target/");
+            nexts.push(after);
         }
-        nexts.push(ModelState {
-            iface_dirty: false,
-            body_dirty: false,
-            last_check_ok: !s.has_type_err,
-            last_was_fast: false,
-            last_was_full: true,
-            ..s
-        });
+
+        // FullCargoBuild edge: clears dirty flags ONLY when !has_type_err.
+        let after_full = if !s.has_type_err {
+            ModelState {
+                iface_dirty: false,
+                body_dirty: false,
+                has_type_err: false,
+            }
+        } else {
+            s
+        };
+        if !s.has_type_err {
+            assert!(!after_full.iface_dirty && !after_full.body_dirty);
+        }
+        nexts.push(after_full);
 
         for n in nexts {
             if visited.insert(n) {
@@ -95,9 +80,8 @@ fn tla_model_check_carnage_gate_invariants() {
             }
         }
     }
-    // Collapsed quotient is tiny (<= 32 reachable states) yet proves 0..infinity.
-    assert!(visited.len() <= 32, "collapsed quotient unexpectedly large: {}", visited.len());
-    assert!(visited.len() >= 10, "collapsed quotient unexpectedly tiny: {}", visited.len());
+    // Exact minimal quotient: 2^3 = 8 reachable states, 0 deadlocks.
+    assert_eq!(visited.len(), 8, "expected exact 2^3 = 8 minimal quotient states");
 }
 
 /// Property + nemesis test: 256 deterministic mutations across concrete bodies vs

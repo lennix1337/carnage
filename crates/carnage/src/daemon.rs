@@ -134,6 +134,9 @@ struct ResidentWorker {
     hot_runner: Option<HotRunner>,
     driver: Option<DriverClient>,
     edits_handled: u64,
+    /// Set when `handle_check` advances stamps/fingerprints without running/patching tests.
+    /// Prevents a subsequent `carnage test` from returning a false-green `daemon-no-change`.
+    pending_test_edits: bool,
 }
 
 impl ResidentWorker {
@@ -166,6 +169,7 @@ impl ResidentWorker {
             hot_runner,
             driver,
             edits_handled: 0,
+            pending_test_edits: false,
         })
     }
 
@@ -366,6 +370,7 @@ impl ResidentWorker {
             self.state.fingerprints.insert(p, fp);
         }
         self.edits_handled += 1;
+        self.pending_test_edits = true;
 
         Ok(CheckReport {
             mode: if used_driver {
@@ -396,6 +401,14 @@ impl ResidentWorker {
         }
 
         if edited_crates.is_empty() {
+            if self.pending_test_edits {
+                self.pending_test_edits = false;
+                return self.full_cargo_test(
+                    "untested check edits pending".into(),
+                    total_t0,
+                    gate_ms,
+                );
+            }
             return Ok(TestReport {
                 mode: "daemon-no-change".into(),
                 elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
@@ -522,6 +535,7 @@ impl ResidentWorker {
                     self.state.fingerprints.insert(p, fp);
                 }
                 self.edits_handled += 1;
+        self.pending_test_edits = true;
 
                 return Ok(TestReport {
                     mode: "daemon-hot-patch".into(),
