@@ -30,7 +30,12 @@ Spoiler: Rust does none of that.
 
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence.
 
-This looked doable in Rust, so we built **[brs](crates/brs/)**. It did not just work: it beat Blood too (**15.4 ms** vs **28.5 ms** on warm checks, **48 ms** vs **202 ms** on warm tests).
+This looked doable in Rust, so we built **[brs](crates/brs/)**. It did not just work: it beat Blood too.
+
+| Warm 1-line `fn` body edit | Rust 1.101.0 (`cargo`) | Blood 0.0.24 | `brs` | Runnable example |
+|---|---:|---:|---:|---|
+| **Check** (`incremental`) | 127.82 ms | 28.52 ms | **15.37 ms** | [bench_3way.py](scripts/bench_3way.py) |
+| **Test** (6-crate, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench_all.py](scripts/bench_all.py) |
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
