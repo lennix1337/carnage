@@ -265,6 +265,10 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
         }
 
+        // Symlink non-member top-level workspace directories (e.g. `third_party/`) so
+        // `include_dir!("$CARGO_MANIFEST_DIR/../../third_party/...")` and similar macros resolve.
+        symlink_root_assets(&state.root, &shadow_root);
+
         // Build the hot-runner cdylib, passing `--cfg test` ONLY to workspace member crates via
         // `RUSTC_WORKSPACE_WRAPPER` (never global `RUSTFLAGS`, so crates.io deps like `hashbrown`
         // are completely unaffected while workspace `#[cfg(test)]` struct fields/impls compile).
@@ -525,6 +529,38 @@ pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn,
     Err(format!("fn {target_fn_name} not found in {}", path.display()))
 }
 
+/// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
+/// workspace root so `include_dir!("$CARGO_MANIFEST_DIR/../../...")` resolves cleanly.
+fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
+    let Ok(entries) = fs::read_dir(ws_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            "target" | ".git" | ".brs" | "local" | "Cargo.toml" | "Cargo.lock"
+        ) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let dst = shadow_root.join(&name);
+        if dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +653,38 @@ pub struct Waits {
     #[cfg(test)]
     pub lane_locks: usize,
 }
+/// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
+/// workspace root so `include_dir!("$CARGO_MANIFEST_DIR/../../...")` resolves cleanly.
+fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
+    let Ok(entries) = fs::read_dir(ws_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            "target" | ".git" | ".brs" | "local" | "Cargo.toml" | "Cargo.lock"
+        ) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let dst = shadow_root.join(&name);
+        if dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +711,37 @@ mod tests {
         .unwrap();
         assert!(out.contains("lane_locks"));
         assert!(tests.contains("engine::tests::reads_cfg_test_field"));
+    }
+
+    #[test]
+    fn symlink_root_assets_links_third_party_and_skips_excluded() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_symlink_assets_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let shadow = base.join("shadow");
+        fs::create_dir_all(ws.join("third_party/builtins_bzl")).unwrap();
+        fs::write(ws.join("third_party/builtins_bzl/a.bzl"), "# bzl").unwrap();
+        for excluded in ["target", ".git", ".brs", "local"] {
+            fs::create_dir_all(ws.join(excluded)).unwrap();
+        }
+        fs::create_dir_all(ws.join("crates")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(ws.join("Cargo.lock"), "").unwrap();
+
+        fs::create_dir_all(shadow.join("crates")).unwrap();
+        fs::write(shadow.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+        symlink_root_assets(&ws, &shadow);
+
+        assert!(shadow.join("third_party/builtins_bzl/a.bzl").exists());
+        assert!(!shadow.join("target").exists());
+        assert!(!shadow.join(".git").exists());
+        assert!(!shadow.join(".brs").exists());
+        assert!(!shadow.join("local").exists());
+        assert!(!shadow.join("Cargo.lock").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
