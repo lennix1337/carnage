@@ -81,6 +81,12 @@ fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
     }
 }
 
+fn has_parent_relative_ref(src: &str) -> bool {
+    src.contains("\"../")
+        || src.contains("\"..\\")
+        || src.contains("r#\"../")
+}
+
 fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     let entries = fs::read_dir(src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))?;
     for entry in entries.flatten() {
@@ -92,6 +98,9 @@ fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if has_parent_relative_ref(&raw) {
+                return Err(format!("parent-relative path in {}", path.display()));
+            }
             let out = strip_concrete_bodies(&raw).unwrap_or(raw);
             fs::write(&dst, out).map_err(|e| format!("write {}: {e}", dst.display()))?;
         } else {
@@ -99,6 +108,35 @@ fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` only when `rustc_args` requests `--emit=metadata` and does NOT emit `link`
+/// (or `obj`/`asm`/`llvm-bc`/`llvm-ir`), ensuring full codegen/link actions never get stripped bodies.
+fn is_metadata_only_emit(rustc_args: &[String]) -> bool {
+    let mut has_metadata = false;
+    let mut i = 0;
+    while i < rustc_args.len() {
+        let val = if let Some(v) = rustc_args[i].strip_prefix("--emit=") {
+            Some(v)
+        } else if rustc_args[i] == "--emit" {
+            i += 1;
+            rustc_args.get(i).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(emit_list) = val {
+            for kind in emit_list.split(',') {
+                let kind = kind.split('=').next().unwrap_or(kind).trim();
+                match kind {
+                    "metadata" => has_metadata = true,
+                    "link" | "obj" | "asm" | "llvm-bc" | "llvm-ir" | "mir" => return false,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    has_metadata
 }
 
 /// `carnage header -- <rustc> <rustc_args...>`
@@ -140,6 +178,11 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
         .position(|a| a == "--")
         .map(|i| i + 2)
         .unwrap_or(0);
+
+    // Only strip bodies on pure metadata-only actions (never on link/codegen actions).
+    if !is_metadata_only_emit(&rustc_args[search_start..]) {
+        return exec_passthrough(rustc, rustc_args);
+    }
 
     // Locate the crate root `.rs` argument.
     let rs_idx = rustc_args
@@ -305,6 +348,61 @@ mod tests {
             rustc,
             "--crate-name".to_string(),
             "pw_demo".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=metadata".to_string(),
+            "-o".to_string(),
+            rmeta.to_string_lossy().into_owned(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper(&args), ExitCode::SUCCESS);
+        assert!(rmeta.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn header_passes_through_when_emitting_link() {
+        assert!(is_metadata_only_emit(&[
+            "--emit=metadata".to_string(),
+        ]));
+        assert!(is_metadata_only_emit(&[
+            "--emit=dep-info,metadata".to_string(),
+        ]));
+        assert!(!is_metadata_only_emit(&[
+            "--emit=dep-info,metadata,link".to_string(),
+        ]));
+        assert!(!is_metadata_only_emit(&["--emit=link".to_string()]));
+        assert!(!is_metadata_only_emit(&[]));
+    }
+
+    #[test]
+    fn header_falls_back_cleanly_on_parent_relative_include_str() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_turbine_parent_inc_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(base.join("data.txt"), "hello-starlift").unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(
+            &lib_rs,
+            "pub const DATA: &str = include_str!(\"../data.txt\");\npub fn len() -> usize { DATA.len() }\n",
+        )
+        .unwrap();
+        let rmeta = out_dir.join("libparent_inc.rmeta");
+        let rustc = resolve_rustc();
+
+        let args = vec![
+            rustc,
+            "--crate-name".to_string(),
+            "parent_inc".to_string(),
             "--edition".to_string(),
             "2021".to_string(),
             "--crate-type".to_string(),
