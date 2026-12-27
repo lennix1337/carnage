@@ -11,6 +11,17 @@ All numbers are p50 wall-clock times for a warm 1-line concrete function-body `c
 | **[ratatui](../benchmarks/ratatui/)** | `ratatui-core` (45 crates) | 1,195.90 ms | **177.82 ms** | **6.7x** | stable daemon |
 | **[tokio](../benchmarks/tokio/)** | `tokio` (503 files) | 605.73 ms *(1,022.99 ms nightly)* | **188.13 ms** | **3.2x** *(5.4x)* | resident nightly `carnage-driver` |
 
+### Full Matrix (`oss_bench all 3`, Apple M5 Ultra)
+
+| Project | Cold `cargo check` | Warm `cargo check` (body) | Warm `cargo check` (sig) | Warm `carnage check` (sig) | Warm `cargo test --lib` | Type-Error Caught |
+|---|---:|---:|---:|---:|---:|:---:|
+| **ripgrep** | 2,347.55 ms | 358.71 ms | 362.85 ms | 517.61 ms | 1,787.24 ms | Yes |
+| **clap** | 1,277.35 ms | 456.72 ms | 511.57 ms | 596.08 ms | 3,245.81 ms | Yes |
+| **ratatui** | 27,154.92 ms | 1,292.21 ms | 1,261.70 ms | 1,371.66 ms | 5,077.82 ms | Yes |
+| **tokio** | 3,919.83 ms | 778.69 ms | 2,495.33 ms | **1,106.46 ms** *(2.26x)* | 3,380.26 ms | Yes |
+
+*(Note: `oss_bench` runs one-shot `carnage check` without a warm daemon; for sub-20 ms body checks, run `carnage daemon -w <ws>` with nightly `carnage-driver`.)*
+
 ---
 
 ## 1. `ripgrep` (`globset`): 305.88 ms -> 12.27 ms (24.9x)
