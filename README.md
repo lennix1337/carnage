@@ -1,3 +1,8 @@
+<p align="center">
+  <a href="assets/logo-dark.svg#gh-dark-mode-only"><img src="assets/logo-dark.svg#gh-dark-mode-only" alt="carnage" width="760" /></a>
+  <a href="assets/logo-light.svg#gh-light-mode-only"><img src="assets/logo-light.svg#gh-light-mode-only" alt="carnage" width="760" /></a>
+</p>
+
 <h1 align="center">carnage</h1>
 
 <p align="center">
