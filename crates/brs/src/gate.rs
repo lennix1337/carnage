@@ -58,6 +58,22 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
                 self.reason = Some("nested macro inside body");
                 return;
             }
+            Item::Static(_) => {
+                self.reason = Some("nested static inside body");
+                return;
+            }
+            Item::Const(_) => {
+                self.reason = Some("nested const inside body");
+                return;
+            }
+            Item::ForeignMod(_) => {
+                self.reason = Some("nested extern block inside body");
+                return;
+            }
+            Item::Type(_) => {
+                self.reason = Some("nested type alias inside body");
+                return;
+            }
             Item::Fn(f) => {
                 if !matches!(f.vis, Visibility::Inherited) {
                     self.reason = Some("nested pub fn inside body");
@@ -89,12 +105,28 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
         }
         syn::visit::visit_item(self, item);
     }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.reason.is_some() {
+            return;
+        }
+        // Fail closed on body macros that can pull external assets (`include_str!`) or expand items.
+        let ident = mac.path.segments.last().map(|s| s.ident.to_string());
+        if matches!(
+            ident.as_deref(),
+            Some("include" | "include_str" | "include_bytes" | "macro_rules")
+        ) {
+            self.reason = Some("asset or item-generating macro inside body");
+            return;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
 }
 
 fn has_export_or_inline_attr(attrs: &[Attribute]) -> bool {
     for attr in attrs {
         let path = attr.path();
-        if path.is_ident("doc") || path.is_ident("allow") || path.is_ident("expect") {
+        if path.is_ident("doc") || path.is_ident("allow") {
             continue;
         }
         if path.is_ident("inline") {

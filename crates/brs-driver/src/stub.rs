@@ -88,14 +88,40 @@ impl<'ast> Visit<'ast> for BodyHazardFinder {
     }
 }
 
-fn can_stub_fn(sig: &Signature, block: &Block) -> bool {
-    // Fail-closed: never stub const fn (CTFE) or async fn (opaque Future auto-traits).
-    if sig.constness.is_some() || sig.asyncness.is_some() {
+fn has_unsafe_stub_attr(attrs: &[syn::Attribute]) -> bool {
+    for attr in attrs {
+        let path = attr.path();
+        if path.is_ident("doc") || path.is_ident("allow") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+struct MacroTypeFinder {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for MacroTypeFinder {
+    fn visit_type_macro(&mut self, _: &'ast syn::TypeMacro) {
+        self.found = true;
+    }
+}
+
+fn can_stub_fn(attrs: &[syn::Attribute], sig: &Signature, block: &Block) -> bool {
+    // Fail-closed: never stub functions with proc-macro/cfg/inline/test attrs, const fn, or async fn.
+    if has_unsafe_stub_attr(attrs) || sig.constness.is_some() || sig.asyncness.is_some() {
         return false;
     }
     let mut rpit = ImplTraitFinder { found: false };
     rpit.visit_signature(sig);
     if rpit.found {
+        return false;
+    }
+    let mut mty = MacroTypeFinder { found: false };
+    mty.visit_signature(sig);
+    if mty.found {
         return false;
     }
     let mut haz = BodyHazardFinder { hazard: false };
@@ -128,27 +154,43 @@ impl<'a> StubCollector<'a> {
     }
 
     fn visit_items(&mut self, items: &[Item]) {
+        // Fail closed on files that declare TAIT (`type Foo = impl Trait`) since sibling bodies may define it.
+        for item in items {
+            if let Item::Type(ty) = item {
+                let mut rpit = ImplTraitFinder { found: false };
+                rpit.visit_type(&ty.ty);
+                if rpit.found {
+                    return;
+                }
+            }
+        }
         for item in items {
             match item {
-                Item::Fn(ItemFn { sig, block, .. }) => {
-                    if can_stub_fn(sig, block) {
+                Item::Fn(ItemFn { attrs, sig, block, .. }) => {
+                    if can_stub_fn(attrs, sig, block) {
                         self.record_block(block);
                     }
                 }
                 Item::Impl(ii) => {
+                    if has_unsafe_stub_attr(&ii.attrs) {
+                        continue;
+                    }
                     for sub in &ii.items {
                         if let syn::ImplItem::Fn(m) = sub {
-                            if can_stub_fn(&m.sig, &m.block) {
+                            if can_stub_fn(&m.attrs, &m.sig, &m.block) {
                                 self.record_block(&m.block);
                             }
                         }
                     }
                 }
                 Item::Trait(it) => {
+                    if has_unsafe_stub_attr(&it.attrs) {
+                        continue;
+                    }
                     for sub in &it.items {
                         if let syn::TraitItem::Fn(m) = sub {
                             if let Some(block) = &m.default {
-                                if can_stub_fn(&m.sig, block) {
+                                if can_stub_fn(&m.attrs, &m.sig, block) {
                                     self.record_block(block);
                                 }
                             }

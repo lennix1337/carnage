@@ -10,7 +10,7 @@
 
 On a **warm `check`** where you change one line inside a function body (`fn` body edit), its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms** private, **30.05 ms** `pub fn`), and its test runner executes only reachable tests (**202–222 ms**, `executed=8 cached=3`).
 
-Spoiler: Rust does none of that.
+Spoiler: Cargo does none of that.
 
 <p align="center">
   <picture>
@@ -45,7 +45,7 @@ Here's how,
 **Why it is safe:** Downstream crates never read concrete bodies during `check`, the fast check never touches `target/` (so `cargo build` always sees the edit), and any interface, generic, `#[inline]`, `const`, `async`, or macro edit falls back to full `cargo`.  
 **Impact:** Runs in **0.36 ms** instead of **~42 ms** + downstream cascades (**99%** reduction).
 
-*Prior art: [Bazel Turbine](https://github.com/google/turbine) (java-only), [Apple TAPI](https://opensource.apple.com/source/tapi/), and [Buck2](https://buck2.build/) (not drop-in: Cargo hashes full `.rmeta`, not an interface-only ABI).*
+*Prior art: [Bazel Turbine](https://github.com/google/turbine) (java-only), [Apple TAPI](https://github.com/apple-oss-distributions/tapi) (link-time `.tbd` stubs), and [Buck2](https://buck2.build/) (not drop-in: stable Cargo checks `mtime`/`.d` files, and `rustc` dirties `.rmeta` via SVH and spans).*
 
 ### `expand + resolve` (`~34 ms`)
 **Waste:** Re-parses, macro-expands, and resolves every file in the crate.  
@@ -53,7 +53,7 @@ Here's how,
 **Why it is safe:** `{ loop {} }` has the never type (`!`), which unifies with every return type, so stubbing unchanged concrete sibling bodies preserves every signature visible to the edited function.  
 **Impact:** Serves stubbed sibling files from the OS page cache (**~0.5–3 ms**), cutting **~60–80%** of parse and resolve time on multi-file crates (still re-parses signatures).
 
-*Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (Salsa), [Blood](https://blood-lang.org/) (`query-v2`), and [Zig](https://ziglang.org/) (not drop-in: `rustc` parses and macro-expands the whole crate before query caching).*
+*Prior art: [rust-analyzer](https://rust-analyzer.github.io/) (Salsa), [Blood](https://blood-lang.org/) (`query-v2`), and [Zig](https://ziglang.org/) (per-file ZIR + lazy Sema) (not drop-in: `rustc` parses and macro-expands the whole crate before query caching).*
 
 ### `.rmeta` (`~24 ms`)
 **Waste:** Re-encodes crate metadata for downstream crates even though no interface changed.  
@@ -69,7 +69,7 @@ Here's how,
 **Why it is safe:** A concrete function body cannot add or change trait impls, visibility, or item signatures, so global coherence and untouched items cannot break.  
 **Impact:** Checks only the edited body (**0.8–5.3 ms**), cutting **100%** of untouched-item lints and coherence.
 
-*Prior art: [rustc incremental](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html) (drop-in, caches per-`LocalDefId` queries, still runs crate-level lint and coherence passes) and [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: skips borrowck and full coherence).*
+*Prior art: [rustc incremental](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation.html) (drop-in, caches per-`LocalDefId` queries, still runs crate-level lint and coherence passes) and [rust-analyzer](https://rust-analyzer.github.io/) (not drop-in: skips borrowck).*
 
 ### `incr` disk write (`~12 ms`)
 **Waste:** Serializes the incremental dependency graph to disk on every exit.  
@@ -81,7 +81,7 @@ Here's how,
 **Waste:** Even with all five slices cut, spawning a fresh `rustc` process and re-reading upstream `.rmeta` from disk still costs **~25–35 ms** per edit.  
 **Fix:** Keep `rustc_driver` and stubbed sibling files resident in RAM across edits ([brs-driver](crates/brs-driver/src/main.rs)).  
 **Why it is safe:** Each check runs a fresh `rustc` `typeck` and `mir_borrowck` on the edited body and never mutates Cargo's `target/`.  
-**Impact:** Drops warm `check` from **~48 ms** down to **12–15 ms** (**~70%** further reduction, at **~15–32 MB** RSS).
+**Impact:** Drops warm `check` from **~48 ms** (stable `brs check`) down to **12–15 ms** (nightly `brs-driver`, **~70%** further reduction).
 
 *Prior art: [Bazel persistent workers](https://bazel.build/remote/persistent), [tsserver](https://github.com/microsoft/TypeScript/wiki/Standalone-Server-%28tsserver%29), [Bloop](https://scalacenter.github.io/bloop/), and [Gradle Daemon](https://docs.gradle.org/current/userguide/gradle_daemon.html) (not drop-in: `rustc` is a one-shot CLI process with no resident daemon mode).*
 
@@ -99,9 +99,9 @@ Warm 1-line `fn` body edit (p50, Apple M5 Ultra — [full benchmarks & methodolo
 |---|---:|---:|---:|---:|---|
 | **`incremental`** (`check`) | 127.82 ms | 28.52 ms | **15.37 ms** | **8.3x** *(1.86x vs Blood)* | [examples/](examples/) |
 | **6-crate workspace** (`test`, 11 tests) | 1,321.12 ms | 202.09 ms | **48.02 ms** | **27.5x** *(4.21x vs Blood)* | [fixtures/bench-ws/](fixtures/bench-ws/) |
-| **BurntSushi/ripgrep** (`globset`, 10 crates) | 575.94 ms | n/a | **12.27 ms** | **46.9x** | [benchmarks/ripgrep/](benchmarks/ripgrep/) |
-| **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** | **9.4x** | [benchmarks/clap/](benchmarks/clap/) |
-| **ratatui/ratatui** (`ratatui-core`, 45 crates) | 1,195.90 ms | n/a | **177.82 ms** | **6.7x** | [benchmarks/ratatui/](benchmarks/ratatui/) |
-| **tokio-rs/tokio** (`tokio`, 503 files) | 1,022.99 ms | n/a | **188.13 ms** | **5.4x** | [benchmarks/tokio/](benchmarks/tokio/) |
+| **BurntSushi/ripgrep** (`globset`, 10 crates) | 305.88 ms *(575.94 ms nightly)* | n/a | **12.27 ms** *(nightly)* | **24.9x** *(46.9x nightly)* | [benchmarks/ripgrep/](benchmarks/ripgrep/) |
+| **clap-rs/clap** (`clap_lex`, 8 crates) | 420.29 ms | n/a | **44.96 ms** *(stable)* | **9.4x** | [benchmarks/clap/](benchmarks/clap/) |
+| **ratatui/ratatui** (`ratatui-core`, 45 crates) | 1,195.90 ms | n/a | **177.82 ms** *(stable)* | **6.7x** | [benchmarks/ratatui/](benchmarks/ratatui/) |
+| **tokio-rs/tokio** (`tokio`, 503 files) | 605.73 ms *(1,022.99 ms nightly)* | n/a | **188.13 ms** *(nightly)* | **3.2x** *(5.4x nightly)* | [benchmarks/tokio/](benchmarks/tokio/) |
 
 See all 12 official Blood examples in safe Rust in [examples/](examples/) ([3-way results](docs/blood-parity.md)).

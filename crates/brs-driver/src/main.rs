@@ -119,8 +119,12 @@ impl Callbacks for BodyOnlyCallbacks {
             let is_match = self.target_fns.iter().any(|t| {
                 def_path == *t
                     || def_path.ends_with(&format!("::{t}"))
+                    || def_path.starts_with(&format!("{t}::"))
+                    || def_path.contains(&format!("::{t}::"))
                     || t.rsplit("::").next().is_some_and(|bare| {
-                        def_path == bare || def_path.ends_with(&format!("::{bare}"))
+                        def_path == bare
+                            || def_path.ends_with(&format!("::{bare}"))
+                            || def_path.contains(&format!("::{bare}::"))
                     }) && t.split("::").count() == 1
             });
             if is_match {
@@ -179,11 +183,27 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
             error: Some(format!("set_current_dir: {e}")),
         };
     }
+    let mut saved_env: Vec<(String, Option<String>)> = Vec::with_capacity(req.env.len());
     for (k, v) in &req.env {
+        saved_env.push((k.clone(), env::var(k).ok()));
         unsafe {
             env::set_var(k, v);
         }
     }
+    struct EnvRestore(Vec<(String, Option<String>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                unsafe {
+                    match prev {
+                        Some(v) => env::set_var(k, v),
+                        None => env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+    let _env_guard = EnvRestore(saved_env);
 
     let edited_files: BTreeSet<PathBuf> = req
         .edited_files

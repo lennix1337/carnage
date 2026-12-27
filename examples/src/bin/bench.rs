@@ -44,17 +44,29 @@ fn find_brs() -> PathBuf {
     PathBuf::from("brs")
 }
 
+fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {
+    if !orig.contains(needle) {
+        return Err(format!("mutation needle not found: {needle:?}"));
+    }
+    let out = orig.replacen(needle, replacement, 1);
+    if out == orig {
+        return Err(format!("mutation was a no-op for needle: {needle:?}"));
+    }
+    Ok(out)
+}
+
 fn bench_incremental_check(n: usize) -> Result<(), String> {
     let target = Path::new("examples/src/incremental.rs");
     let orig = fs::read_to_string(target).map_err(|e| e.to_string())?;
     let brs = find_brs();
+    let needle = "if qty >= 10 { 20 }";
 
     // Warmup cargo check
     time_cmd(Command::new("cargo").args(["check", "-p", "blood-examples"]))?;
 
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = orig.replace("if qty >= 10 { 20 }", &format!("if qty >= 10 {{ {} }}", 21 + i));
+        let mutated = must_replace(&orig, needle, &format!("if qty >= 10 {{ {} }}", 21 + i))?;
         fs::write(target, &mutated).map_err(|e| e.to_string())?;
         cargo_times.push(time_cmd(
             Command::new("cargo").args(["check", "-p", "blood-examples"]),
@@ -63,19 +75,19 @@ fn bench_incremental_check(n: usize) -> Result<(), String> {
     fs::write(target, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs check
-    let _ = time_cmd(Command::new(&brs).args(["check", "-w", "."]));
+    // Warmup brs check (must succeed)
+    time_cmd(Command::new(&brs).args(["check", "-w", "."]))?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = orig.replace("if qty >= 10 { 20 }", &format!("if qty >= 10 {{ {} }}", 31 + i));
+        let mutated = must_replace(&orig, needle, &format!("if qty >= 10 {{ {} }}", 31 + i))?;
         fs::write(target, &mutated).map_err(|e| e.to_string())?;
         brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", "."]))?);
     }
     fs::write(target, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real type error and assert brs rejects it.
-    let broken = orig.replace("if qty >= 10 { 20 }", r#"if qty >= 10 { "not_a_u64" }"#);
+    // Anti-troll check: inject a real type error inside the function body and assert brs rejects it.
+    let broken = must_replace(&orig, needle, r#"if qty >= 10 { "not_a_u64" }"#)?;
     fs::write(target, &broken).map_err(|e| e.to_string())?;
     let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", "."]))?;
     fs::write(target, &orig).map_err(|e| e.to_string())?;
@@ -100,6 +112,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     let target = ws.join("crates/bench-core/src/lib.rs");
     let orig = fs::read_to_string(&target).map_err(|e| e.to_string())?;
     let brs = find_brs();
+    let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test
     time_cmd(
@@ -110,7 +123,8 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
 
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = orig.replace("base * 2 + 1", &format!("base * 2 + {}", 1 + (i % 1)));
+        let rep = format!("base.wrapping_add({} - {})", i + 1, i);
+        let mutated = must_replace(&orig, needle, &rep)?;
         fs::write(&target, &mutated).map_err(|e| e.to_string())?;
         cargo_times.push(time_cmd(
             Command::new("cargo")
@@ -121,11 +135,12 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs test
-    let _ = time_cmd(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]));
+    // Warmup brs test (must succeed)
+    time_cmd(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = orig.replace("base * 2 + 1", &format!("base * 2 + {}", 1 + (i % 1)));
+        let rep = format!("base.wrapping_add({} - {})", i + 101, i + 100);
+        let mutated = must_replace(&orig, needle, &rep)?;
         fs::write(&target, &mutated).map_err(|e| e.to_string())?;
         brs_times.push(time_cmd(
             Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]),
@@ -134,8 +149,8 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real logic bug and assert brs test fails (proving edit ran).
-    let broken = orig.replace("base * 2 + 1", "base * 2 + 999");
+    // Anti-troll check: inject a real logic bug inside compute_score_inner and assert brs test fails.
+    let broken = must_replace(&orig, needle, "base.wrapping_add(999)")?;
     fs::write(&target, &broken).map_err(|e| e.to_string())?;
     let (broken_ok, _) = run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
     fs::write(&target, &orig).map_err(|e| e.to_string())?;

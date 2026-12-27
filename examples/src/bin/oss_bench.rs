@@ -14,9 +14,7 @@ struct OssTarget {
     name: &'static str,
     repo_url: &'static str,
     file: &'static str,
-    needle: &'static str,
-    replacement_prefix: &'static str,
-    type_error: &'static str,
+    fn_marker: &'static str,
 }
 
 const TARGETS: &[OssTarget] = &[
@@ -24,33 +22,25 @@ const TARGETS: &[OssTarget] = &[
         name: "ripgrep",
         repo_url: "https://github.com/BurntSushi/ripgrep.git",
         file: "crates/globset/src/glob.rs",
-        needle: "pub fn new(glob: &str) -> Result<Glob, Error> {",
-        replacement_prefix: "pub fn new(glob: &str) -> Result<Glob, Error> { let _brs_probe = ",
-        type_error: "pub fn new(glob: &str) -> Result<Glob, Error> { let _brs_err: u32 = \"bad\";",
+        fn_marker: "fn is_empty(&self) -> bool {",
     },
     OssTarget {
         name: "clap",
         repo_url: "https://github.com/clap-rs/clap.git",
         file: "clap_lex/src/lib.rs",
-        needle: "pub fn new(",
-        replacement_prefix: "pub fn new(",
-        type_error: "pub fn new(",
+        fn_marker: "fn is_empty(&self) -> bool {",
     },
     OssTarget {
         name: "ratatui",
         repo_url: "https://github.com/ratatui/ratatui.git",
         file: "ratatui-core/src/backend/test.rs",
-        needle: "pub fn new(",
-        replacement_prefix: "pub fn new(",
-        type_error: "pub fn new(",
+        fn_marker: "fn reset(&mut self) {",
     },
     OssTarget {
         name: "tokio",
         repo_url: "https://github.com/tokio-rs/tokio.git",
         file: "tokio/src/util/rand.rs",
-        needle: "pub(crate) fn new(",
-        replacement_prefix: "pub(crate) fn new(",
-        type_error: "pub(crate) fn new(",
+        fn_marker: "fn fastrand(&mut self) -> u32 {",
     },
 ];
 
@@ -106,6 +96,35 @@ fn ensure_clone(target: &OssTarget) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Inject a statement right after the first matching function body opening `{`.
+/// Fails loudly if no concrete function body is found (never falls back to comment appends).
+fn inject_in_body(src: &str, marker: &str, stmt: &str) -> Result<String, String> {
+    if let Some(pos) = src.find(marker) {
+        let insert_at = pos + marker.len();
+        let mut out = String::with_capacity(src.len() + stmt.len() + 2);
+        out.push_str(&src[..insert_at]);
+        out.push(' ');
+        out.push_str(stmt);
+        out.push(' ');
+        out.push_str(&src[insert_at..]);
+        return Ok(out);
+    }
+    // Fallback: locate the first private `fn <name>(...) {` body in the file.
+    for (idx, _) in src.match_indices("\n    fn ") {
+        if let Some(brace_rel) = src[idx..].find(") {") {
+            let insert_at = idx + brace_rel + 3;
+            let mut out = String::with_capacity(src.len() + stmt.len() + 2);
+            out.push_str(&src[..insert_at]);
+            out.push(' ');
+            out.push_str(stmt);
+            out.push(' ');
+            out.push_str(&src[insert_at..]);
+            return Ok(out);
+        }
+    }
+    Err(format!("could not locate target fn body ({marker:?})"))
+}
+
 fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let ws = ensure_clone(target)?;
     let file_path = ws.join(target.file);
@@ -122,11 +141,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
 
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = if target.name == "ripgrep" {
-            orig.replacen(target.needle, &format!("{}{i};", target.replacement_prefix), 1)
-        } else {
-            format!("{orig}\n// brs-bench-iter-{i}\n")
-        };
+        let mutated = inject_in_body(&orig, target.fn_marker, &format!("let _brs_probe = {i}u32;"))?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
         cargo_times.push(time_cmd(
             Command::new("cargo")
@@ -137,45 +152,41 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs check
+    // Warmup brs check (must succeed)
     let ws_str = ws.to_str().unwrap();
-    let _ = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]));
+    time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = if target.name == "ripgrep" {
-            orig.replacen(
-                target.needle,
-                &format!("{}{};", target.replacement_prefix, i + 100),
-                1,
-            )
-        } else {
-            format!("{orig}\n// brs-bench-iter-{}\n", i + 100)
-        };
+        let mutated = inject_in_body(
+            &orig,
+            target.fn_marker,
+            &format!("let _brs_probe = {}u32;", i + 100),
+        )?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
         brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?);
     }
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real syntax/type error and assert brs rejects it.
-    let broken = if target.name == "ripgrep" {
-        orig.replacen(target.needle, target.type_error, 1)
-    } else {
-        format!("{orig}\nconst _BRS_TYPE_ERR: u32 = \"not_a_u32\";\n")
-    };
+    // Anti-troll check: inject a real type error inside the function body and assert brs rejects it.
+    let broken = inject_in_body(
+        &orig,
+        target.fn_marker,
+        "let _brs_type_err: u32 = \"not_a_u32\";",
+    )?;
     fs::write(&file_path, &broken).map_err(|e| e.to_string())?;
     let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
-        return Err(format!("SOUNDNESS FAILURE: brs accepted a broken edit in {}", target.name));
+        return Err(format!("SOUNDNESS FAILURE: brs accepted a body type error in {}", target.name));
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let brs_p50 = percentile(&brs_times, 0.50);
-    println!("Warm 1-line edit check ({} / {}, n={n}):", target.name, target.file);
+    println!("Warm 1-line fn body check ({} / {}, n={n}):", target.name, target.file);
     println!("  cargo check --workspace : {:7.2} ms (p50)", cargo_p50);
     println!("  brs check               : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
-    println!("  verified                : fault rejected, speedup confirmed");
+    println!("  verified                : body type-error rejected, speedup confirmed");
     if brs_p50 >= cargo_p50 {
         return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
     }
