@@ -114,10 +114,21 @@ pub fn run_header_wrapper(args: &[String]) -> ExitCode {
     let rustc = &rest[0];
     let rustc_args = &rest[1..];
 
+    // Support both direct `carnage header -- rustc <args...>` and `rules_rust`
+    // `carnage header -- <process_wrapper> <pw_args...> -- <rustc> <rustc_args...>`.
+    let search_start = rustc_args
+        .iter()
+        .position(|a| a == "--")
+        .map(|i| i + 2)
+        .unwrap_or(0);
+
     // Locate the crate root `.rs` argument.
     let rs_idx = rustc_args
         .iter()
-        .position(|a| !a.starts_with('-') && a.ends_with(".rs"));
+        .enumerate()
+        .skip(search_start)
+        .find(|(_, a)| !a.starts_with('-') && a.ends_with(".rs"))
+        .map(|(i, _)| i);
     let Some(rs_idx) = rs_idx else {
         // Probe call (e.g. --version / --print): pass through unchanged.
         return exec_passthrough(rustc, rustc_args);
@@ -231,6 +242,44 @@ mod tests {
 
         assert_eq!(h1, h2, "concrete body edit must produce IDENTICAL .rmeta digest (Bazel/RBE early cutoff!)");
         assert_ne!(h1, h3, "signature edit must change .rmeta digest");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn header_supports_rules_rust_process_wrapper_double_dash_forwarding() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_turbine_pw_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn one_line(x: usize) -> usize { x + 180 }\n").unwrap();
+        let rmeta = out_dir.join("libpw.rmeta");
+
+        // Simulate `rules_rust` process_wrapper invocation using `/usr/bin/env -- rustc ...`
+        let args = vec![
+            "--".to_string(),
+            "/usr/bin/env".to_string(),
+            "--".to_string(),
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "pw_demo".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--emit=metadata".to_string(),
+            "-o".to_string(),
+            rmeta.to_string_lossy().into_owned(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper(&args), ExitCode::SUCCESS);
+        assert!(rmeta.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }
