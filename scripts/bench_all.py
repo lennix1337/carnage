@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeatable T0 vs T1 vs T2 vs T3 benchmark and soundness verification for bloody-rust (brs)."""
+"""Repeatable T0 vs T1 vs T2 vs T3 benchmark and soundness verification for carnage (brs)."""
 import json
 import os
 import re

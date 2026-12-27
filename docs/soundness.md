@@ -1,6 +1,6 @@
 # Safety & Soundness Guarantees
 
-`bloody-rust` follows one invariant: **zero false-green passes**. Every fast-path shortcut is strictly fail-closed and backed by real `rustc` type checking and borrow checking.
+`carnage` follows one invariant: **zero false-green passes**. Every fast-path shortcut is strictly fail-closed and backed by real `rustc` type checking and borrow checking.
 
 ## 1. Fail-Closed Soundness Decision Tree
 

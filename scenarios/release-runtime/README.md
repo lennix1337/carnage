@@ -1,6 +1,6 @@
 # Release Runtime Parity
 
-In **release mode** (`--release`), LLVM optimizes `bloody-rust` and normal Rust into the same native machine code. Blood 0.0.24 advertises native SIMD, Struct-of-Arrays layouts, exhaustive model checking, property shrinking, and deterministic concurrency as language features.
+In **release mode** (`--release`), LLVM optimizes `carnage` and normal Rust into the same native machine code. Blood 0.0.24 advertises native SIMD, Struct-of-Arrays layouts, exhaustive model checking, property shrinking, and deterministic concurrency as language features.
 
 Spoiler: Rust already runs them at or near the hardware floor.
 

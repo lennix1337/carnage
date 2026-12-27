@@ -14,7 +14,7 @@ BLOOD_BIN=/path/to/blood python3 scripts/bench_3way.py
 
 Every runnable official `blood-lang.org` example (`blood 0.0.24` vs `cargo check -p blood-examples` vs resident `brs-driver` on a 1-line body edit):
 
-| Official `blood-lang.org` Example | Normal Rust (`cargo check`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs-driver`) | Speedup vs Blood / Cargo |
+| Official `blood-lang.org` Example | Normal Rust (`cargo check`) | Blood (`blood 0.0.24`) | `carnage` (`brs-driver`) | Speedup vs Blood / Cargo |
 |---|---:|---:|---:|---:|
 | **`orbit`** ([.blood](../examples/blood/orbit.blood) · [.rs](../examples/src/orbit.rs)) | 122.13 ms | 36.20 ms | **11.57 ms** | **3.13×** / **10.6×** |
 | **`derive-soa`** ([.blood](../examples/blood/derive-soa.blood) · [.rs](../examples/src/derive_soa.rs)) | 123.87 ms | 24.44 ms | **11.03 ms** | **2.22×** / **11.2×** |

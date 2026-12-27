@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Repeatable, example-by-example 3-way benchmark:
-  Normal Rust (cargo)  vs  Blood (blood 0.0.24)  vs  bloody-rust (brs + brs-driver)
+  Normal Rust (cargo)  vs  Blood (blood 0.0.24)  vs  carnage (brs + brs-driver)
 
 Runs every runnable official example from https://blood-lang.org/ (saved in examples/blood/)
 side-by-side with its safe Rust counterpart in examples/src/.
@@ -175,7 +175,7 @@ def bench_rust_and_brs_examples(cases, n=7):
                     dt, _ = run_timed(["cargo", "test", "-p", "blood-examples", "--lib"], ROOT)
                     cargo_tst.append(dt)
 
-                # 2. bloody-rust: resident brs-driver targeted check
+                # 2. carnage: resident brs-driver targeted check
                 mut(0)
                 _, r0 = call_drv(case["rust_target_fn"], rust_path)
                 assert r0["ok"] and r0["targeted"], (case["name"], r0)

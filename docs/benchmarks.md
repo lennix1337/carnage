@@ -57,11 +57,11 @@ Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc
 
 Sustained throughput: **20.57 edits/sec** without a cold daemon restart.
 
-## 4. Head-to-Head 3-Way Comparison: Normal Rust vs Blood 0.0.24 vs `bloody-rust`
+## 4. Head-to-Head 3-Way Comparison: Normal Rust vs Blood 0.0.24 vs `carnage`
 
 All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos-arm64`, and `brs`) were run on the same Apple M5 Ultra on equivalent workloads (11-test scoring benchmark with 8 impacted / 3 unrelated tests, 50 MB SIMD byte scan, and 1,000,000-row `Star` -> `StarSoA` pack):
 
-| Workload | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `bloody-rust` (`brs`) | Notes |
+| Workload | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `carnage` (`brs`) | Notes |
 |---|---:|---:|---:|---|
 | **1-line body edit -> `check` (p50 / p95)** | 341.32 ms / 2,863.97 ms | 22.96 ms / 107.08 ms | **12.27 ms** / 29.59 ms | `brs-driver` on 10-crate `ripgrep` (**1.87×** faster than Blood's 1-file check) |
 | **1-line body edit -> `test` (p50 / p95)** | 1,321.12 ms / 1,338.48 ms | 202.09 ms / 1,824.52 ms | **48.02 ms** / **50.40 ms** | Both run 8 impacted tests & skip/cache 3 (**4.21×** faster p50, **36×** faster p95) |
