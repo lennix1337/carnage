@@ -6,6 +6,8 @@ mod driver_client;
 mod gate;
 mod hot_runner;
 mod init;
+#[cfg(test)]
+mod nemesis_tests;
 mod workspace;
 
 use std::env;
