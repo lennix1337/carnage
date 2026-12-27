@@ -1,19 +1,14 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  Inspired by <a href="https://blood-lang.org/">Blood</a>, I wanted to understand how it was so fast,<br>
-  and what could be brought back to Rust proper without losing what makes Rust good.<br><br>
-  <strong>This project is that exploration, plus a working prototype (<code>brs</code>) and benchmarks.</strong><br>
-  <em>A vibe-coding hack to test ideas in real Rust, not a competitor to Blood or Cargo.</em>
+  Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to test ideas in real Rust, not a competitor to Blood or Cargo.
 </p>
 
+Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`brs`).
 
-Blood feels instant because it isolates work per definition, while Rust still pays crate-wide costs for small edits. It also encourages efficient patterns over others.
-This repo aims to bring those speedups back into Rust without giving up Rust's safety or ecosystem.
+## Findings
 
-## Improving the Compile & Edit Loop
-
-| Solution | Rust 1.101.0 | Blood 0.0.24 | `carnage` |
+| Scenario | Rust 1.101.0 | Blood 0.0.24 | `carnage` |
 |---|---:|---:|---:|
 | **[Warm `check` on a function-body edit](scenarios/warm-check-fn-body/)** | 127.8 ms | 28.5 ms | **15.4 ms** |
 | **[Warm `test` on a function-body edit](scenarios/warm-test-fn-body/)** | 1,321.1 ms | 202.1 ms | **48.0 ms** |
@@ -21,12 +16,11 @@ This repo aims to bring those speedups back into Rust without giving up Rust's s
 | **[Why generics, `const`, `async`, and `impl Trait` leak across crates](scenarios/generics-const-async-rpit/)** | 77.6–116.5 ms | **15.7 ms** | 77.6–116.5 ms |
 | **[Proc-macro overhead vs in-compiler `@derive`](scenarios/macros-and-derive/)** | 121–127 ms | 24–42 ms | **11–13 ms** |
 | **[Cold builds from a clean target directory](scenarios/cold-builds/)** | 813 ms | 815–839 ms | 813 ms |
-
-## Improving Runtime
-
-- **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)**
+| **[Release runtime (`--release`): SIMD, SoA, and zero-cost parity](scenarios/release-runtime/)** | **0.534 ms** *(91.4 GiB/s)* | 0.592 ms *(82.5 GiB/s)* | **0.534 ms** |
 
 ## Try It
+
+Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it will figure it out for you, or run it directly:
 
 ```bash
 git clone git@github.com:stefanpenner/carnage.git
