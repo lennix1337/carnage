@@ -6,7 +6,9 @@
 
 **`carnage`** is plain Rust, with enforced idioms and minor adjustments to the build tools to restore Rust iteration velocity.
 
-Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`). I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity too, so I figured I would share this and see what else we can learn from Blood.
+Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
+
+I have been exploring Cranelift-based Rust JIT workarounds for iteration velocity, blood sounded interesting, and I realized there was some overlap. Figured I would share my findings. And here we are.
 
 ## Findings
 
