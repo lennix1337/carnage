@@ -305,7 +305,7 @@ pub fn run_direct_rustc_check(
     cinfo: &CrateInfo,
     scratch_dir: &Path,
 ) -> Result<(bool, String), String> {
-    if let Some(cap) = state.rustc_invocations.get(&cinfo.lib_name) {
+    if let Some(cap) = state.captured_rustc_for(cinfo) {
         let mut cmd = Command::new(&cap.rustc);
         let mut i = 0;
         while i < cap.args.len() {

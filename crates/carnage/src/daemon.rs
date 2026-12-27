@@ -866,7 +866,7 @@ impl ResidentWorker {
     ) -> Result<(bool, String), String> {
         if let (Some(drv), Some(cap)) = (
             self.driver.as_mut(),
-            self.state.rustc_invocations.get(&cinfo.lib_name),
+            self.state.captured_rustc_for(cinfo),
         )
             && DriverClient::is_compatible(cap) && !target_fns.is_empty()
                 && let Ok((resp, stderr)) =

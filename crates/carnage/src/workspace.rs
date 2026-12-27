@@ -253,6 +253,18 @@ impl WorkspaceState {
         }
         visited.into_iter().collect()
     }
+
+    /// Look up the captured `rustc` invocation for `cinfo`, matching `cinfo.lib_name` first
+    /// and falling back to `CARGO_PKG_NAME == cinfo.name` (handles `[[bin]]` targets whose
+    /// `--crate-name` differs from `[package].name`, e.g. `bazel-rs` inside package `cli`).
+    pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {
+        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
+            return Some(cap);
+        }
+        self.rustc_invocations
+            .values()
+            .find(|cap| cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()))
+    }
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -266,5 +278,53 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_PKG_NAME".into(), "cli".into());
+        env.insert("CARGO_PKG_VERSION".into(), "0.1.0".into());
+
+        let mut rustc_invocations = BTreeMap::new();
+        rustc_invocations.insert(
+            "bazel_rs".into(),
+            CapturedRustc {
+                rustc: "rustc".into(),
+                args: vec!["--crate-name".into(), "bazel_rs".into()],
+                env,
+                cwd: PathBuf::from("."),
+            },
+        );
+
+        let state = WorkspaceState {
+            root: PathBuf::from("."),
+            target_dir: PathBuf::from("target"),
+            crates: BTreeMap::new(),
+            file_to_crate: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            stamps: BTreeMap::new(),
+            rustc_invocations,
+        };
+
+        let cinfo = CrateInfo {
+            name: "cli".into(),
+            lib_name: "cli".into(),
+            edition: "2021".into(),
+            manifest_dir: PathBuf::from("crates/cli"),
+            src_root: PathBuf::from("crates/cli/src/main.rs"),
+            is_bin_only: true,
+            deps: Vec::new(),
+            rdeps: Vec::new(),
+            rs_files: Vec::new(),
+        };
+
+        let cap = state.captured_rustc_for(&cinfo).expect("should match via CARGO_PKG_NAME");
+        assert_eq!(cap.env.get("CARGO_PKG_VERSION").map(String::as_str), Some("0.1.0"));
     }
 }

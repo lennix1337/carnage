@@ -377,27 +377,38 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         // `RUSTC_WORKSPACE_WRAPPER` (never global `RUSTFLAGS`, so crates.io deps like `hashbrown`
         // are completely unaffected while workspace `#[cfg(test)]` struct fields/impls compile).
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let mut build_cmd = Command::new("cargo");
-        build_cmd.args(["build", "-p", "__brs_harness"]);
-        for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-            if flag != "--locked" {
-                build_cmd.arg(flag);
+        let run_harness_build = || {
+            let mut build_cmd = Command::new("cargo");
+            build_cmd.args(["build", "-p", "__brs_harness"]);
+            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
+                if flag != "--locked" {
+                    build_cmd.arg(flag);
+                }
+            }
+            // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
+            // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
+            if cfg!(target_os = "macos")
+                && std::env::var_os("CC").is_none()
+                && Path::new("/usr/bin/clang").exists()
+            {
+                build_cmd.env("CC", "/usr/bin/clang");
+            }
+            build_cmd
+                .env_remove("CARGO_TARGET_DIR")
+                .env("RUSTC_WORKSPACE_WRAPPER", &exe)
+                .env("CARNAGE_SHADOW_CFG_TEST", "1")
+                .current_dir(&shadow_root)
+                .output()
+        };
+        let mut out = run_harness_build().map_err(|e| format!("build hot_runner: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
+                // Recover from a stale/interrupted shadow target/debug/deps directory.
+                let _ = fs::remove_dir_all(shadow_root.join("target"));
+                out = run_harness_build().map_err(|e| format!("rebuild hot_runner: {e}"))?;
             }
         }
-        // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
-        // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
-        if cfg!(target_os = "macos")
-            && std::env::var_os("CC").is_none()
-            && Path::new("/usr/bin/clang").exists()
-        {
-            build_cmd.env("CC", "/usr/bin/clang");
-        }
-        let out = build_cmd
-            .env("RUSTC_WORKSPACE_WRAPPER", &exe)
-            .env("CARNAGE_SHADOW_CFG_TEST", "1")
-            .current_dir(&shadow_root)
-            .output()
-            .map_err(|e| format!("build hot_runner: {e}"))?;
         if !out.status.success() {
             return Err(format!(
                 "hot_runner build failed:\n{}",
@@ -554,6 +565,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
         }
         let out = cmd
+            .env_remove("CARGO_TARGET_DIR")
             .env("RUSTC_WORKSPACE_WRAPPER", &exe)
             .env("CARNAGE_SHADOW_CFG_TEST", "1")
             .current_dir(&shadow_root)
