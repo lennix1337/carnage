@@ -24,7 +24,7 @@ Blood builds its compiler around that fact. Its `query-v2` engine checks and cac
 
 Rust splits that work across two tools: **Cargo** orchestrates the workspace dependency graph and invokes **`rustc`** once per crate to parse, type-check, and compile it:
 
-- **Cargo** invalidates a crate's `.rmeta` on any edit and cascades rebuilds and relinking across every downstream crate.
+- **Cargo** invalidates a crate's `.rmeta` *(the compiled crate metadata—types, signatures, and trait impls—that downstream crates read instead of re-parsing source)* on any edit and cascades rebuilds and relinking across every downstream crate.
 - **`rustc`** caches `typeck` and `mir_borrowck` queries incrementally, but still re-parses and macro-expands every file in the crate, re-encodes `.rmeta`, and persists its dependency graph on every run.
 
 Measured on an Apple M5 Ultra against a 6-crate workspace with 11 tests ([full methodology and logs](docs/benchmarks.md)):
