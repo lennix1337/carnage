@@ -26,7 +26,7 @@ Spoiler: Rust does none of that.
 
 ---
 
-## Cutting Each Slice Safely
+## The Waste, and How We Deal With It
 
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), each block in the red flame row can be cut safely.
 
