@@ -37,6 +37,8 @@ This looked doable in Rust, so we built **[brs](crates/brs/)**. It did not just 
 | **Check** | 127.82 ms | 28.52 ms | **15.37 ms** | [bench.rs](examples/src/bin/bench.rs) |
 | **Test** | 1,321.12 ms | 202.09 ms | **48.02 ms** | [bench.rs](examples/src/bin/bench.rs) |
 
+Here's how:
+
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
 **Fix:** Hash the crate interface separately from function bodies ([gate.rs](crates/brs/src/gate.rs)) and replay captured `rustc` flags directly ([check.rs](crates/brs/src/check.rs)).  
