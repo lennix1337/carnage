@@ -16,6 +16,8 @@ My career constantly finds me working on build systems. I have picked up a few t
 
 **TL;DR:** Rust has significant untapped headroom in both compile-time velocity and default runtime patterns. Hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
 
+**Why it is safe:** `rustc` has to handle 100% of Rust's whole-crate semantics (macros, generics, `#[inline]`, `const`, `async`, `impl Trait`). `carnage` only shortcuts the provably isolated concrete-body subset—always running real `rustc` `typeck` + `mir_borrowck`, never mutating `target/`, and failing closed to `cargo` or `bazel` on everything else ([why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md)).
+
 ## Real OSS Workspaces
 
 Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes — [bottleneck analysis & `rust-lang` prior art](docs/oss-workspaces.md)):
