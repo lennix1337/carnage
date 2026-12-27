@@ -54,6 +54,28 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
 
     for (crate_name, info) in &state.crates {
         let rdeps = info.rdeps.len();
+        if info.rs_files.len() > 50 {
+            let est_ms = (info.rs_files.len() as f64 * 0.35).round() as usize;
+            velocity_hotspots.push(VelocityHotspot {
+                crate_name: crate_name.clone(),
+                file: info
+                    .manifest_dir
+                    .strip_prefix(workspace)
+                    .unwrap_or(&info.manifest_dir)
+                    .display()
+                    .to_string(),
+                fn_name: "<monolithic crate>".to_string(),
+                reason: format!(
+                    "monolithic crate ({} .rs files, ~{} ms serial rustc expand+resolve floor)",
+                    info.rs_files.len(),
+                    est_ms
+                ),
+                rdeps,
+                body_lines: info.rs_files.len(),
+                score: info.rs_files.len() * (rdeps + 1),
+                suggestion: "Split top-level submodules into smaller workspace crates to unlock 12-15 ms warm checks".to_string(),
+            });
+        }
         for file_path in &info.rs_files {
             let Ok(src) = fs::read_to_string(file_path) else {
                 continue;

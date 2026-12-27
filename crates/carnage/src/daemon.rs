@@ -376,21 +376,36 @@ impl ResidentWorker {
             }
             if !scoped.is_empty() && scoped.len() < self.state.crates.len() {
                 let rustc_t0 = Instant::now();
-                let mut cmd = Command::new("cargo");
-                cmd.arg("check");
-                for c in &scoped {
-                    cmd.args(["-p", c]);
-                }
-                for flag in crate::check::cargo_lock_offline_flags(&self.root) {
-                    cmd.arg(flag);
-                }
-                let out = cmd
-                    .current_dir(&self.root)
-                    .output()
-                    .map_err(|e| format!("scoped cargo check: {e}"))?;
+                let (ok, stderr, mode) = if scoped.len() == 1
+                    && let Some(cinfo) = self.state.crates.get(&scoped[0])
+                    && self.state.captured_rustc_for(cinfo).is_some()
+                {
+                    // Single-crate signature edit with zero impacted downstream crates:
+                    // bypass Cargo completely and run direct `rustc --emit=metadata` to scratch/.
+                    let scratch_dir = self.root.join(".brs").join("scratch");
+                    let _ = fs::create_dir_all(&scratch_dir);
+                    let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+                    (ok, stderr, "daemon-symbol-direct")
+                } else {
+                    let mut cmd = Command::new("cargo");
+                    cmd.arg("check");
+                    for c in &scoped {
+                        cmd.args(["-p", c]);
+                    }
+                    for flag in crate::check::cargo_lock_offline_flags(&self.root) {
+                        cmd.arg(flag);
+                    }
+                    let out = cmd
+                        .current_dir(&self.root)
+                        .output()
+                        .map_err(|e| format!("scoped cargo check: {e}"))?;
+                    (
+                        out.status.success(),
+                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                        "daemon-symbol-scoped",
+                    )
+                };
                 let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
-                let ok = out.status.success();
-                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
                 if ok {
                     self.symbols = new_symbols;
                     self.stamps = collect_stamps(&self.state);
@@ -408,7 +423,7 @@ impl ResidentWorker {
                     .cloned()
                     .collect();
                 return Ok(CheckReport {
-                    mode: "daemon-symbol-scoped".into(),
+                    mode: mode.into(),
                     elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                     gate_ms,
                     rustc_ms,
