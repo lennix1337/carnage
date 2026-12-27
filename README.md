@@ -30,7 +30,7 @@ Spoiler: Rust does none of that.
 
 When a concrete `fn` body changes without changing its signature (not generic, `#[inline]`, `const`, `async`, or `impl Trait`), downstream crates only ever read its signature from `.rmeta` and never its MIR, so its body cannot affect external types, trait bounds, or coherence.
 
-To test that in practice, we built **`brs`** ([crates/brs/](crates/brs/)), a drop-in check and test runner for any Cargo workspace (`brs check` / `brs test`). It cuts warm `fn` body `check` to **12–15 ms** (**8.3x–46.9x** faster than `cargo check`) and warm `test` to **48 ms** (**27.5x** faster than `cargo test`) with **0 KB/edit** disk churn. Here is how it cuts each slice of waste:
+We built **[brs](crates/brs/)** (`brs check` / `brs test`) to prove this: **12–15 ms** warm checks (**8–47x** vs Cargo) and **48 ms** tests (**27.5x**), with **0 KB/edit** disk churn.
 
 ### Cargo (`~42 ms` + cascades)
 **Waste:** Re-reads manifests, checks fingerprints, and cascades `.rmeta` rebuilds across downstream crates.  
