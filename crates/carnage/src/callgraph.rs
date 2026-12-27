@@ -206,6 +206,9 @@ pub struct SymbolIndex {
     pub exported_hashes: BTreeMap<String, String>,
     /// Exported symbol key (`"<crate>::<symbol>"`) -> downstream crate names referencing it.
     pub reverse_refs: BTreeMap<String, BTreeSet<String>>,
+    /// Upstream crate -> downstream crates that re-export (`pub use <dep>`) or wildcard-import
+    /// (`use <dep>::*` / `use <dep>;`) it, so any changed/removed symbol fails closed to them.
+    pub conservative_rdeps: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn hash_signature(tokens: proc_macro2::TokenStream) -> String {
@@ -275,25 +278,76 @@ fn collect_use_refs(
     norm_to_crate: &BTreeMap<String, String>,
     current_crate: &str,
     reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
+    conservative_rdeps: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     match tree {
         UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
-            collect_use_refs(&p.tree, prefix, norm_to_crate, current_crate, reverse_refs);
+            collect_use_refs(
+                &p.tree,
+                prefix,
+                norm_to_crate,
+                current_crate,
+                reverse_refs,
+                conservative_rdeps,
+            );
             prefix.pop();
         }
         UseTree::Name(n) => {
-            record_external_ref(prefix, &n.ident.to_string(), norm_to_crate, current_crate, reverse_refs);
+            let ident = n.ident.to_string();
+            if prefix.is_empty() {
+                // `use label;` or `pub use label;` — whole-crate import/re-export: fail closed!
+                if let Some(owner) = norm_to_crate.get(&ident)
+                    && owner != current_crate
+                {
+                    conservative_rdeps
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(current_crate.to_string());
+                }
+            } else {
+                record_external_ref(prefix, &ident, norm_to_crate, current_crate, reverse_refs);
+            }
         }
         UseTree::Rename(r) => {
-            record_external_ref(prefix, &r.ident.to_string(), norm_to_crate, current_crate, reverse_refs);
+            let ident = r.ident.to_string();
+            if prefix.is_empty() {
+                if let Some(owner) = norm_to_crate.get(&ident)
+                    && owner != current_crate
+                {
+                    conservative_rdeps
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(current_crate.to_string());
+                }
+            } else {
+                record_external_ref(prefix, &ident, norm_to_crate, current_crate, reverse_refs);
+            }
         }
         UseTree::Group(g) => {
             for item in &g.items {
-                collect_use_refs(item, prefix, norm_to_crate, current_crate, reverse_refs);
+                collect_use_refs(
+                    item,
+                    prefix,
+                    norm_to_crate,
+                    current_crate,
+                    reverse_refs,
+                    conservative_rdeps,
+                );
             }
         }
-        UseTree::Glob(_) => {}
+        UseTree::Glob(_) => {
+            // `use label::*;` — wildcard import: fail closed to this downstream crate!
+            if let Some(first) = prefix.first()
+                && let Some(owner) = norm_to_crate.get(first)
+                && owner != current_crate
+            {
+                conservative_rdeps
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(current_crate.to_string());
+            }
+        }
     }
 }
 
@@ -329,6 +383,7 @@ struct ExternalPathCollector<'a> {
     norm_to_crate: &'a BTreeMap<String, String>,
     current_crate: &'a str,
     reverse_refs: &'a mut BTreeMap<String, BTreeSet<String>>,
+    conservative_rdeps: &'a mut BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'ast> Visit<'ast> for ExternalPathCollector<'_> {
@@ -340,6 +395,7 @@ impl<'ast> Visit<'ast> for ExternalPathCollector<'_> {
             self.norm_to_crate,
             self.current_crate,
             self.reverse_refs,
+            self.conservative_rdeps,
         );
     }
 
@@ -376,11 +432,13 @@ impl SymbolIndex {
         }
 
         let mut reverse_refs = BTreeMap::new();
+        let mut conservative_rdeps = BTreeMap::new();
         for (crate_name, file) in &parsed_files {
             let mut collector = ExternalPathCollector {
                 norm_to_crate: &norm_to_crate,
                 current_crate: crate_name,
                 reverse_refs: &mut reverse_refs,
+                conservative_rdeps: &mut conservative_rdeps,
             };
             collector.visit_file(file);
         }
@@ -388,18 +446,49 @@ impl SymbolIndex {
         Self {
             exported_hashes,
             reverse_refs,
+            conservative_rdeps,
         }
     }
 }
 
-/// Returns only the downstream crates that reference changed or removed exported symbols.
+/// Returns all crates that MUST be re-checked when exported symbols change between `old` and `new`:
+/// - Always includes the defining crate of any added, changed, or removed symbol.
+/// - For changed or removed symbols, includes direct referrers AND any downstream crate that
+///   re-exports (`pub use <dep>`) or wildcard-imports (`use <dep>::*`) the defining crate.
 pub fn impacted_crates_for_symbol_diff(old: &SymbolIndex, new: &SymbolIndex) -> BTreeSet<String> {
     let mut impacted = BTreeSet::new();
+
+    // Added symbols: always re-check the defining crate itself.
+    for sym in new.exported_hashes.keys() {
+        if !old.exported_hashes.contains_key(sym)
+            && let Some((defining_crate, _)) = sym.split_once("::")
+        {
+            impacted.insert(defining_crate.to_string());
+        }
+    }
+
+    // Changed or removed symbols: defining crate + direct referrers + conservative re-exporters.
     for (sym, old_hash) in &old.exported_hashes {
-        if new.exported_hashes.get(sym) != Some(old_hash)
-            && let Some(crates) = old.reverse_refs.get(sym) {
+        if new.exported_hashes.get(sym) != Some(old_hash) {
+            if let Some((defining_crate, _)) = sym.split_once("::") {
+                impacted.insert(defining_crate.to_string());
+                for rdeps in [
+                    old.conservative_rdeps.get(defining_crate),
+                    new.conservative_rdeps.get(defining_crate),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    impacted.extend(rdeps.iter().cloned());
+                }
+            }
+            if let Some(crates) = old.reverse_refs.get(sym) {
                 impacted.extend(crates.iter().cloned());
             }
+            if let Some(crates) = new.reverse_refs.get(sym) {
+                impacted.extend(crates.iter().cloned());
+            }
+        }
     }
     impacted
 }
@@ -433,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn symbol_diff_unreferenced_pub_fn_impacts_zero_crates() {
+    fn symbol_diff_unreferenced_pub_fn_impacts_only_defining_crate() {
         let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bench-ws");
         if !ws.exists() {
             return;
@@ -442,14 +531,15 @@ mod tests {
         let old = SymbolIndex::build(&state);
         let mut new = old.clone();
 
-        // `bench-core::iter_weights` and `bench-core::version_magic` are exported but unreferenced by downstream crates.
+        // `bench-core::iter_weights` is exported but unreferenced by downstream crates.
         assert!(old.exported_hashes.contains_key("bench-core::iter_weights"));
         assert!(!old.reverse_refs.contains_key("bench-core::iter_weights"));
 
         new.exported_hashes
             .insert("bench-core::iter_weights".into(), "changed-hash".into());
         let impacted = impacted_crates_for_symbol_diff(&old, &new);
-        assert!(impacted.is_empty(), "expected 0 impacted crates, got {impacted:?}");
+        let expected: BTreeSet<String> = ["bench-core".to_string()].into_iter().collect();
+        assert_eq!(impacted, expected, "expected only defining crate, got {impacted:?}");
     }
 
     #[test]
@@ -469,12 +559,44 @@ mod tests {
         new.exported_hashes
             .insert("bench-core::compute_score".into(), "changed-hash".into());
         let impacted = impacted_crates_for_symbol_diff(&old, &new);
-        let expected: BTreeSet<String> = ["bench-engine".to_string()].into_iter().collect();
+        let expected: BTreeSet<String> = ["bench-core".to_string(), "bench-engine".to_string()]
+            .into_iter()
+            .collect();
         assert_eq!(impacted, expected);
 
         // Removing a referenced symbol yields the same impacted crate set.
         let mut removed = old.clone();
         removed.exported_hashes.remove("bench-core::compute_score");
         assert_eq!(impacted_crates_for_symbol_diff(&old, &removed), expected);
+    }
+
+    #[test]
+    fn symbol_diff_adding_unused_pub_fn_scopes_to_defining_crate_only() {
+        let old = SymbolIndex::default();
+        let mut new = SymbolIndex::default();
+        new.exported_hashes
+            .insert("label::brand_new_helper".into(), "hash_v1".into());
+        let impacted = impacted_crates_for_symbol_diff(&old, &new);
+        assert_eq!(impacted, BTreeSet::from(["label".to_string()]));
+    }
+
+    #[test]
+    fn symbol_diff_reexport_and_wildcard_rdeps_never_false_green() {
+        let mut old = SymbolIndex::default();
+        old.exported_hashes
+            .insert("label::check_target_name".into(), "hash_v1".into());
+        old.conservative_rdeps
+            .entry("label".into())
+            .or_default()
+            .insert("loading".into());
+        let mut new = old.clone();
+        new.exported_hashes
+            .insert("label::check_target_name".into(), "hash_v2".into());
+        let impacted = impacted_crates_for_symbol_diff(&old, &new);
+        assert!(impacted.contains("label"), "defining crate must always be checked");
+        assert!(
+            impacted.contains("loading"),
+            "downstream crate with `pub use label` must fail closed and be checked"
+        );
     }
 }

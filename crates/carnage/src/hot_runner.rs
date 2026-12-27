@@ -265,8 +265,8 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
         }
 
-        // Build the hot-runner cdylib with `--cfg test` so `#[cfg(test)]` fields/methods
-        // referenced by in-crate `mod tests` compile cleanly.
+        // Build the hot-runner cdylib (never set global RUSTFLAGS="--cfg test", which breaks
+        // third-party crates.io deps like `hashbrown` that gate dev-only imports under #[cfg(test)]).
         let mut build_cmd = Command::new("cargo");
         build_cmd.args(["build", "-p", "__brs_harness"]);
         for flag in crate::check::cargo_lock_offline_flags(&state.root) {
@@ -274,12 +274,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
                 build_cmd.arg(flag);
             }
         }
-        let rustflags = match std::env::var("RUSTFLAGS") {
-            Ok(existing) if !existing.is_empty() => format!("{existing} --cfg test"),
-            _ => "--cfg test".to_string(),
-        };
         let out = build_cmd
-            .env("RUSTFLAGS", rustflags)
             .current_dir(&shadow_root)
             .output()
             .map_err(|e| format!("build hot_runner: {e}"))?;
