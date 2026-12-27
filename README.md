@@ -34,7 +34,7 @@ Measured on an Apple M5 Ultra against a 6-crate workspace with 11 tests ([full m
 | Edit → `check` (p50) | 341.32 ms | 22.96 ms | 0.09 ms file read · 5.3 ms spawn |
 | Edit → `test` (p50) | 1,321.12 ms | 202.09 ms | +3.13 MB/edit disk churn in Cargo |
 
-The gap is not Rust's type system or borrow checker. It is the work Cargo repeats around them.
+The question is how much of that gap is Rust's type system and borrow checker, and how much is repeated work around them. The next three sections test that directly.
 
 ---
 
