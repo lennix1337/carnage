@@ -6,8 +6,7 @@
 
 ---
 
-- [Why Blood Feels Instant](#why-blood-feels-instant)
-- [Why Rust Does Not](#why-rust-does-not)
+- [Why Blood Feels Instant (and Rust Does Not)](#why-blood-feels-instant-and-rust-does-not)
 - [Bringing That to Rust Today](#bringing-that-to-rust-today)
   - [Stopping the Crate Cascade](#stopping-the-crate-cascade)
   - [Skipping the Linker](#skipping-the-linker)
@@ -18,13 +17,11 @@
 
 ---
 
-## Why Blood Feels Instant
+## Why Blood Feels Instant (and Rust Does Not)
 
 When you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`). Even editing a `pub fn` body with an unchanged signature stays fast in Blood (**30.05 ms** check, **221.97 ms** test).
 
----
-
-## Why Rust Does Not
+Spoiler: Rust does none of that.
 
 <p align="center">
   <picture>
