@@ -26,13 +26,19 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let _child = Command::new(exe)
+    let log_dir = ws_dir.join(".carnage");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("daemon.log");
+    let stderr_stdio = std::fs::File::create(&log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+    let mut child = Command::new(exe)
         .arg("daemon")
         .arg("-w")
         .arg(ws_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr_stdio)
         .spawn()
         .map_err(|e| format!("spawn daemon: {e}"))?;
     for _ in 0..600 {
@@ -40,8 +46,21 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         if daemon::send_request(ws_dir, &DaemonRequest::Status).is_ok() {
             return Ok(());
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(format!(
+                "daemon exited early ({status}); see {}:\n{}",
+                log_path.display(),
+                log.trim()
+            ));
+        }
     }
-    Err("daemon did not become ready within 60s".to_string())
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    Err(format!(
+        "daemon did not become ready within 60s; see {}:\n{}",
+        log_path.display(),
+        log.trim()
+    ))
 }
 
 fn main() -> ExitCode {
