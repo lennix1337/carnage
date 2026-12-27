@@ -22,7 +22,7 @@ Rust still pays crate-wide costs for small edits, and reaching hardware-floor ru
 - **`git-mq` & Bazel RBE (`starlift`, 2.33M LOC, 80-core RBE cluster):**
   - **38% of PRs** touch no `pub` signatures.
   - Per body-only batch: **521 -> 6 remote compiles** (**98.8% less compute**), **120.3 s -> 28.7 s** wall (**4.2x faster**), 922 Linux + 377 Windows tests pass, **0 `E0460`**.
-  - Blended across all PRs: **~37% less RBE compute** and **~1.4x higher merge-queue throughput** (0 false greens).
+  - Across all PRs: **~37% less RBE compute** and **1.4x–4.2x potential merge-queue throughput** depending on PR mix (0 false greens).
 
 ## Real OSS Workspaces
 
