@@ -8,8 +8,6 @@
 
 - [Why Blood Feels Instant](#why-blood-feels-instant)
 - [Why Rust Does Not](#why-rust-does-not)
-  - [Cargo vs `rustc`](#cargo-vs-rustc)
-  - [Where the 401 ms Actually Goes](#where-the-401-ms-actually-goes)
 - [Bringing That to Rust Today](#bringing-that-to-rust-today)
   - [Stopping the Crate Cascade](#stopping-the-crate-cascade)
   - [Skipping the Linker](#skipping-the-linker)
@@ -22,29 +20,19 @@
 
 ## Why Blood Feels Instant
 
-When you change one line inside a private function, its signature, callers, and downstream crates do not change.
+When you change one line inside a private function, its signature, callers, and downstream crates do not change. Blood's `query-v2` engine checks only that definition (**22.96 ms**), and its test runner executes only reachable tests (**202.09 ms**, `executed=8 cached=3`):
 
-Blood's `query-v2` engine checks and caches individual definitions (**22.96 ms**), and its test runner runs only the tests reachable from what changed (**202.09 ms**, `executed=8 cached=3`).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/blood-breakdown-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/blood-breakdown-light.svg">
+    <img alt="Profiler flame-chart and donut chart of blood 0.0.24 check on a 1-line private body edit: 22.96 ms total (5.3 ms spawn, 17.7 ms query-v2 single-body check)" src="docs/blood-breakdown-light.svg" width="1060">
+  </picture>
+</p>
 
 ---
 
 ## Why Rust Does Not
-
-### Cargo vs `rustc`
-
-**Cargo** manages the workspace graph and runs **`rustc`** once per crate.
-
-- **Cargo** invalidates `.rmeta` (the crate's compiled type metadata) on any edit and rebuilds downstream crates.
-- **`rustc`** caches `typeck` and `mir_borrowck`, but still re-parses every file, re-encodes `.rmeta`, and writes its dep-graph.
-
-On an Apple M5 Ultra (6-crate workspace, 11 tests, [full logs](docs/benchmarks.md)):
-
-| 1-line edit inside a private function | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | Hardware Floor |
-|---|---:|---:|---:|
-| Edit to `check` (p50) | 341.32 ms | 22.96 ms | 0.09 ms file read, 5.3 ms spawn |
-| Edit to `test` (p50) | 1,321.12 ms | 202.09 ms | +3.13 MB/edit disk churn in Cargo |
-
-### Where the 401 ms Actually Goes
 
 <p align="center">
   <picture>
@@ -53,6 +41,8 @@ On an Apple M5 Ultra (6-crate workspace, 11 tests, [full logs](docs/benchmarks.m
     <img alt="Profiler flame-chart and donut chart of rustc -Z time-passes on a 1-line edit in 503-file tokio: 5.3 ms (1.3%) is required typeck and borrowck of the edited function, while 396 ms (98.7%) is eliminable repeated work" src="docs/time-breakdown-light.svg" width="1060">
   </picture>
 </p>
+
+Outside that single `rustc` run, Cargo also invalidates `.rmeta` (the crate's compiled type metadata) and cascades rebuilds and relinking across downstream crates (**341 ms** check, **1,321 ms** test, `+3.13 MB/edit` — [full logs](docs/benchmarks.md)).
 
 ---
 

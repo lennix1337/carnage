@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 340" width="1060" height="340" role="img" aria-label="Profiler flame-chart and donut chart of blood 0.0.24 check on a 1-line private body edit: 22.96 ms total (5.3 ms spawn, 17.7 ms query-v2 single-body check), with 0 ms spent on untouched files or downstream crates">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+      .ruler { font-size: 10.5px; font-weight: 500; }
+      .flame-lbl { font-size: 11.5px; font-weight: 600; }
+      .center-num { font-size: 24px; font-weight: 700; }
+      .center-sub { font-size: 11px; font-weight: 500; }
+      .lbl { font-size: 13px; font-weight: 600; }
+      .val { font-size: 12px; font-weight: 600; }
+      .pill { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1059" height="339" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <text x="32" y="30" class="sans eyebrow" fill="#8b949e">PROFILER TIMELINE (BLOOD 0.0.24 CHECK · 1-LINE EDIT · 22.96 MS TOTAL ON SAME 401 MS SCALE)</text>
+
+  <line x1="32" y1="44" x2="1028" y2="44" stroke="#30363d" stroke-width="1"/>
+  <text x="32" y="56" class="mono ruler" fill="#6e7681">0 ms</text>
+  <text x="280" y="56" text-anchor="middle" class="mono ruler" fill="#6e7681">100 ms</text>
+  <text x="528" y="56" text-anchor="middle" class="mono ruler" fill="#6e7681">200 ms</text>
+  <text x="777" y="56" text-anchor="middle" class="mono ruler" fill="#6e7681">300 ms</text>
+  <text x="1028" y="56" text-anchor="end" class="mono ruler" fill="#6e7681">401 ms</text>
+
+  <rect x="32" y="64" width="57" height="22" rx="4" fill="#0f291a" stroke="#3fb950"/>
+  <text x="98" y="79" class="mono flame-lbl" fill="#56d364">blood check (22.96 ms) — 378 ms faster than single-crate rustc</text>
+
+  <rect x="32" y="90" width="13" height="32" rx="3" fill="#6e7681"/>
+  <rect x="46" y="90" width="43" height="32" rx="4" fill="#3fb950"/>
+
+  <rect x="92" y="90" width="936" height="32" rx="4" fill="#161b22" stroke="#30363d" stroke-dasharray="5 4"/>
+  <text x="560" y="110" text-anchor="middle" class="mono ruler" fill="#8b949e">378 ms skipped (0 untouched files re-parsed · 0 .rmeta re-encoded · 0 downstream crates invalidated)</text>
+
+  <line x1="32" y1="142" x2="1028" y2="142" stroke="#30363d" stroke-width="1"/>
+
+  <g transform="translate(145,240) rotate(-90)">
+    <circle r="68" cx="0" cy="0" fill="none" stroke="#3fb950" stroke-width="26" stroke-dasharray="329.0 98.3" stroke-dashoffset="0"/>
+    <circle r="68" cx="0" cy="0" fill="none" stroke="#6e7681" stroke-width="26" stroke-dasharray="98.3 329.0" stroke-dashoffset="-329.0"/>
+  </g>
+  <text x="145" y="236" text-anchor="middle" class="sans center-num" fill="#56d364">77%</text>
+  <text x="145" y="253" text-anchor="middle" class="sans center-sub" fill="#8b949e">required work</text>
+
+  <rect x="280" y="164" width="748" height="34" rx="7" fill="#0f291a" stroke="#3fb950"/>
+  <rect x="292" y="175" width="12" height="12" rx="3" fill="#3fb950"/>
+  <text x="312" y="185" class="sans lbl" fill="#56d364">query-v2 single-definition check</text>
+  <rect x="556" y="171" width="88" height="20" rx="10" fill="#0d1117" stroke="#3fb950"/>
+  <text x="600" y="185" text-anchor="middle" class="sans pill" fill="#56d364">REQUIRED</text>
+  <text x="1014" y="185" text-anchor="end" class="mono val" fill="#56d364">17.7 ms (77%)</text>
+
+  <rect x="280" y="212" width="12" height="12" rx="3" fill="#6e7681"/>
+  <text x="300" y="222" class="sans lbl" fill="#e6edf3">Process spawn + store open</text>
+  <text x="1014" y="222" text-anchor="end" class="mono val" fill="#8b949e">5.3 ms (23%)</text>
+
+  <text x="280" y="260" class="sans eyebrow" fill="#6e7681">AVOIDED BY DESIGN</text>
+  <text x="280" y="282" class="mono val" fill="#8b949e">Untouched files: 0 ms · Unused metadata: 0 ms · Downstream cascade: 0 ms</text>
+</svg>
