@@ -17,6 +17,7 @@ extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_middle;
+extern crate rustc_session;
 
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +44,10 @@ impl Callbacks for SvhCallbacks {
             if let Ok(v) = u64::from_str_radix(hex.trim(), 16) {
                 if v != 0 {
                     OVERRIDE_SVH.store(v, Ordering::Relaxed);
-                    config.opts.unstable_opts.metadata_crate_hash = false;
+                    // Prevent inferred cross-crate inlining of small non-#[inline] functions
+                    // so `{ loop {} }` header stubs can never be inlined into downstream crates.
+                    config.opts.unstable_opts.cross_crate_inline_threshold =
+                        rustc_session::config::InliningThreshold::Never;
                     config.override_queries = Some(|_sess, providers| {
                         providers.queries.crate_hash = custom_crate_hash;
                     });
