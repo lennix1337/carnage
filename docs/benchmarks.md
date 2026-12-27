@@ -71,6 +71,36 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 | **Vault property test + 3-step shrink** | **0.347 µs** | 44.15 ms *(VM `test_run`)* | **0.347 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
 | **Deterministic concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | **2.5 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
 
+## 5. Full Gap, Hole & Production Comparison Report
+
+### 5.1 Signature Edits: Rust vs Blood vs `carnage`
+
+| Edit Type | Normal Rust (`cargo`) | Blood 0.0.24 | `carnage` | Winner / Gap |
+|---|---:|---:|---:|---|
+| **Breaking signature edit (`bench-ws`)** | 222.7 ms | **21.9 ms** | 242.6 ms *(fallback)* | **Blood (10.2×)** — definition-level caching; `carnage` fails closed to `cargo` |
+| **Unused `pub fn` (`bazel.rs`, 17 crates)** | 2,800 ms | n/a | **430 ms** *(daemon `SymbolIndex`)* | **`carnage` (6.5×)** — scopes to defining crate only, 0 false greens on re-exports |
+| **Unused `pub fn` (`tokio`, 503 files)** | 2,495 ms | n/a | **1,106 ms** *(one-shot)* | **`carnage` (2.26×)** |
+| **Generics / `const` / `async` / `impl Trait`** | 77.6–116.5 ms | **15.7 ms** | 77.6–116.5 ms *(fallback)* | **Blood (5–7×)** — Rust leaks these bodies into `.rmeta` |
+
+### 5.2 Production Workspaces (`bazel.rs` & `starlift`)
+
+| Workspace | Workload | Baseline | `carnage` | Speedup / Result |
+|---|---|---:|---:|---|
+| **`bazel.rs`** (17 crates, 281 files) | Warm fn-body `check` (`label::check_target_name`) | 2,800 ms | **60–96 ms** | **30×–46×** (`E0308` caught in 96.5 ms) |
+| **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/ladder`) | 11,460 ms | **69–129 ms** | **128.6×** (0 false greens) |
+| **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/label`, `#![forbid(unsafe_code)]`) | 404.9 ms | **51.5–66.8 ms** | **7.9×** (`rc=101` on bug) |
+| **`starlift`** (50+ crates, Bazel RBE) | `carnage header` `.rmeta` (`starlift-common`, `-Dwarnings`) | 180 ms *(hash changes)* | **130 ms** *(identical SHA-256)* | **1.38×** + **100% RBE early cutoff** (39 downstream crates skipped) |
+| **`starlift`** (RBE `linux_amd64_node`) | Bzlmod `@carnage//crates/carnage:carnage_header_test` | n/a | **15/15 PASS in 0.06 s** | Native RBE `linux_amd64` verified |
+
+### 5.3 Known Gaps & Holes (Honest Inventory)
+
+1. **Breaking signature & trait edits:** Blood (21.9 ms) still beats `carnage` (242.6 ms fallback) by ~10× because `rustc` has no definition-granular query cache across invocations.
+2. **Generics, `const fn`, `async fn`, `#[inline]`, `impl Trait`:** `carnage` intentionally fails closed to `cargo` (same speed as normal Rust) so it never produces false greens. Workaround: extract hot logic into concrete `*_inner` helpers.
+3. **Monolithic crates (`tokio`, 503 files):** Even with `carnage-driver` (`typeck + borrowck` = 5.30 ms), `rustc`'s serial parse + macro-expand + resolve phase costs ~183 ms. Workaround: split monolithic crates.
+4. **Cold builds (`target/` clean):** `carnage` adds ~5% one-time flag-capture overhead on the first cold run; real cold-build wins require `sccache`, `lld`/`mold`, or Bazel RBE.
+5. **Non-`pub` private items in `carnage header`:** Stripping `#[cfg(test)]` is shipped (`85ebe55`), but stripping unreferenced private `fn`/`mod` items is not yet implemented (would raise `starlift` overnight early-cutoff hit rate from 6.2% toward ~36%).
+6. **Warm `carnage test` on `ripgrep`/`clap`/`ratatui`/`tokio`:** `oss_bench` currently measures `cargo test --workspace --lib` as baseline; daemon `hot_runner` test numbers are measured on `bench-ws` (48.02 ms) and `bazel.rs` (51.5–129 ms), not yet across all 4 OSS repos.
+
 ## Reproduce
 
 ```bash
