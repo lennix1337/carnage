@@ -18,7 +18,7 @@ My career constantly finds me working on build systems. I have picked up a few t
 
 ## Real OSS Workspaces
 
-Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes):
+Warm 1-line function-body `check` (p50, Apple M5 Ultra, zero project changes — [bottleneck analysis & `rust-lang` prior art](docs/oss-workspaces.md)):
 
 | Project | Rust (`cargo check`) | `carnage` (Rust) | Improvement |
 |---|---:|---:|---:|
