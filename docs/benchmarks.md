@@ -67,9 +67,9 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 | **1-line body edit -> `test` (p50 / p95)** | 1,321.12 ms / 1,338.48 ms | 202.09 ms / 1,824.52 ms | **48.02 ms** / **50.40 ms** | Both run 8 impacted tests & skip/cache 3 (**4.21×** faster p50, **36×** faster p95) |
 | **50 MB SIMD byte scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**) | Identical worst-case needle at byte 52,428,799 |
 | **1M-row `Star` -> `StarSoA` pack (`--release`)** | 0.934 ms | **0.701 ms** | 0.934 ms | `StarSoA::with_capacity(1_000_000)` vs Blood `@derive(Copy, std.SoA)` |
-| **Airlock BFS model check** | **0.498 µs** | — | **0.498 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
-| **Vault property test + 3-step shrink** | **0.347 µs** | — | **0.347 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
-| **Deterministic concurrency (4 scenarios)** | **2.5 ns** | — | **2.5 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
+| **Airlock BFS model check** | **0.498 µs** | `verify.Model` unbound in 0.0.24 | **0.498 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
+| **Vault property test + 3-step shrink** | **0.347 µs** | 44.15 ms *(VM `test_run`)* | **0.347 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
+| **Deterministic concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | **2.5 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
 
 ## Reproduce
 

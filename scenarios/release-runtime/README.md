@@ -12,11 +12,11 @@ Every Blood runtime feature tested in the 12 official examples maps directly ont
 
 | Release workload (`--release`) | Rust 1.101.0 | Blood 0.0.24 | Bench |
 |---|---:|---:|---|
-| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GB/s)** | 0.592 ms (82.5 GB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
+| **50 MB NEON SIMD scan** | **0.534 ms (91.4 GiB/s)** | 0.592 ms (82.5 GiB/s) | [effects_and_simd.rs](../../examples/src/effects_and_simd.rs) |
 | **1M-row `Star` -> `StarSoA` pack** | 0.934 ms | **0.701 ms** | [derive_soa.rs](../../examples/src/derive_soa.rs) |
-| **Airlock BFS model check** | **0.498 us** | n/a | [airlock.rs](../../examples/src/airlock.rs) |
-| **Vault property shrink** | **0.347 us** | n/a | [shrinking.rs](../../examples/src/shrinking.rs) |
-| **Concurrency (4 scenarios)** | **2.5 ns** | n/a | [concurrency.rs](../../examples/src/concurrency.rs) |
+| **Airlock BFS model check** | **0.498 us** | `verify.Model` unbound in 0.0.24 | [airlock.rs](../../examples/src/airlock.rs) |
+| **Vault property shrink** | **0.347 us** | 44.15 ms *(VM `test_run`)* | [shrinking.rs](../../examples/src/shrinking.rs) |
+| **Concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | [concurrency.rs](../../examples/src/concurrency.rs) |
 
 Here's how,
 
