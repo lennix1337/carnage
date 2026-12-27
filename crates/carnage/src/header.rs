@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -467,6 +468,204 @@ fn expand_paramfiles(rustc_args: &[String]) -> Vec<String> {
         expanded.push(a.clone());
     }
     expanded
+}
+
+/// Extracts top-level symbol names imported or referenced from `dep_crate_ident` across
+/// `consumer_srcs`. Fails closed (`None`) on parse errors or glob imports (`use dep::*;`).
+pub fn extract_consumer_used_symbols(
+    consumer_srcs: &[&str],
+    dep_crate_ident: &str,
+) -> Option<BTreeSet<String>> {
+    struct ConsumerVisitor<'a> {
+        dep: &'a str,
+        used: BTreeSet<String>,
+        glob_or_ambiguous: bool,
+    }
+
+    impl<'a> ConsumerVisitor<'a> {
+        fn collect_use_tree(&mut self, tree: &syn::UseTree, matched_dep: bool) {
+            match tree {
+                syn::UseTree::Path(p) => {
+                    let ident = p.ident.to_string();
+                    if matched_dep {
+                        self.used.insert(ident);
+                    } else if ident == self.dep {
+                        self.collect_use_tree(&p.tree, true);
+                    }
+                }
+                syn::UseTree::Name(n) => {
+                    if matched_dep {
+                        self.used.insert(n.ident.to_string());
+                    }
+                }
+                syn::UseTree::Rename(r) => {
+                    if matched_dep {
+                        self.used.insert(r.ident.to_string());
+                    }
+                }
+                syn::UseTree::Glob(_) => {
+                    if matched_dep {
+                        self.glob_or_ambiguous = true;
+                    }
+                }
+                syn::UseTree::Group(g) => {
+                    for sub in &g.items {
+                        self.collect_use_tree(sub, matched_dep);
+                    }
+                }
+            }
+        }
+    }
+
+    impl<'ast, 'a> Visit<'ast> for ConsumerVisitor<'a> {
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            self.collect_use_tree(&node.tree, false);
+        }
+
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            let mut segs = node.segments.iter();
+            if let Some(first) = segs.next()
+                && first.ident == self.dep
+                && let Some(second) = segs.next()
+            {
+                self.used.insert(second.ident.to_string());
+            }
+            syn::visit::visit_path(self, node);
+        }
+    }
+
+    let mut visitor = ConsumerVisitor {
+        dep: dep_crate_ident,
+        used: BTreeSet::new(),
+        glob_or_ambiguous: false,
+    };
+    for src in consumer_srcs {
+        let parsed = syn::parse_file(src).ok()?;
+        visitor.visit_file(&parsed);
+        if visitor.glob_or_ambiguous {
+            return None;
+        }
+    }
+    Some(visitor.used)
+}
+
+fn top_level_item_ident(item: &Item) -> Option<String> {
+    match item {
+        Item::Fn(i) => Some(i.sig.ident.to_string()),
+        Item::Struct(i) => Some(i.ident.to_string()),
+        Item::Enum(i) => Some(i.ident.to_string()),
+        Item::Trait(i) => Some(i.ident.to_string()),
+        Item::Type(i) => Some(i.ident.to_string()),
+        Item::Const(i) => Some(i.ident.to_string()),
+        Item::Static(i) => Some(i.ident.to_string()),
+        Item::Mod(i) => Some(i.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// Prunes unreferenced `pub` items from `src` for a specific consumer's `used_symbols`
+/// (after stripping concrete bodies), keeping all transitive type/trait dependencies and
+/// `impl` blocks for kept types/traits. Fails closed (`None`) on parse errors.
+pub fn prune_pub_items_for_consumer(src: &str, used_symbols: &BTreeSet<String>) -> Option<String> {
+    let stripped = strip_concrete_bodies(src)?;
+    let mut file = syn::parse_file(&stripped).ok()?;
+
+    let mut kept: Vec<bool> = file
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Use(_) | Item::ExternCrate(_) | Item::Macro(_) => true,
+            Item::Impl(_) => false,
+            _ => top_level_item_ident(item)
+                .map(|name| used_symbols.contains(&name))
+                .unwrap_or(true),
+        })
+        .collect();
+
+    loop {
+        let kept_names: BTreeSet<String> = file
+            .items
+            .iter()
+            .zip(kept.iter())
+            .filter(|(_, is_kept)| **is_kept)
+            .filter_map(|(item, _)| top_level_item_ident(item))
+            .collect();
+        let kept_tokens: String = file
+            .items
+            .iter()
+            .zip(kept.iter())
+            .filter(|(_, is_kept)| **is_kept)
+            .map(|(item, _)| item.to_token_stream().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut changed = false;
+        for (item, is_kept) in file.items.iter().zip(kept.iter_mut()) {
+            if *is_kept {
+                continue;
+            }
+            match item {
+                Item::Impl(imp) => {
+                    let ty_tokens = imp.self_ty.to_token_stream().to_string();
+                    let tr_tokens = imp
+                        .trait_
+                        .as_ref()
+                        .map(|(_, p, _)| p.to_token_stream().to_string())
+                        .unwrap_or_default();
+                    if kept_names
+                        .iter()
+                        .any(|n| ty_tokens.contains(n.as_str()) || tr_tokens.contains(n.as_str()))
+                    {
+                        *is_kept = true;
+                        changed = true;
+                    }
+                }
+                _ => {
+                    if let Some(name) = top_level_item_ident(item)
+                        && kept_tokens.contains(&name)
+                    {
+                        *is_kept = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut keep_iter = kept.into_iter();
+    file.items.retain(|_| keep_iter.next().unwrap_or(true));
+    Some(file.to_token_stream().to_string())
+}
+
+/// Computes a pinned crate-identity SVH (`hash(crate_name, target, edition, cfg)`) so a
+/// consumer-filtered `.rmeta` and the full `.rlib` share the same SVH with zero `E0460`.
+pub fn compute_pinned_crate_svh_hex(rustc_args: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"CARNAGE_SVH_PINNED_V1:\n");
+    let expanded = expand_paramfiles(rustc_args);
+    let mut i = 0;
+    while i < expanded.len() {
+        let a = &expanded[i];
+        match a.as_str() {
+            "--crate-name" | "--edition" | "--target" | "--cfg" => {
+                if let Some(val) = expanded.get(i + 1) {
+                    hasher.update(a.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(val.as_bytes());
+                    hasher.update(b"\n");
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let hex = hasher.finalize().to_hex();
+    hex[..16].to_string()
 }
 
 /// Computes the deterministic interface SVH incorporating `.rs` interface hashes, non-`.rs`
@@ -1439,5 +1638,95 @@ pub fn api() -> S { S }
             "Action A (RustcMetadata) and Action B (Rustc) must compute identical CARNAGE_SVH_HEX"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_consumer_used_symbols_fails_closed_on_glob_import() {
+        let consumer_ok = r#"
+            use win32_core::{Handle, NtStatus};
+            pub fn run() -> u32 { win32_core::check_handle(Handle(1)) }
+        "#;
+        let used = extract_consumer_used_symbols(&[consumer_ok], "win32_core").unwrap();
+        assert!(used.contains("Handle"));
+        assert!(used.contains("NtStatus"));
+        assert!(used.contains("check_handle"));
+
+        let consumer_glob = "use win32_core::*; pub fn f() {}";
+        assert!(
+            extract_consumer_used_symbols(&[consumer_glob], "win32_core").is_none(),
+            "glob import must fail closed to None"
+        );
+    }
+
+    #[test]
+    fn prune_pub_items_for_consumer_drops_unused_and_keeps_transitive_deps() {
+        let crate_a_v1 = r#"
+            pub struct Inner(pub u32);
+            pub struct Handle(pub Inner);
+            impl Handle {
+                pub fn raw(&self) -> u32 { self.0.0 }
+            }
+            pub fn check_handle(h: Handle) -> u32 { h.raw() }
+            pub fn unused_audio_api(x: i32) -> i32 { x + 1 }
+            pub struct UnusedComObj { pub id: u64 }
+        "#;
+        let crate_a_v2_unused_sig_edit = r#"
+            pub struct Inner(pub u32);
+            pub struct Handle(pub Inner);
+            impl Handle {
+                pub fn raw(&self) -> u32 { self.0.0 }
+            }
+            pub fn check_handle(h: Handle) -> u32 { h.raw() }
+            pub fn unused_audio_api(x: i64, y: &str) -> Result<i64, String> { Ok(x) }
+            pub struct UnusedComObj { pub id: u128, pub name: String }
+        "#;
+        let crate_a_v3_used_sig_edit = r#"
+            pub struct Inner(pub u32);
+            pub struct Handle(pub Inner);
+            impl Handle {
+                pub fn raw(&self) -> u32 { self.0.0 }
+            }
+            pub fn check_handle(h: Handle, extra: bool) -> u32 { h.raw() }
+            pub fn unused_audio_api(x: i32) -> i32 { x + 1 }
+            pub struct UnusedComObj { pub id: u64 }
+        "#;
+
+        let consumer_b = "use win32_core::check_handle; pub fn f(h: win32_core::Handle) -> u32 { check_handle(h) }";
+        let used = extract_consumer_used_symbols(&[consumer_b], "win32_core").unwrap();
+
+        let p1 = prune_pub_items_for_consumer(crate_a_v1, &used).unwrap();
+        let p2 = prune_pub_items_for_consumer(crate_a_v2_unused_sig_edit, &used).unwrap();
+        let p3 = prune_pub_items_for_consumer(crate_a_v3_used_sig_edit, &used).unwrap();
+
+        assert!(p1.contains("struct Inner"), "transitive type dep Inner must be kept");
+        assert!(p1.contains("impl Handle"), "impl block for kept type Handle must be kept");
+        assert!(!p1.contains("unused_audio_api"), "unused pub fn must be pruned");
+        assert!(!p1.contains("UnusedComObj"), "unused pub struct must be pruned");
+        assert_eq!(p1, p2, "editing unused pub fn/struct must produce bit-identical pruned header");
+        assert_ne!(p1, p3, "editing used pub fn signature must change pruned header");
+    }
+
+    #[test]
+    fn pinned_svh_matches_across_pruned_rmeta_and_full_rlib_args() {
+        let args_rmeta = vec![
+            "--crate-name".into(),
+            "win32_core".into(),
+            "--edition".into(),
+            "2021".into(),
+            "--emit=metadata".into(),
+        ];
+        let args_rlib = vec![
+            "--crate-name".into(),
+            "win32_core".into(),
+            "--edition".into(),
+            "2021".into(),
+            "-C".into(),
+            "opt-level=3".into(),
+            "--emit=link".into(),
+        ];
+        let s1 = compute_pinned_crate_svh_hex(&args_rmeta);
+        let s2 = compute_pinned_crate_svh_hex(&args_rlib);
+        assert_eq!(s1.len(), 16);
+        assert_eq!(s1, s2, "pinned SVH must match across pruned .rmeta and full .rlib");
     }
 }
