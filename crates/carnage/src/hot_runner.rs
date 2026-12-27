@@ -374,6 +374,14 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
                 build_cmd.arg(flag);
             }
         }
+        // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
+        // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
+        if cfg!(target_os = "macos")
+            && std::env::var_os("CC").is_none()
+            && Path::new("/usr/bin/clang").exists()
+        {
+            build_cmd.env("CC", "/usr/bin/clang");
+        }
         let out = build_cmd
             .env("RUSTC_WORKSPACE_WRAPPER", &exe)
             .env("CARNAGE_SHADOW_CFG_TEST", "1")
