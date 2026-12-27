@@ -5,6 +5,7 @@ exports_files([
     "Cargo.lock",
     "Cargo.Bazel.lock",
     "examples/Cargo.toml",
+    "crates/carnage-svh-driver/src/main.rs",
 ])
 
 alias(

@@ -433,6 +433,42 @@ pub fn compute_tree_interface_svh_hex(src_dir: &Path) -> Result<String, String> 
     compute_tree_interface_svh_hex_with_args(src_dir, &[])
 }
 
+fn is_codegen_only_c_flag(val: &str) -> bool {
+    let key = val.split('=').next().unwrap_or(val).trim();
+    matches!(
+        key,
+        "opt-level"
+            | "codegen-units"
+            | "debuginfo"
+            | "embed-bitcode"
+            | "linker"
+            | "strip"
+            | "lto"
+            | "incremental"
+            | "extra-filename"
+            | "metadata"
+    )
+}
+
+fn expand_paramfiles(rustc_args: &[String]) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(rustc_args.len());
+    for a in rustc_args {
+        if let Some(pf_path) = a.strip_prefix('@')
+            && let Ok(raw) = fs::read_to_string(pf_path)
+        {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    expanded.push(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        expanded.push(a.clone());
+    }
+    expanded
+}
+
 /// Computes the deterministic interface SVH incorporating `.rs` interface hashes, non-`.rs`
 /// assets in `src_dir`, and interface-affecting `rustc` CLI flags + `--extern` dependency digests.
 pub fn compute_tree_interface_svh_hex_with_args(
@@ -462,19 +498,16 @@ pub fn compute_tree_interface_svh_hex_with_args(
         hasher.update(b"\n");
     }
 
-    // Hash interface-affecting rustc flags and `--extern` dependency digests (skipping
-    // output/path/emit flags that differ between header-rmeta and full-rlib compilations).
+    // Expand `@paramfile` arguments so Action A (`RustcMetadata`) and Action B (`Rustc`)
+    // hash the exact same interface-affecting flags and `--extern` dependency digests.
+    let expanded_args = expand_paramfiles(rustc_args);
     let mut i = 0;
-    while i < rustc_args.len() {
-        let a = &rustc_args[i];
+    while i < expanded_args.len() {
+        let a = &expanded_args[i];
         match a.as_str() {
             "--cfg" | "--edition" | "--target" | "--crate-name" | "--crate-type" | "-C" => {
-                if let Some(val) = rustc_args.get(i + 1) {
-                    if !(a == "-C"
-                        && (val.starts_with("incremental=")
-                            || val.starts_with("extra-filename=")
-                            || val.starts_with("metadata=")))
-                    {
+                if let Some(val) = expanded_args.get(i + 1) {
+                    if !(a == "-C" && is_codegen_only_c_flag(val)) {
                         hasher.update(b"FLAG:");
                         hasher.update(a.as_bytes());
                         hasher.update(b"=");
@@ -486,7 +519,7 @@ pub fn compute_tree_interface_svh_hex_with_args(
                 }
             }
             "--extern" => {
-                if let Some(spec) = rustc_args.get(i + 1) {
+                if let Some(spec) = expanded_args.get(i + 1) {
                     hasher.update(b"EXTERN:");
                     if let Some((name, path_str)) = spec.split_once('=') {
                         hasher.update(name.as_bytes());
@@ -503,7 +536,13 @@ pub fn compute_tree_interface_svh_hex_with_args(
                 }
             }
             _ => {
-                if a.starts_with("--cfg=")
+                if let Some(c_val) = a.strip_prefix("-C") {
+                    if !c_val.is_empty() && !is_codegen_only_c_flag(c_val) {
+                        hasher.update(b"FLAG:-C=");
+                        hasher.update(c_val.as_bytes());
+                        hasher.update(b"\n");
+                    }
+                } else if a.starts_with("--cfg=")
                     || a.starts_with("--edition=")
                     || a.starts_with("--target=")
                     || a.starts_with("--crate-name=")
@@ -1334,5 +1373,71 @@ pub fn api() -> S { S }
         let out = strip_concrete_bodies(src).unwrap();
         assert!(out.contains("sneaky_const"), "const impl mod must not be dropped: {out}");
         assert!(out.contains("sneaky_attr"), "proc-macro mod must not be dropped: {out}");
+    }
+
+    #[test]
+    fn action_a_and_action_b_paramfiles_compute_identical_carnage_svh_hex() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_svh_parity_pf_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub fn answer(x: u64) -> u64 { x + 1 }\n").unwrap();
+
+        let pf_a = base.join("action_a.params");
+        let pf_b = base.join("action_b.params");
+        fs::write(
+            &pf_a,
+            format!(
+                "--crate-name\ndemo\n--edition=2021\n--crate-type=lib\n-Copt-level=0\n-Ccodegen-units=1\n--emit=dep-info,metadata,link\n{}\n",
+                lib_rs.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &pf_b,
+            format!(
+                "--crate-name\ndemo\n--edition=2021\n--crate-type=lib\n-Copt-level=3\n-Ccodegen-units=16\n-Cdebuginfo=2\n-Clto=thin\n--emit=dep-info,link\n{}\n",
+                lib_rs.display()
+            ),
+        )
+        .unwrap();
+
+        let out_a = base.join("svh_a.txt");
+        let out_b = base.join("svh_b.txt");
+        let args_a = vec![
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("printf '%s' \"$CARNAGE_SVH_HEX\" > {}", out_a.display()),
+            "--rustc-quit-on-rmeta".to_string(),
+            "true".to_string(),
+            "--".to_string(),
+            "rustc".to_string(),
+            format!("@{}", pf_a.display()),
+        ];
+        let args_b = vec![
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("printf '%s' \"$CARNAGE_SVH_HEX\" > {}", out_b.display()),
+            "--".to_string(),
+            "rustc".to_string(),
+            format!("@{}", pf_b.display()),
+        ];
+        assert_eq!(run_header_wrapper_inner(&args_a, true), ExitCode::SUCCESS);
+        assert_eq!(run_header_wrapper_inner(&args_b, true), ExitCode::SUCCESS);
+
+        let svh_a = fs::read_to_string(&out_a).unwrap();
+        let svh_b = fs::read_to_string(&out_b).unwrap();
+        assert_eq!(svh_a.len(), 16, "Action A SVH must be 16 hex chars: {svh_a:?}");
+        assert_eq!(
+            svh_a, svh_b,
+            "Action A (RustcMetadata) and Action B (Rustc) must compute identical CARNAGE_SVH_HEX"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
