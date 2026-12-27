@@ -4,7 +4,7 @@
   Inspired by <a href="https://blood-lang.org/">Blood</a>. A vibe-coding hack to test ideas in real Rust, not a competitor to Blood or Cargo.
 </p>
 
-Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`brs`).
+Blood feels instant because it isolates work per definition and encourages fast patterns by default, while Rust still pays crate-wide costs for small edits. This repo measures that gap, explores how to bring those speedups back into Rust without giving up Rust's safety or ecosystem, and ships a working prototype (`carnage`).
 
 ## Findings
 
@@ -27,7 +27,7 @@ git clone git@github.com:stefanpenner/carnage.git
 cd carnage
 ./scripts/install.sh
 
-brs check -w /path/to/workspace    # fast function-body check
-brs test  -w /path/to/workspace    # hot-patched, scoped tests
-cargo bench -p blood-examples      # divan release runtime benchmarks
+carnage check -w /path/to/workspace    # fast function-body check
+carnage test  -w /path/to/workspace    # hot-patched, scoped tests
+cargo bench -p blood-examples          # divan release runtime benchmarks
 ```

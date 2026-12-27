@@ -1,12 +1,12 @@
-# AGENTS.md — `carnage` (`brs`)
+# AGENTS.md — `carnage`
 
-Quick instructions for coding agents installing or running `carnage` (`brs`) on a Rust workspace.
+Quick instructions for coding agents installing or running `carnage` on a Rust workspace.
 
 ## 1. Install
 
 ```bash
 ./scripts/install.sh
-brs doctor
+carnage doctor
 ```
 
 Optional: enable the 12–15 ms resident nightly `brs-driver` fast path:
@@ -19,11 +19,11 @@ rustup toolchain install nightly --profile minimal --component rustc-dev
 ## 2. Run on Any Cargo Workspace
 
 ```bash
-brs daemon -w /path/to/workspace &   # start resident worker
-brs check  -w /path/to/workspace     # warm function-body check
-brs test   -w /path/to/workspace     # Cranelift hot-patched, scoped tests
-brs status -w /path/to/workspace     # inspect cache hits and driver status
-brs stop   -w /path/to/workspace     # stop resident worker
+carnage daemon -w /path/to/workspace &   # start resident worker
+carnage check  -w /path/to/workspace     # warm function-body check
+carnage test   -w /path/to/workspace     # Cranelift hot-patched, scoped tests
+carnage status -w /path/to/workspace     # inspect cache hits and driver status
+carnage stop   -w /path/to/workspace     # stop resident worker
 ```
 
 ## 3. Verify & Benchmark This Repo
@@ -36,6 +36,6 @@ cargo bench -p blood-examples                   # divan release runtime benchmar
 
 ## 4. Safety Invariants
 
-- `brs check` writes only to `.brs/scratch/` and never modifies Cargo's `target/`.
+- `carnage check` writes only to `.brs/scratch/` and never modifies Cargo's `target/`.
 - Any edit to signatures, `pub` items, generics, `const fn`, `async fn`, `#[inline]`, `impl Trait`, macros, `static`/`const`, or syntax fails closed to full `cargo`.
 - See `docs/soundness.md` for the full fail-closed contract.

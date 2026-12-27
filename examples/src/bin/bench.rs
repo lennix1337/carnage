@@ -37,11 +37,11 @@ fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
 }
 
 fn find_brs() -> PathBuf {
-    let local = PathBuf::from("target/release/brs");
+    let local = PathBuf::from("target/release/carnage");
     if local.exists() {
         return local;
     }
-    PathBuf::from("brs")
+    PathBuf::from("carnage")
 }
 
 fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {

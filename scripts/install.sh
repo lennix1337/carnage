@@ -5,10 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${BRS_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$BIN_DIR"
 
-echo "==> Building brs (stable)..."
+echo "==> Building carnage (stable)..."
 cargo build --release --manifest-path "$ROOT/Cargo.toml"
-cp "$ROOT/target/release/brs" "$BIN_DIR/brs"
-echo "    installed $BIN_DIR/brs"
+cp "$ROOT/target/release/carnage" "$BIN_DIR/carnage"
+echo "    installed $BIN_DIR/carnage"
 
 if rustup toolchain list | grep -q '^nightly'; then
     echo "==> Building brs-driver (nightly rustc_private)..."
@@ -27,4 +27,4 @@ else
     echo "    rustup toolchain install nightly --profile minimal --component rustc-dev"
 fi
 
-echo "==> Done. Run: brs doctor"
+echo "==> Done. Run: carnage doctor"

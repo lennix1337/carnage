@@ -72,11 +72,11 @@ fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
 }
 
 fn find_brs() -> PathBuf {
-    let local = PathBuf::from("target/release/brs");
+    let local = PathBuf::from("target/release/carnage");
     if local.exists() {
         return local;
     }
-    PathBuf::from("brs")
+    PathBuf::from("carnage")
 }
 
 fn ensure_clone(target: &OssTarget) -> Result<PathBuf, String> {
