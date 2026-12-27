@@ -203,6 +203,21 @@ fn exec_passthrough(rustc: &str, args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
 
+    fn resolve_rustc() -> String {
+        let raw = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        if Path::new(&raw).exists() {
+            return raw;
+        }
+        // Under Bazel test sandboxes, `$(RUSTC)` is an execpath (`bazel-out/.../external/<repo>/...`).
+        if let Some((_, rest)) = raw.split_once("external/") {
+            let candidate = PathBuf::from("..").join(rest);
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        raw
+    }
+
     #[test]
     fn header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit() {
         let base = std::env::temp_dir().join(format!("carnage_turbine_test_{}", std::process::id()));
@@ -217,9 +232,10 @@ mod tests {
         let rmeta_v2 = out_dir.join("libdemo_v2.rmeta");
         let rmeta_v3 = out_dir.join("libdemo_v3.rmeta");
 
+        let rustc = resolve_rustc();
         let emit = |out: &Path| {
             let args = vec![
-                "rustc".to_string(),
+                rustc.clone(),
                 "--crate-name".to_string(),
                 "demo".to_string(),
                 "--edition".to_string(),
@@ -280,12 +296,13 @@ mod tests {
         fs::write(&lib_rs, "pub fn one_line(x: usize) -> usize { x + 180 }\n").unwrap();
         let rmeta = out_dir.join("libpw.rmeta");
 
-        // Simulate `rules_rust` process_wrapper invocation using `/usr/bin/env -- rustc ...`
+        // Simulate `rules_rust` process_wrapper invocation using `/usr/bin/env -- <rustc> ...`
+        let rustc = resolve_rustc();
         let args = vec![
             "--".to_string(),
             "/usr/bin/env".to_string(),
             "--".to_string(),
-            "rustc".to_string(),
+            rustc,
             "--crate-name".to_string(),
             "pw_demo".to_string(),
             "--edition".to_string(),

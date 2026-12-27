@@ -3,6 +3,8 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "Cargo.toml",
     "Cargo.lock",
+    "Cargo.Bazel.lock",
+    "examples/Cargo.toml",
 ])
 
 alias(

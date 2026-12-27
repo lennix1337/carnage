@@ -3,6 +3,8 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["Cargo.toml"])
+
 # Lightweight pure-Rust `carnage-header` ("Bazel Turbine for Rust") binary.
 # Builds natively for any Bazel exec platform (macOS arm64, Linux x86_64 RBE)
 # with zero Cranelift or C dependencies.
@@ -26,6 +28,11 @@ rust_binary(
 rust_test(
     name = "carnage_header_test",
     crate = ":carnage_header",
+    data = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
+    env = {
+        "RUSTC": "$(RUSTC)",
+    },
+    toolchains = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
 )
 
 rust_binary(
