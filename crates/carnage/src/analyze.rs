@@ -112,14 +112,6 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 suggestion: "Enable `lld` or `mold` in `.bazelrc` for faster fastbuild/test linking".to_string(),
             });
         }
-        if !active_rc.contains("prefer-dynamic") && !active_rc.contains("dynamic_mode") {
-            gaps.push(BuildConfigGap {
-                build_system: "bazel".to_string(),
-                check: "dynamic_linking".to_string(),
-                file: ".bazelrc".to_string(),
-                suggestion: "Enable dev dynamic linking (`-C prefer-dynamic` / `dynamic_mode`) in `.bazelrc` fastbuild to cut test relink time".to_string(),
-            });
-        }
         if !active_rc.contains("pipelined_compilation") {
             gaps.push(BuildConfigGap {
                 build_system: "bazel".to_string(),
@@ -865,8 +857,8 @@ mod tests {
         fs::write(tmp.join("MODULE.bazel"), "module(name = \"demo\")\n").unwrap();
         let gaps = audit_build_config(&tmp);
         assert!(gaps.iter().any(|g| g.build_system == "cargo" && g.check == "dynamic_linking"));
-        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "dynamic_linking"));
         assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "fast_linker"));
+        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "carnage_header"));
 
         fs::create_dir_all(tmp.join(".cargo")).unwrap();
         fs::write(
@@ -876,7 +868,7 @@ mod tests {
         .unwrap();
         fs::write(
             tmp.join(".bazelrc"),
-            "build --linkopt=-fuse-ld=lld --dynamic_mode=fully --@rules_rust//rust/settings:pipelined_compilation=true --extra_toolchains=@carnage//crates/carnage:carnage_header\n",
+            "build --linkopt=-fuse-ld=lld --@rules_rust//rust/settings:pipelined_compilation=true --extra_toolchains=@carnage//crates/carnage:carnage_header\n",
         )
         .unwrap();
         let clean = audit_build_config(&tmp);
