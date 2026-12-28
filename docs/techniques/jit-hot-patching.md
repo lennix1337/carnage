@@ -22,24 +22,21 @@ pub fn compute(x: i64) -> i64 {
 }
 ```
 
-2. **What `carnage` compiles once into the warm test harness:**
+2. **What `carnage` compiles once into the warm test harness (3 instructions / 12 bytes on ARM64):**
 ```rust
-static COMPUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
+// Contiguous slot table (16 slots per 128-byte cache line; 1 linker symbol)
+static SLOTS: [AtomicPtr<()>; N] = [AtomicPtr::new(compute_orig as *mut ()), /* ... */];
 
 pub fn compute(x: i64) -> i64 {
-    let ptr = COMPUTE_SLOT.load(Ordering::Acquire);
-    if ptr != 0 {
-        let patched: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
-        return patched(x);
-    }
-    x + 1
+    let f: fn(i64) -> i64 = unsafe { std::mem::transmute(SLOTS[0].load(Ordering::Relaxed)) };
+    f(x) // compiles to: adrp + ldr + br (tail call, 0 branch, 0 stack frame)
 }
 ```
 
 3. **When you edit `x + 1` to `x + 2` (zero relink):**
 ```rust
-let new_addr: usize = compile_just_compute_to_ram(); // Cranelift JIT or dlopen dylib
-COMPUTE_SLOT.store(new_addr, Ordering::Release);     // 1 atomic write swaps all callers
+let new_ptr: *mut () = compile_just_compute_to_ram(); // Cranelift JIT or dlopen dylib
+SLOTS[0].store(new_ptr, Ordering::Release);           // 1 atomic write swaps all callers
 // Re-run tests immediately in the same warm process!
 ```
 

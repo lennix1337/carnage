@@ -1084,7 +1084,7 @@ fn transform_crate_lib(
                         .join("\n");
 
                     out.push_str(&format!(
-                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Acquire);\n    if __brs_p != 0 {{\n        let __brs_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __brs_p != 0 {{\n        let __brs_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
                     ));
 
                     patch_arms.push(format!(
@@ -1298,7 +1298,7 @@ block = { path = "third_party/block" }
         assert!(patchable.contains("demo::is_valid"));
         assert!(out.contains("pub fn is_valid"));
         assert!(out.contains("extern \"C\" fn(u64, i32) -> bool"));
-        assert!(out.contains("Ordering::Acquire"));
+        assert!(out.contains("Ordering::Relaxed"));
         assert!(patch_arms[0].contains("Ordering::Release"));
     }
 
@@ -1446,7 +1446,7 @@ cyclic_parent = { path = "../cyclic_parent" }
         .unwrap();
         assert!(patchable.contains("label::check_target_name"));
         assert!(out.contains("let __brs_f: fn(& str) -> Result < () , String >"));
-        assert!(out.contains("Ordering::Acquire"));
+        assert!(out.contains("Ordering::Relaxed"));
     }
 
     #[test]
