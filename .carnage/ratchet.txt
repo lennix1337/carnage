@@ -2,6 +2,7 @@
 build_config bazel::carnage_header
 build_config bazel::fast_linker
 build_config bazel::pipelined_compilation
+build_config cargo::cranelift
 build_config cargo::dynamic_linking
 build_config cargo::fast_linker
 dep allocator-api2
@@ -78,6 +79,9 @@ dep windows_x86_64_gnu
 dep windows_x86_64_gnullvm
 dep windows_x86_64_msvc
 dep zmij
+panic crates/carnage/src/bin/stress.rs::generate_workspace
+panic crates/carnage/src/bin/stress.rs::main
+panic crates/carnage/src/bin/stress.rs::percentile_ms
 panic crates/carnage/src/cranelift_cache.rs::define_var
 panic crates/carnage/src/daemon.rs::handle_test
 panic crates/carnage/src/daemon.rs::serve
@@ -126,6 +130,7 @@ unsafe crates/carnage/src/hot_runner.rs::patch
 unsafe crates/carnage/src/hot_runner.rs::run_test
 unsafe crates/carnage/src/main.rs::main
 unsafe examples/src/effects_and_simd.rs::has_byte
+velocity crates/carnage/src/daemon.rs::send_request_streaming
 velocity crates/carnage/src/header.rs::extract_consumer_used_symbols
 velocity crates/carnage/src/header.rs::has_svh_breaking_macro
 velocity examples/src/concurrency.rs::fetch_bounded

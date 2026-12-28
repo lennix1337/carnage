@@ -843,6 +843,7 @@ fn apply_consumer_filter_if_configured(shadow_root_rs: &Path, rustc_args: &[Stri
 /// Computes the exact list of `#[test]` function names whose bodies changed between
 /// `old_src` and `new_src`. Returns `None` (fail-closed -> run full test suite) if any
 /// non-test production code changed or if either file fails to parse.
+#[allow(dead_code)]
 pub fn compute_changed_test_filter(old_src: &str, new_src: &str) -> Option<Vec<String>> {
     fn collect_tests(items: &[Item], out: &mut std::collections::BTreeMap<String, String>) {
         for item in items {

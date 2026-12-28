@@ -2,7 +2,9 @@
 name = "carnage"
 version = "0.1.0"
 edition = "2024"
-description = "Sub-second body-only Rust check and test loop"
+license = "MIT"
+repository = "https://github.com/stefanpenner/carnage"
+description = "Sub-second body-only Rust check, hot-patched test, and Bazel RBE early cutoff"
 
 [lib]
 name = "carnage"

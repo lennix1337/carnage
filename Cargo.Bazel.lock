@@ -1,5 +1,5 @@
 {
-  "checksum": "6bc10868e4b6117f7ceef82bdd22411b21d6f356eb8117660a0308d9b13c32e8",
+  "checksum": "c774cd932c2bc52eef3c8856527a1b8e4ffee4c91f02ba8367509b67226e09eb",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -519,7 +519,12 @@
         "edition": "2024"
       },
       "library_target_name": "carnage",
+      "license": "MIT",
+      "license_ids": [
+        "MIT"
+      ],
       "name": "carnage",
+      "package_url": "https://github.com/stefanpenner/carnage",
       "repository": null,
       "targets": [
         {

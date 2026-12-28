@@ -165,10 +165,9 @@ fn current_rss_mb() -> f64 {
         if let Ok(out) = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &pid])
             .output()
+            && let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
         {
-            if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
-                return kb / 1024.0;
-            }
+            return kb / 1024.0;
         }
         0.0
     }

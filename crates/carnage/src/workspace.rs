@@ -542,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_types)]
     fn ensure_cache_dir_creates_markers_and_matches_socket_hash() {
         let uniq = format!(
             "carnage-cache-marker-test-{}-{}",
@@ -592,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_types)]
     fn workspace_state_save_is_atomic_and_leaves_no_tmp_files() {
         let uniq = format!(
             "carnage-atomic-save-test-{}-{}",

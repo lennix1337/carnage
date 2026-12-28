@@ -2840,6 +2840,7 @@ mod tests {
 
     #[test]
     fn send_request_streaming_receives_chunks_then_final_response() {
+        #[allow(clippy::disallowed_types)]
         let uniq = format!(
             "carnage_stream_sock_{}_{}",
             std::process::id(),
@@ -3397,6 +3398,7 @@ mod tests {
 
     #[test]
     fn check_and_test_write_zero_files_to_workspace_dot_carnage() {
+        #[allow(clippy::disallowed_types)]
         let uniq = format!(
             "carnage-no-repo-cache-{}-{}",
             std::process::id(),
@@ -3488,6 +3490,7 @@ mod tests {
 
     #[test]
     fn e2e_integration_tests_discovered_scoped_and_never_false_green() {
+        #[allow(clippy::disallowed_types)]
         let uniq = format!(
             "carnage_e2e_integration_tests_{}_{}",
             std::process::id(),
