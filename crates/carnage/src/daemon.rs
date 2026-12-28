@@ -357,8 +357,8 @@ struct ResidentWorker {
 impl ResidentWorker {
     fn new(workspace_dir: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-        let scratch_dir = root.join(".brs").join("scratch");
-        fs::create_dir_all(&scratch_dir).map_err(|e| format!("create .brs: {e}"))?;
+        let scratch_dir = root.join(".carnage").join("scratch");
+        fs::create_dir_all(&scratch_dir).map_err(|e| format!("create .carnage: {e}"))?;
 
         // Ensure baseline workspace is compiled once with RUSTC_WORKSPACE_WRAPPER capture
         let (ok, stderr) = run_cargo_check_with_capture(&root)?;
@@ -400,7 +400,7 @@ impl ResidentWorker {
         let Some(drv) = self.driver.as_mut() else {
             return;
         };
-        let scratch_dir = self.root.join(".brs").join("scratch");
+        let scratch_dir = self.root.join(".carnage").join("scratch");
         let _ = fs::create_dir_all(&scratch_dir);
         for (crate_name, cinfo) in &self.state.crates {
             let Some(cap) = self.state.captured_rustc_for(cinfo) else {
@@ -626,7 +626,7 @@ impl ResidentWorker {
                 {
                     // Single-crate signature edit with zero impacted downstream crates:
                     // bypass Cargo completely and run direct `rustc --emit=metadata` to scratch/.
-                    let scratch_dir = self.root.join(".brs").join("scratch");
+                    let scratch_dir = self.root.join(".carnage").join("scratch");
                     let _ = fs::create_dir_all(&scratch_dir);
                     let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
                     (ok, stderr, "daemon-symbol-direct")
@@ -719,7 +719,7 @@ impl ResidentWorker {
         }
 
         let rustc_t0 = Instant::now();
-        let scratch_dir = self.root.join(".brs").join("scratch");
+        let scratch_dir = self.root.join(".carnage").join("scratch");
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
 
         let mut skipped_rdeps = Vec::new();
@@ -941,7 +941,7 @@ impl ResidentWorker {
 
         // Step 1: Real rustc --emit=metadata (or resident carnage-driver) type/borrow check on ONLY the edited crate(s).
         let rustc_t0 = Instant::now();
-        let scratch_dir = self.root.join(".brs").join("scratch");
+        let scratch_dir = self.root.join(".carnage").join("scratch");
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
         let changed_fn_names: Vec<String> =
             changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();

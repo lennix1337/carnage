@@ -80,11 +80,11 @@ fn find_brs() -> PathBuf {
 }
 
 fn ensure_clone(target: &OssTarget) -> Result<PathBuf, String> {
-    let dir = PathBuf::from(".brs/oss").join(target.name);
+    let dir = PathBuf::from(".carnage/oss").join(target.name);
     if dir.exists() {
         return Ok(dir);
     }
-    fs::create_dir_all(".brs/oss").map_err(|e| e.to_string())?;
+    fs::create_dir_all(".carnage/oss").map_err(|e| e.to_string())?;
     println!("Cloning {} into {}...", target.repo_url, dir.display());
     time_cmd(Command::new("git").args([
         "clone",
@@ -156,7 +156,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
 
     // Warmup carnage check (must succeed)
     let ws_str = ws.to_str().unwrap();
-    let _ = fs::remove_dir_all(ws.join(".brs"));
+    let _ = fs::remove_dir_all(ws.join(".carnage"));
     time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {

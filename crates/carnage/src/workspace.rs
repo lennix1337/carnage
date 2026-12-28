@@ -90,11 +90,11 @@ struct CargoTarget {
 
 impl WorkspaceState {
     pub fn state_path(root: &Path) -> PathBuf {
-        root.join(".brs").join("state.json")
+        root.join(".carnage").join("state.json")
     }
 
     pub fn capture_dir(root: &Path) -> PathBuf {
-        root.join(".brs").join("rustc_args")
+        root.join(".carnage").join("rustc_args")
     }
 
     pub fn load_cached(root: &Path) -> Option<Self> {
@@ -103,8 +103,8 @@ impl WorkspaceState {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = self.root.join(".brs");
-        fs::create_dir_all(&dir).map_err(|e| format!("create .brs dir: {e}"))?;
+        let dir = self.root.join(".carnage");
+        fs::create_dir_all(&dir).map_err(|e| format!("create .carnage dir: {e}"))?;
         let bytes = serde_json::to_vec(self).map_err(|e| format!("serialize state: {e}"))?;
         fs::write(Self::state_path(&self.root), bytes).map_err(|e| format!("write state: {e}"))
     }
@@ -213,7 +213,7 @@ impl WorkspaceState {
                 }
         }
 
-        // Load any captured rustc invocations from `.brs/rustc_args/`
+        // Load any captured rustc invocations from `.carnage/rustc_args/`
         let mut rustc_invocations = BTreeMap::new();
         let cap_dir = Self::capture_dir(&meta.workspace_root);
         if let Ok(entries) = fs::read_dir(&cap_dir) {

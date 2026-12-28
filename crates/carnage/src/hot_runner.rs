@@ -437,9 +437,9 @@ impl Drop for HotRunner {
 }
 
 impl HotRunner {
-    /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `.brs/hot_runner/`.
+    /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `.carnage/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
-        let shadow_root = state.root.join(".brs").join("hot_runner");
+        let shadow_root = state.root.join(".carnage").join("hot_runner");
         let crates_dir = shadow_root.join("crates");
         fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
 
@@ -611,7 +611,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
                 build_cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
             }
             build_cmd
-                .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
                 .env("CARGO_BUILD_RUSTC_WRAPPER", "");
             if let Some(exe) = &wrapper_exe {
@@ -719,7 +719,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
         let (fn_path, item_fn) = resolve_patch_fn_item(crate_name, &lib_src, src_dir, qual_fn)?;
 
-        let shadow_root = state.root.join(".brs").join("hot_runner");
+        let shadow_root = state.root.join(".carnage").join("hot_runner");
         let dst_crate_dir = shadow_root.join("crates").join(crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
         fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;
@@ -816,7 +816,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             if use_cranelift && self.cranelift_backend != CraneliftBackend::None {
                 cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
             }
-            cmd.env_remove("CARGO_TARGET_DIR")
+            cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
                 .env("CARGO_BUILD_RUSTC_WRAPPER", "");
             if let Some(exe) = &wrapper_exe {
@@ -1115,7 +1115,7 @@ fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            "target" | ".git" | ".brs" | "local" | "Cargo.toml" | "Cargo.lock"
+            "target" | ".git" | ".carnage" | "local" | "Cargo.toml" | "Cargo.lock"
         ) {
             continue;
         }
@@ -1239,7 +1239,7 @@ fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            "target" | ".git" | ".brs" | "local" | "Cargo.toml" | "Cargo.lock"
+            "target" | ".git" | ".carnage" | "local" | "Cargo.toml" | "Cargo.lock"
         ) {
             continue;
         }
@@ -1299,7 +1299,7 @@ mod tests {
         let shadow = base.join("shadow");
         fs::create_dir_all(ws.join("third_party/builtins_bzl")).unwrap();
         fs::write(ws.join("third_party/builtins_bzl/a.bzl"), "# bzl").unwrap();
-        for excluded in ["target", ".git", ".brs", "local"] {
+        for excluded in ["target", ".git", ".carnage", "local"] {
             fs::create_dir_all(ws.join(excluded)).unwrap();
         }
         fs::create_dir_all(ws.join("crates")).unwrap();
@@ -1314,7 +1314,7 @@ mod tests {
         assert!(shadow.join("third_party/builtins_bzl/a.bzl").exists());
         assert!(!shadow.join("target").exists());
         assert!(!shadow.join(".git").exists());
-        assert!(!shadow.join(".brs").exists());
+        assert!(!shadow.join(".carnage").exists());
         assert!(!shadow.join("local").exists());
         assert!(!shadow.join("Cargo.lock").exists());
         let _ = fs::remove_dir_all(&base);
