@@ -15,7 +15,7 @@ fn print_usage() {
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
     eprintln!("  test     Hot-patched, call-graph-scoped tests (auto-starts daemon)");
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
-    eprintln!("  classify-diff  Classify git diff as `body-only` or `signature` (for git-mq fast lane)");
+    eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");
     eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --check)");
 }
 
@@ -626,11 +626,11 @@ fn main() -> ExitCode {
                     break;
                 }
             }
-            let lane = if is_body_only { "body-only" } else { "signature" };
+            let blast_radius = if is_body_only { "isolated" } else { "pub-interface" };
             if json_out {
-                println!("{{\"lane\":\"{lane}\",\"files\":{}}}", files.len());
+                println!("{{\"blast_radius\":\"{blast_radius}\",\"files\":{}}}", files.len());
             } else {
-                println!("{lane}");
+                println!("{blast_radius}");
             }
             ExitCode::SUCCESS
         }
