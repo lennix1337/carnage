@@ -102,6 +102,12 @@ fn droppable_item_ident(item: &Item) -> Option<String> {
     {
         return Some(m.ident.to_string());
     }
+    if let Item::Const(c) = item
+        && matches!(c.vis, syn::Visibility::Inherited)
+        && has_only_doc_or_allow_attrs(&c.attrs)
+    {
+        return Some(c.ident.to_string());
+    }
     if let Some(use_ident) = droppable_private_use_ident(item) {
         return Some(use_ident);
     }
@@ -1944,5 +1950,25 @@ pub fn api() -> S { S }
         assert!(s1.contains("PathBuf"), "signature-referenced use must be kept");
         assert!(s1.contains("Write as _"), "trait-in-scope `as _` use must be kept");
         assert!(s1.contains("pub use std :: fmt :: Display"), "pub use must be kept");
+    }
+
+    #[test]
+    fn unreferenced_private_const_is_dropped_while_pub_and_sig_const_are_kept() {
+        let v1 = r#"
+            const BUF_LEN: usize = 16;
+            pub const API_VER: u32 = 1;
+            pub fn make_buf() -> [u8; BUF_LEN] { [0; BUF_LEN] }
+        "#;
+        let v2_with_body_const = r#"
+            const BUF_LEN: usize = 16;
+            const BODY_ONLY_MAGIC: u8 = 0x42;
+            pub const API_VER: u32 = 1;
+            pub fn make_buf() -> [u8; BUF_LEN] { [BODY_ONLY_MAGIC; BUF_LEN] }
+        "#;
+        let s1 = strip_concrete_bodies(v1).unwrap();
+        let s2 = strip_concrete_bodies(v2_with_body_const).unwrap();
+        assert_eq!(s1, s2, "body-only private const must not change stripped header");
+        assert!(s1.contains("BUF_LEN"), "signature-referenced const must be kept");
+        assert!(s1.contains("pub const API_VER"), "pub const must be kept");
     }
 }

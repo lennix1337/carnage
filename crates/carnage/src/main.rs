@@ -650,7 +650,11 @@ fn main() -> ExitCode {
                 .collect();
             let mut is_body_only = !files.is_empty();
             for f in &files {
-                // Fail closed on any non-.rs file (C, Python, Bazel, Cargo.toml, etc.).
+                // Docs-only `.md` files never affect `.rmeta`.
+                if f.ends_with(".md") {
+                    continue;
+                }
+                // Fail closed on any other non-.rs file (C, Python, Bazel, Cargo.toml, etc.).
                 if !f.ends_with(".rs") {
                     is_body_only = false;
                     break;
