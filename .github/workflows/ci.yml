@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -17,6 +18,17 @@ jobs:
         run: test -z "$(git ls-files '*.py')"
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Gate README claims (body, unused-pub, used-pub, fail-closed)
+        run: |
+          cargo test -p carnage header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit -- --exact
+          cargo test -p carnage compute_changed_test_filter_narrows_test_edits_and_fails_closed_on_prod_edit -- --exact
+          cargo test -p carnage symbol_diff_unreferenced_pub_fn_impacts_only_defining_crate -- --exact
+          cargo test -p carnage symbol_diff_compute_score_impacts_only_referencing_crates -- --exact
+          cargo test -p carnage symbol_diff_reexport_and_wildcard_rdeps_never_false_green -- --exact
+          cargo test -p carnage prune_pub_items_for_consumer_drops_unused_and_keeps_transitive_deps -- --exact
+          cargo test -p carnage extract_consumer_used_symbols_fails_closed_on_glob_import -- --exact
+      - name: Gate benchmark + fault-injection parity
+        run: cargo run --release --bin bench -- check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Dogfood carnage check
