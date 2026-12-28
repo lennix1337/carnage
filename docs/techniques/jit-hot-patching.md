@@ -2,11 +2,16 @@
 
 ## The Words
 - **Relinking:** Combining dozens of `.rlib` files into a new test executable on disk (often 5–30 seconds).
-- **Trampoline slot:** An `AtomicUsize` function pointer that lets a running test process jump to newly compiled code.
+- **`AtomicUsize` trampoline slot:** A global `AtomicUsize` storing a function's memory address, paired with a 2-line wrapper ("trampoline") that loads that address and calls it.
 - **Cranelift:** A fast code generator built for dev iteration speed instead of peak release optimization.
 
 ## The Mental Model
 Do not relink a 100 MB test binary to test a 1-line function edit. Compile only the edited function and swap its pointer in RAM.
+
+## Why an `AtomicUsize` Trampoline Slot?
+- **No machine-code patching:** Overwriting executable bytes in place breaks macOS AMFI code signing (`SIGKILL`), ASLR, and stack-unwind tables (`catch_unwind`).
+- **Thread-safe & OS-legal:** Swapping one `AtomicUsize` (`Release` on write, `Acquire` on call) is a normal memory write that works cleanly with both Cranelift JIT and `dlopen` `dylib`s.
+- **Tiny cost:** Adds ~1–2 ns per call in dev, and **0 ns** in `--release` (trampolines are never generated for release builds).
 
 ## How `carnage` Does It
 - Compiles the workspace test harness once with `AtomicUsize` trampoline slots for eligible concrete functions.
