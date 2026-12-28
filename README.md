@@ -10,25 +10,15 @@
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
-```text
-carnage ("Never recompile the world for a change the world cannot see")
-├── Local Dev (Cargo)
-│   ├── carnage check        — 12–60 ms warm checks (resident RAM driver, zero .rmeta writes)
-│   ├── carnage test         — 69 ms Cranelift JIT hot-patch (zero relink) + scoped -p / per-#[test] runs
-│   └── carnage daemon       — warm background worker (auto-starts, logs to .carnage/daemon.log)
-├── CI & Merge Queue (Bazel / RBE)
-│   ├── carnage_header       — Bzlmod header compiler (strips bodies, #[cfg(test)], private fns -> bit-identical .rmeta)
-│   ├── carnage-svh-driver   — zero-dep SVH override (linkable early cutoff, 0 E0460, no stub inlining)
-│   └── Per-edge pub pruning — CARNAGE_FILTER_FOR + pinned SVH (prunes unused pub items per consumer)
-├── Guardrails & Ratchet
-│   ├── carnage init         — scaffolds .cargo/config.toml (lld/mold, Cranelift, sccache), clippy.toml (sans-IO), CARNAGE.md
-│   ├── carnage analyze      — ranks monoliths, .rmeta leaks, pub-fanout (pub_items × rdeps), and build-config gaps
-│   └── carnage ratchet      — locks & tightens .carnage/ratchet.json in CI so velocity never regresses
-└── Safety Contract
-    └── Fail-closed          — runs real rustc typeck + borrowck, never mutates target/, falls back to cargo/bazel (0 false greens)
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+    <img alt="carnage architecture: isolated edits route to fast local Cargo checks and Bazel RBE early cutoff, while non-isolated edits fail closed to cargo or bazel" src="assets/architecture-light.svg" width="1060">
+  </picture>
+</p>
 
-See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
+**Never recompile the world for a change the world cannot see.** See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
 ## Production Impact (In-Worktree + `git-mq` RBE)
 

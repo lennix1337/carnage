@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 440" width="1060" height="440" role="img" aria-label="carnage architecture: isolated concrete-body edits route to fast local Cargo checks and Bazel RBE early cutoff, while non-isolated edits fail closed to cargo or bazel, backed by carnage ratchet in CI.">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; fill: #656d76; }
+      .role { font-size: 10.5px; font-weight: 500; fill: #848d97; }
+      .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; fill: #1f2328; }
+      .body { font-size: 12.5px; font-weight: 400; fill: #656d76; }
+      .body-strong { font-size: 12.5px; font-weight: 600; fill: #1f2328; }
+      .code { font-size: 12px; font-weight: 600; fill: #1f2328; }
+      .code-blue { font-size: 12px; font-weight: 600; fill: #0969da; }
+      .code-green { font-size: 12px; font-weight: 600; fill: #116329; }
+      .code-amber { font-size: 12px; font-weight: 600; fill: #7d4e00; }
+      .pill { font-size: 11.5px; font-weight: 600; }
+      .edge { font-size: 11px; font-weight: 600; fill: #656d76; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1a7f37"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#bf8700"/>
+    </marker>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0.5" y="0.5" width="1059" height="439" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- Column headers -->
+  <text x="28" y="32" class="sans eyebrow">1. EDIT &amp; GATE</text>
+  <text x="28" y="47" class="sans role">dev or agent edits .rs</text>
+
+  <text x="384" y="32" class="sans eyebrow">2. LOCAL DEV (CARGO)</text>
+  <text x="384" y="47" class="sans role">in-worktree inner loop</text>
+
+  <text x="752" y="32" class="sans eyebrow">3. CI &amp; GIT-MQ (BAZEL)</text>
+  <text x="752" y="47" class="sans role">80-core RBE + Turbine</text>
+
+  <!-- Column 1: Edit & Gate -->
+  <rect x="28" y="64" width="280" height="226" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="46" y="92" class="sans h2">AST Isolation Gate</text>
+  <text x="46" y="111" class="sans body">Classifies every edit before rustc runs.</text>
+
+  <!-- Inner card: Isolated -->
+  <rect x="44" y="128" width="248" height="68" rx="8" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="58" y="150" class="mono code-green">Isolated edit</text>
+  <text x="58" y="169" class="sans body">Concrete fn body, #[test], private fn,</text>
+  <text x="58" y="185" class="sans body">or unused pub symbol.</text>
+
+  <!-- Inner card: Non-isolated -->
+  <rect x="44" y="208" width="248" height="68" rx="8" fill="#fffbeb" stroke="#bf8700"/>
+  <text x="58" y="230" class="mono code-amber">Non-isolated edit</text>
+  <text x="58" y="249" class="sans body">Used pub sig, generic, #[inline], const,</text>
+  <text x="58" y="265" class="sans body">async, macro, or syntax error.</text>
+
+  <!-- Column 2: Local Dev (Cargo) -->
+  <rect x="384" y="64" width="292" height="226" rx="12" fill="#f0f7ff" stroke="#0969da"/>
+  <text x="402" y="92" class="sans h2">carnage daemon</text>
+  <text x="402" y="111" class="sans body">Resident RAM worker; never mutates target/.</text>
+
+  <rect x="400" y="128" width="260" height="68" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="414" y="150" class="mono code-blue">carnage check</text>
+  <rect x="572" y="135" width="76" height="22" rx="11" fill="#eaeef2"/>
+  <text x="610" y="150" text-anchor="middle" class="mono pill" fill="#0969da">12-60 ms</text>
+  <text x="414" y="170" class="sans body">Resident rustc typeck + borrowck.</text>
+  <text x="414" y="186" class="sans body">Zero .rmeta writes; skips rdeps.</text>
+
+  <rect x="400" y="208" width="260" height="68" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="414" y="230" class="mono code-blue">carnage test</text>
+  <rect x="556" y="215" width="92" height="22" rx="11" fill="#eaeef2"/>
+  <text x="602" y="230" text-anchor="middle" class="mono pill" fill="#0969da">69 ms / 2 s</text>
+  <text x="414" y="250" class="sans body">Cranelift JIT hot-patch (0 relink)</text>
+  <text x="414" y="266" class="sans body">or scoped -p + per-#[test] filter.</text>
+
+  <!-- Column 3: CI & git-mq (Bazel RBE) -->
+  <rect x="752" y="64" width="280" height="226" rx="12" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="770" y="92" class="sans h2">Bazel Turbine + SVH</text>
+  <text x="770" y="111" class="sans body">Linkable RBE early cutoff via Bzlmod.</text>
+
+  <rect x="768" y="128" width="248" height="68" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="782" y="150" class="mono code-green">carnage_header</text>
+  <rect x="920" y="135" width="84" height="22" rx="11" fill="#eaeef2"/>
+  <text x="962" y="150" text-anchor="middle" class="mono pill" fill="#116329">98.8% cut</text>
+  <text x="782" y="170" class="sans body">Strips bodies + #[cfg(test)] -&gt; bit-</text>
+  <text x="782" y="186" class="sans body">identical .rmeta (521 -&gt; 6 compiles).</text>
+
+  <rect x="768" y="208" width="248" height="68" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="782" y="230" class="mono code-green">SVH + pub pruning</text>
+  <rect x="928" y="215" width="76" height="22" rx="11" fill="#eaeef2"/>
+  <text x="966" y="230" text-anchor="middle" class="mono pill" fill="#116329">0 E0460</text>
+  <text x="782" y="250" class="sans body">carnage-svh-driver + CARNAGE_FILTER_FOR</text>
+  <text x="782" y="266" class="sans body">prunes unused pub items per consumer.</text>
+
+  <!-- Connectors -->
+  <!-- Col 1 -> Col 2 (fast path) -->
+  <path d="M 308 162 L 380 162" fill="none" stroke="#0969da" stroke-width="1.9" marker-end="url(#arrow-blue)"/>
+  <text x="344" y="154" text-anchor="middle" class="sans edge" fill="#0969da">fast path</text>
+
+  <!-- Col 2 -> Col 3 (same AST engine) -->
+  <path d="M 676 162 L 748 162" fill="none" stroke="#1a7f37" stroke-width="1.9" marker-end="url(#arrow-green)"/>
+  <text x="712" y="154" text-anchor="middle" class="sans edge" fill="#116329">same core</text>
+
+  <!-- Col 1 (non-isolated) -> Bottom Left (fail closed) -->
+  <path d="M 168 276 L 168 318" fill="none" stroke="#bf8700" stroke-width="1.9" marker-end="url(#arrow-amber)"/>
+  <text x="220" y="303" text-anchor="middle" class="sans edge" fill="#7d4e00">fails closed</text>
+
+  <!-- Bottom Row: Safety Contract & Ratchet -->
+  <rect x="28" y="322" width="490" height="90" rx="12" fill="#fffbeb" stroke="#bf8700"/>
+  <text x="46" y="346" class="sans eyebrow" fill="#7d4e00">FAIL-CLOSED SAFETY CONTRACT</text>
+  <text x="46" y="368" class="sans body-strong">Zero false greens: falls back to cargo or bazel on any non-isolated edit.</text>
+  <text x="46" y="388" class="sans body">Always runs real rustc typeck + mir_borrowck. Never mutates target/.</text>
+
+  <rect x="542" y="322" width="490" height="90" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="560" y="346" class="sans eyebrow">GUARDRAILS &amp; RATCHET (CARNAGE RATCHET)</text>
+  <text x="560" y="368" class="sans body-strong">Ranks monoliths, pub-fanout (pub x rdeps), .rmeta leaks, and linker gaps.</text>
+  <text x="560" y="388" class="sans body">Scaffolds lld/mold + Cranelift + clippy.toml; locks .carnage/ratchet.json in CI.</text>
+</svg>
