@@ -778,7 +778,11 @@ fn main() -> ExitCode {
                     let Ok(orig) = std::fs::read_to_string(fpath) else {
                         continue;
                     };
-                    if let Some(pos) = orig.find("{\n") {
+                    let search_region = orig.split("#[cfg(test)]").next().unwrap_or(&orig);
+                    if let Some(fn_pos) = search_region.find("pub fn ")
+                        && let Some(rel_brace) = search_region[fn_pos..].find("{\n")
+                    {
+                        let pos = fn_pos + rel_brace;
                         let mut edited = String::with_capacity(orig.len() + 16);
                         edited.push_str(&orig[..pos + 2]);
                         edited.push_str("    let _ = 0;\n");
