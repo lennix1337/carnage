@@ -133,6 +133,13 @@ pub fn cargo_lock_offline_flags(root: &Path) -> Vec<&'static str> {
 /// Uses an isolated `CARGO_TARGET_DIR` (`<cache_dir>/capture-target`) so wrapped `check` never thrashes
 /// the user's main `target/` fingerprints used by `cargo test` / `cargo build`.
 pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), String> {
+    run_cargo_check_with_capture_with_color(root, false)
+}
+
+pub fn run_cargo_check_with_capture_with_color(
+    root: &Path,
+    color: bool,
+) -> Result<(bool, String), String> {
     let cache = ensure_cache_dir(root)?;
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
@@ -154,6 +161,9 @@ pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), Strin
     for flag in cargo_lock_offline_flags(root) {
         cmd.arg(flag);
     }
+    if color {
+        cmd.arg("--color=always");
+    }
     let out = cmd
         .current_dir(root)
         .env("CARGO_TARGET_DIR", &capture_target)
@@ -171,11 +181,15 @@ pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), Strin
 
 /// Run T1 body-only interface hash gate + isolated rustc metadata check (or full fallback).
 pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
+    run_check_with_color(workspace_dir, false)
+}
+
+pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckReport, String> {
     let total_t0 = Instant::now();
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
 
     let Some(mut state) = WorkspaceState::load_cached(&root) else {
-        return cold_full_check(&root, "cold cache (no cached state.json)", total_t0);
+        return cold_full_check(&root, "cold cache (no cached state.json)", total_t0, color);
     };
 
     let gate_t0 = Instant::now();
@@ -191,6 +205,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 &root,
                 &format!("file removed or unreadable: {}", path.display()),
                 total_t0,
+                color,
             );
         };
         if state.stamps.get(path) == Some(&new_stamp) {
@@ -201,6 +216,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 &root,
                 &format!("file unreadable: {}", path.display()),
                 total_t0,
+                color,
             );
         };
         let curr_fp = match fingerprint_source(&src) {
@@ -210,11 +226,12 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                     &root,
                     &format!("parse error in {}: {e}", path.display()),
                     total_t0,
+                    color,
                 );
             }
         };
         let Some(prev_fp) = state.fingerprints.get(path) else {
-            return cold_full_check(&root, "new file missing fingerprint", total_t0);
+            return cold_full_check(&root, "new file missing fingerprint", total_t0, color);
         };
         match evaluate_gate(prev_fp, &curr_fp) {
             GateDecision::NoChange => {
@@ -243,7 +260,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
             GateDecision::Fallback { reason } => {
-                return cold_full_check(&root, &reason, total_t0);
+                return cold_full_check(&root, &reason, total_t0, color);
             }
         }
     }
@@ -273,16 +290,19 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     fs::create_dir_all(&scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
 
     let mut skipped_rdeps = Vec::new();
+    let mut combined_stderr = String::new();
     for cname in &edited_crates {
         let Some(cinfo) = state.crates.get(cname) else {
-            return cold_full_check(&root, "unknown crate in state", total_t0);
+            return cold_full_check(&root, "unknown crate in state", total_t0, color);
         };
         for rdep in state.transitive_rdeps(cname) {
             if !edited_crates.contains(&rdep) && !skipped_rdeps.contains(&rdep) {
                 skipped_rdeps.push(rdep);
             }
         }
-        let (ok, stderr) = run_direct_rustc_check(&state, cinfo, &scratch_dir)?;
+        let (ok, stderr) =
+            run_direct_rustc_check_with_color(&state, cinfo, &scratch_dir, color)?;
+        combined_stderr.push_str(&stderr);
         if !ok {
             return Ok(CheckReport {
                 mode: if has_test_edits && !has_body_edits {
@@ -298,7 +318,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
                 changed_fns,
                 fallback_reason: None,
                 ok: false,
-                stderr,
+                stderr: combined_stderr,
             });
         }
     }
@@ -324,7 +344,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
         changed_fns,
         fallback_reason: None,
         ok: true,
-        stderr: String::new(),
+        stderr: combined_stderr,
     })
 }
 
@@ -333,14 +353,24 @@ pub fn run_direct_rustc_check(
     cinfo: &CrateInfo,
     scratch_dir: &Path,
 ) -> Result<(bool, String), String> {
+    run_direct_rustc_check_with_color(state, cinfo, scratch_dir, false)
+}
+
+pub fn run_direct_rustc_check_with_color(
+    state: &WorkspaceState,
+    cinfo: &CrateInfo,
+    scratch_dir: &Path,
+    color: bool,
+) -> Result<(bool, String), String> {
     let caps = state.captured_rustc_all_for(cinfo);
     if !caps.is_empty() {
+        let mut combined_stderr = String::new();
         for (idx, cap) in caps.into_iter().enumerate() {
             let mut cmd = Command::new(&cap.rustc);
             let mut i = 0;
             while i < cap.args.len() {
                 let a = &cap.args[i];
-                if a == "--out-dir" || a == "-o" {
+                if a == "--out-dir" || a == "-o" || a == "--color" {
                     i += 2;
                     continue;
                 }
@@ -353,6 +383,7 @@ pub fn run_direct_rustc_check(
                 if a.starts_with("--emit=")
                     || a.starts_with("--error-format=")
                     || a.starts_with("--json=")
+                    || a.starts_with("--color=")
                     || a.starts_with("-Cincremental=")
                     || a.starts_with("-Cextra-filename=")
                 {
@@ -365,6 +396,11 @@ pub fn run_direct_rustc_check(
             let incr_dir = scratch_dir.join("incr").join(format!("{}_{idx}", cinfo.lib_name));
             let _ = fs::create_dir_all(&incr_dir);
             cmd.arg("--emit=metadata")
+                .arg(if color {
+                    "--color=always"
+                } else {
+                    "--color=never"
+                })
                 .arg("-C")
                 .arg(format!("incremental={}", incr_dir.display()))
                 .arg("-o")
@@ -375,14 +411,12 @@ pub fn run_direct_rustc_check(
                 cmd.env(k, v);
             }
             let out = cmd.output().map_err(|e| format!("spawn captured rustc: {e}"))?;
+            combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
             if !out.status.success() {
-                return Ok((
-                    false,
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                ));
+                return Ok((false, combined_stderr));
             }
         }
-        return Ok((true, String::new()));
+        return Ok((true, combined_stderr));
     }
 
     // Fallback simple invocation when no captured args exist
@@ -396,6 +430,11 @@ pub fn run_direct_rustc_check(
         .arg("--crate-type")
         .arg(if cinfo.is_bin_only { "bin" } else { "lib" })
         .arg("--emit=metadata")
+        .arg(if color {
+            "--color=always"
+        } else {
+            "--color=never"
+        })
         .arg("-o")
         .arg(scratch_dir.join(format!("lib{}.rmeta", cinfo.lib_name)));
 
@@ -444,9 +483,10 @@ fn cold_full_check(
     root: &Path,
     reason: &str,
     total_t0: Instant,
+    color: bool,
 ) -> Result<CheckReport, String> {
     let rustc_t0 = Instant::now();
-    let (ok, stderr) = run_cargo_check_with_capture(root)?;
+    let (ok, stderr) = run_cargo_check_with_capture_with_color(root, color)?;
     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
     if ok {

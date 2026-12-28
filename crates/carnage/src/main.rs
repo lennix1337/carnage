@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -6,10 +7,151 @@ use std::process::{Command, ExitCode};
 use carnage::{analyze, check, daemon, driver_client, header, init, workspace};
 use daemon::{DaemonRequest, DaemonResponse};
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn stderr_ends_with_error_summary(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|line| {
+            let clean = if line.as_bytes().contains(&0x1b) {
+                strip_ansi(line)
+            } else {
+                line.to_string()
+            };
+            let trimmed = clean.trim();
+            trimmed.starts_with("error: could not compile")
+                || trimmed.starts_with("error: aborting due to")
+        })
+}
+
+fn format_check_verbose_footer(report: &check::CheckReport) -> String {
+    format!(
+        "carnage check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
+        report.mode,
+        report.elapsed_ms,
+        report.gate_ms,
+        report.rustc_ms,
+        report.ok,
+        report.skipped_rdeps.len()
+    )
+}
+
+fn format_check_output(report: &check::CheckReport, color: bool, verbose: bool) -> String {
+    let mut out = String::new();
+    if report.mode == "fallback-full" || report.mode == "daemon-symbol-scoped" {
+        out.push_str(&report.stderr);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    } else {
+        let checking_verb = if color {
+            "\x1b[1;32m    Checking\x1b[0m"
+        } else {
+            "    Checking"
+        };
+        let finished_verb = if color {
+            "\x1b[1;32m    Finished\x1b[0m"
+        } else {
+            "    Finished"
+        };
+        let error_prefix = if color {
+            "\x1b[1;31merror\x1b[0m"
+        } else {
+            "error"
+        };
+
+        for crate_name in &report.edited_crates {
+            let _ = writeln!(out, "{checking_verb} {crate_name}");
+        }
+        if !report.stderr.is_empty() {
+            out.push_str(&report.stderr);
+            if !report.stderr.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if report.ok {
+            let secs = report.elapsed_ms / 1000.0;
+            let _ = writeln!(
+                out,
+                "{finished_verb} `dev` profile [unoptimized + debuginfo] target(s) in {secs:.2}s"
+            );
+        } else if !stderr_ends_with_error_summary(&report.stderr) {
+            if report.edited_crates.len() == 1 {
+                let _ = writeln!(
+                    out,
+                    "{error_prefix}: could not compile `{}`",
+                    report.edited_crates[0]
+                );
+            } else if !report.edited_crates.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{error_prefix}: could not compile {}",
+                    report.edited_crates.join(", ")
+                );
+            } else {
+                let _ = writeln!(out, "{error_prefix}: check failed");
+            }
+        }
+    }
+
+    if verbose {
+        let _ = writeln!(out, "{}", format_check_verbose_footer(report));
+    }
+    out
+}
+
+fn format_test_verbose_footer(report: &daemon::TestReport) -> String {
+    format!(
+        "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
+        report.mode,
+        report.elapsed_ms,
+        report.gate_ms,
+        report.rustc_ms,
+        report.cranelift_ms,
+        report.patch_ms,
+        report.run_ms,
+        report.ok,
+        report.tests_run.len(),
+        report.tests_passed.len(),
+        report.tests_failed.len(),
+        report.tests_skipped.len(),
+    )
+}
+
+fn format_fast_path_test_output(
+    report: &daemon::TestReport,
+    color: bool,
+    verbose: bool,
+) -> String {
+    let mut out = daemon::format_fast_path_test_output(report, color).unwrap_or_default();
+    if verbose {
+        let _ = writeln!(out, "{}", format_test_verbose_footer(report));
+    }
+    out
+}
+
 fn print_usage() {
     eprintln!("carnage — sub-second Rust check, hot-patched test, and velocity ratchet");
     eprintln!();
-    eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [--json] [-- <test_args>...]");
+    eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [-v|--verbose] [--json] [-- <test_args>...]");
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
@@ -92,6 +234,8 @@ fn main() -> ExitCode {
     let cmd = args[1].as_str();
     let mut ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut json_out = false;
+    let mut verbose = env::var("CARNAGE_VERBOSE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut force = false;
     let mut do_init = false;
     let mut check_only = false;
@@ -178,6 +322,10 @@ fn main() -> ExitCode {
             }
             "--json" => {
                 json_out = true;
+                i += 1;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
                 i += 1;
             }
             "--force" | "--update" => {
@@ -389,31 +537,28 @@ fn main() -> ExitCode {
             }
         },
         "check" => {
+            let is_tty = std::io::stderr().is_terminal();
+            let color = !json_out && is_tty;
             let req = match env::var("CARNAGE_PACKAGE") {
-                Ok(pkg) if !pkg.is_empty() => DaemonRequest::CheckScoped { package: pkg },
-                _ => DaemonRequest::Check,
+                Ok(pkg) if !pkg.is_empty() => DaemonRequest::CheckScoped {
+                    package: pkg,
+                    color,
+                },
+                _ => DaemonRequest::Check { color },
             };
             let report_res = match daemon::send_request(&ws_dir, &req) {
                 Ok(DaemonResponse::Check(rep)) => Ok(rep),
                 Ok(DaemonResponse::Error(e)) => Err(e),
-                _ => check::run_check(&ws_dir),
+                _ => check::run_check_with_color(&ws_dir, color),
             };
             match report_res {
                 Ok(report) => {
                     if json_out {
                         println!("{}", serde_json::to_string(&report).unwrap());
                     } else {
-                        println!(
-                            "carnage check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
-                            report.mode,
-                            report.elapsed_ms,
-                            report.gate_ms,
-                            report.rustc_ms,
-                            report.ok,
-                            report.skipped_rdeps.len()
-                        );
-                        if !report.ok && !report.stderr.is_empty() {
-                            eprint!("{}", report.stderr);
+                        let out = format_check_output(&report, color, verbose);
+                        if !out.is_empty() {
+                            eprint!("{out}");
                         }
                     }
                     if report.ok {
@@ -471,26 +616,10 @@ fn main() -> ExitCode {
                     if json_out {
                         println!("{}", serde_json::to_string(&report).unwrap());
                     } else {
-                        if let Some(fast_out) =
-                            daemon::format_fast_path_test_output(&report, color)
-                        {
-                            print!("{fast_out}");
+                        let out = format_fast_path_test_output(&report, color, verbose);
+                        if !out.is_empty() {
+                            print!("{out}");
                         }
-                        println!(
-                            "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
-                            report.mode,
-                            report.elapsed_ms,
-                            report.gate_ms,
-                            report.rustc_ms,
-                            report.cranelift_ms,
-                            report.patch_ms,
-                            report.run_ms,
-                            report.ok,
-                            report.tests_run.len(),
-                            report.tests_passed.len(),
-                            report.tests_failed.len(),
-                            report.tests_skipped.len(),
-                        );
                         if !report.ok && !streamed_any {
                             if !report.tests_failed.is_empty() {
                                 eprintln!("FAILED tests: {:?}", report.tests_failed);
@@ -537,9 +666,13 @@ fn main() -> ExitCode {
             });
             // Fast path when daemon is already warm: fail fast in 12-60ms on compile errors,
             // or execute the cached debug binary directly on no-change (~2-5ms, zero cargo overhead).
+            let color = std::io::stderr().is_terminal();
             let req = match &pkg {
-                Some(p) => DaemonRequest::CheckScoped { package: p.clone() },
-                None => DaemonRequest::Check,
+                Some(p) => DaemonRequest::CheckScoped {
+                    package: p.clone(),
+                    color,
+                },
+                None => DaemonRequest::Check { color },
             };
             if !bypass_debug_shortcut
                 && let Ok(DaemonResponse::Check(res)) = daemon::send_request(&ws_dir, &req)
@@ -623,8 +756,11 @@ fn main() -> ExitCode {
             let cargo_nochange_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let req = match &pkg {
-                Some(p) => DaemonRequest::CheckScoped { package: p.clone() },
-                None => DaemonRequest::Check,
+                Some(p) => DaemonRequest::CheckScoped {
+                    package: p.clone(),
+                    color: false,
+                },
+                None => DaemonRequest::Check { color: false },
             };
             let t1 = std::time::Instant::now();
             let _ = daemon::send_request(&ws_dir, &req);
@@ -920,5 +1056,151 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_check_report(mode: &str) -> check::CheckReport {
+        check::CheckReport {
+            mode: mode.into(),
+            elapsed_ms: 42.0,
+            gate_ms: 1.5,
+            rustc_ms: 40.5,
+            edited_crates: Vec::new(),
+            skipped_rdeps: Vec::new(),
+            changed_fns: Vec::new(),
+            fallback_reason: None,
+            ok: true,
+            stderr: String::new(),
+        }
+    }
+
+    fn sample_test_report(mode: &str) -> daemon::TestReport {
+        daemon::TestReport {
+            mode: mode.into(),
+            elapsed_ms: 12.34,
+            gate_ms: 1.0,
+            rustc_ms: 5.0,
+            cranelift_ms: 0.5,
+            patch_ms: 0.01,
+            run_ms: 10.0,
+            cache_hits: 1,
+            cache_misses: 0,
+            edited_crates: vec!["demo".into()],
+            changed_fns: vec!["demo::f".into()],
+            tests_run: vec!["demo::tests::t1".into()],
+            tests_passed: vec!["demo::tests::t1".into()],
+            tests_failed: Vec::new(),
+            tests_skipped: vec!["demo::tests::t2".into()],
+            fallback_reason: None,
+            ok: true,
+            exit_code: 0,
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn format_check_output_no_change_plain_and_colored() {
+        let rep = sample_check_report("daemon-no-change");
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        let verbose_out = format_check_output(&rep, false, true);
+        assert!(verbose_out.contains("Finished `dev` profile"));
+        assert!(verbose_out.contains("carnage check [daemon-no-change] 42.00 ms"));
+    }
+
+    #[test]
+    fn format_check_output_body_only_with_warnings() {
+        let mut rep = sample_check_report("daemon-body-only");
+        rep.edited_crates = vec!["spacetime".into()];
+        rep.stderr = "warning: unused variable: `x`\n".into();
+
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             warning: unused variable: `x`\n\
+             \x20   Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Checking\x1b[0m spacetime\n\
+             warning: unused variable: `x`\n\
+             \x1b[1;32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+    }
+
+    #[test]
+    fn format_check_output_error_appends_summary_only_when_missing() {
+        let mut rep = sample_check_report("daemon-body-only-error");
+        rep.edited_crates = vec!["spacetime".into()];
+        rep.ok = false;
+        rep.stderr = "error[E0308]: mismatched types\n".into();
+
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             error[E0308]: mismatched types\n\
+             error: could not compile `spacetime`\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Checking\x1b[0m spacetime\n\
+             error[E0308]: mismatched types\n\
+             \x1b[1;31merror\x1b[0m: could not compile `spacetime`\n"
+        );
+
+        rep.stderr = "error[E0308]: mismatched types\nerror: aborting due to 1 previous error\n".into();
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             error[E0308]: mismatched types\n\
+             error: aborting due to 1 previous error\n"
+        );
+    }
+
+    #[test]
+    fn format_check_output_fallback_full_passes_through_cargo_stderr() {
+        let mut rep = sample_check_report("fallback-full");
+        rep.stderr =
+            "    Checking demo v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s\n"
+                .into();
+
+        assert_eq!(format_check_output(&rep, false, false), rep.stderr);
+        let verbose_out = format_check_output(&rep, false, true);
+        assert!(verbose_out.starts_with(&rep.stderr));
+        assert!(verbose_out.contains("carnage check [fallback-full]"));
+    }
+
+    #[test]
+    fn format_fast_path_test_output_gates_footer_behind_verbose() {
+        let hot_patch = sample_test_report("daemon-hot-patch");
+        let default_out = format_fast_path_test_output(&hot_patch, false, false);
+        assert_eq!(
+            default_out,
+            "test demo::tests::t1 ... ok\n\
+             \n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n"
+        );
+        assert!(!default_out.contains("carnage test ["));
+
+        let verbose_out = format_fast_path_test_output(&hot_patch, false, true);
+        assert!(verbose_out.starts_with(&default_out));
+        assert!(verbose_out.contains("carnage test [daemon-hot-patch] 12.34 ms"));
+
+        let cargo_mode = sample_test_report("fallback-full-test");
+        assert_eq!(format_fast_path_test_output(&cargo_mode, false, false), "");
+        assert!(
+            format_fast_path_test_output(&cargo_mode, false, true)
+                .contains("carnage test [fallback-full-test]")
+        );
     }
 }

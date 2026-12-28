@@ -11,7 +11,10 @@ use std::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::callgraph::{CallGraph, SymbolIndex, file_mod_prefix, impacted_crates_for_symbol_diff};
-use crate::check::{CheckReport, run_cargo_check_with_capture, run_direct_rustc_check};
+use crate::check::{
+    CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_with_color,
+    run_direct_rustc_check_with_color,
+};
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
@@ -20,9 +23,14 @@ use crate::workspace::WorkspaceState;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonRequest {
-    Check,
+    Check {
+        #[serde(default)]
+        color: bool,
+    },
     CheckScoped {
         package: String,
+        #[serde(default)]
+        color: bool,
     },
     Test {
         #[serde(default)]
@@ -870,6 +878,51 @@ impl ResidentWorker {
         Some(closure)
     }
 
+    /// Fast synchronous refresh after a fallback check/test when no files were
+    /// added/deleted and Cargo manifests did not change: only re-fingerprints
+    /// the files whose `(mtime, len)` actually changed, skipping `cargo metadata`
+    /// and re-parsing all unchanged workspace files. Falls back to `refresh_full()`
+    /// if any manifest changed, any file disappeared, or any parse fails.
+    fn refresh_after_fallback(&mut self) -> Result<Vec<String>, String> {
+        let mut changed_files: Vec<(PathBuf, String)> = Vec::new();
+        for (path, crate_name) in &self.state.file_to_crate {
+            let Some(new_stamp) = read_stamp(path) else {
+                return self.refresh_full();
+            };
+            if self.stamps.get(path) != Some(&new_stamp) {
+                changed_files.push((path.clone(), crate_name.clone()));
+            }
+        }
+        // If no tracked .rs file changed (e.g. Cargo.toml edit or new file), do a full discovery.
+        if changed_files.is_empty() {
+            return self.refresh_full();
+        }
+        let mut changed_crates: Vec<String> = Vec::new();
+        for (path, crate_name) in &changed_files {
+            let Ok(src) = fs::read_to_string(path) else {
+                return self.refresh_full();
+            };
+            let Ok(fp) = fingerprint_source(&src) else {
+                return self.refresh_full();
+            };
+            let Some(stamp) = read_stamp(path) else {
+                return self.refresh_full();
+            };
+            self.state.fingerprints.insert(path.clone(), fp);
+            self.stamps.insert(path.clone(), stamp);
+            if !changed_crates.contains(crate_name) {
+                changed_crates.push(crate_name.clone());
+            }
+        }
+        // Only rebuild lightweight callgraph/symbols when needed; hot_runner rebuilds async.
+        self.callgraph = CallGraph::build(&self.state);
+        self.symbols = SymbolIndex::build(&self.state);
+        self.hot_runner = None;
+        self.hot_runner_error = None;
+        self.start_hot_runner_build();
+        Ok(changed_crates)
+    }
+
     fn refresh_full(&mut self) -> Result<Vec<String>, String> {
         let state = WorkspaceState::discover(&self.root)?;
         let changed_crates = diff_changed_crates(&self.state, &state);
@@ -1030,7 +1083,7 @@ impl ResidentWorker {
         })
     }
 
-    fn handle_check(&mut self) -> Result<CheckReport, String> {
+    fn handle_check(&mut self, color: bool) -> Result<CheckReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
         let ScanChanges {
@@ -1047,15 +1100,24 @@ impl ResidentWorker {
             // Salsa-style early cutoff (credit: https://salsa-rs.github.io/salsa/):
             // if only exported symbol signatures changed and a strict subset of downstream
             // crates reference them, run scoped `cargo check -p ...` instead of `--workspace`.
-            let new_symbols = SymbolIndex::build(&self.state);
-            let impacted = impacted_crates_for_symbol_diff(&self.symbols, &new_symbols);
-            let mut scoped: Vec<String> = edited_crates.clone();
-            for c in impacted {
-                if !scoped.contains(&c) {
-                    scoped.push(c);
+            // Skip full workspace SymbolIndex rebuild on single-crate workspaces.
+            let (new_symbols, scoped) = if self.state.crates.len() > 1 {
+                let ns = SymbolIndex::build(&self.state);
+                let impacted = impacted_crates_for_symbol_diff(&self.symbols, &ns);
+                let mut sc: Vec<String> = edited_crates.clone();
+                for c in impacted {
+                    if !sc.contains(&c) {
+                        sc.push(c);
+                    }
                 }
-            }
-            if !scoped.is_empty() && scoped.len() < self.state.crates.len() {
+                (Some(ns), sc)
+            } else {
+                (None, Vec::new())
+            };
+            if let Some(new_symbols) = new_symbols
+                && !scoped.is_empty()
+                && scoped.len() < self.state.crates.len()
+            {
                 let rustc_t0 = Instant::now();
                 let (ok, stderr, mode) = if scoped.len() == 1
                     && let Some(cinfo) = self.state.crates.get(&scoped[0])
@@ -1065,7 +1127,8 @@ impl ResidentWorker {
                     // bypass Cargo completely and run direct `rustc --emit=metadata` to scratch/.
                     let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
                     let _ = fs::create_dir_all(&scratch_dir);
-                    let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
+                    let (ok, stderr) =
+                        run_direct_rustc_check_with_color(&self.state, cinfo, &scratch_dir, color)?;
                     (ok, stderr, "daemon-symbol-direct")
                 } else {
                     let mut cmd = Command::new("cargo");
@@ -1075,6 +1138,9 @@ impl ResidentWorker {
                     }
                     for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                         cmd.arg(flag);
+                    }
+                    if color {
+                        cmd.arg("--color=always");
                     }
                     let out = cmd
                         .current_dir(&self.root)
@@ -1115,10 +1181,10 @@ impl ResidentWorker {
             }
 
             let rustc_t0 = Instant::now();
-            let (ok, stderr) = run_cargo_check_with_capture(&self.root)?;
+            let (ok, stderr) = run_cargo_check_with_capture_with_color(&self.root, color)?;
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
             if ok {
-                let _ = self.refresh_full()?;
+                let _ = self.refresh_after_fallback()?;
                 self.test_session.demote_all_verified();
             }
             return Ok(CheckReport {
@@ -1162,6 +1228,7 @@ impl ResidentWorker {
 
         let mut skipped_rdeps = Vec::new();
         let mut used_driver = false;
+        let mut combined_stderr = String::new();
         for cname in &edited_crates {
             let cinfo = self
                 .state
@@ -1191,7 +1258,9 @@ impl ResidentWorker {
                 &crate_fns,
                 &crate_files,
                 &mut used_driver,
+                color,
             )?;
+            combined_stderr.push_str(&stderr);
             if !ok {
                 let mut report_fns: Vec<String> =
                     changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
@@ -1212,7 +1281,7 @@ impl ResidentWorker {
                     changed_fns: report_fns,
                     fallback_reason: None,
                     ok: false,
-                    stderr,
+                    stderr: combined_stderr,
                 });
             }
         }
@@ -1248,7 +1317,7 @@ impl ResidentWorker {
             changed_fns: report_fns,
             fallback_reason: None,
             ok: true,
-            stderr: String::new(),
+            stderr: combined_stderr,
         })
     }
 
@@ -1452,6 +1521,7 @@ impl ResidentWorker {
                 &crate_fns,
                 &crate_files,
                 &mut used_driver,
+                stream_opts.color,
             )?;
             if !ok {
                 return Ok(TestReport {
@@ -2346,7 +2416,7 @@ impl ResidentWorker {
             format!("{stdout}\n{stderr_raw}")
         };
         let affected = if ok && refresh_state {
-            let changed = self.refresh_full()?;
+            let changed = self.refresh_after_fallback()?;
             if was_fallback && changed.is_empty() {
                 self.state.crates.keys().cloned().collect()
             } else {
@@ -2398,6 +2468,7 @@ impl ResidentWorker {
         target_fns: &[String],
         edited_files: &[PathBuf],
         used_driver: &mut bool,
+        color: bool,
     ) -> Result<(bool, String), String> {
         if let (Some(drv), Some(cap)) = (
             self.driver.as_mut(),
@@ -2416,7 +2487,7 @@ impl ResidentWorker {
                         };
                         return Ok((resp.ok, err_msg));
                     }
-        run_direct_rustc_check(&self.state, cinfo, scratch_dir)
+        run_direct_rustc_check_with_color(&self.state, cinfo, scratch_dir, color)
     }
 
     fn status(&self) -> DaemonStatus {
@@ -2503,10 +2574,12 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
 
         let mut should_shutdown = false;
         let resp = match req {
-            DaemonRequest::Check | DaemonRequest::CheckScoped { .. } => match worker.handle_check() {
-                Ok(r) => DaemonResponse::Check(r),
-                Err(e) => DaemonResponse::Error(e),
-            },
+            DaemonRequest::Check { color } | DaemonRequest::CheckScoped { color, .. } => {
+                match worker.handle_check(color) {
+                    Ok(r) => DaemonResponse::Check(r),
+                    Err(e) => DaemonResponse::Error(e),
+                }
+            }
             DaemonRequest::Test {
                 test_args,
                 stream: do_stream,
@@ -2585,7 +2658,7 @@ impl TestDaemonHarness {
     }
 
     pub(crate) fn check(&mut self) -> Result<CheckReport, String> {
-        self.0.handle_check()
+        self.0.handle_check(false)
     }
 
     pub(crate) fn test(&mut self) -> Result<TestReport, String> {
@@ -2766,6 +2839,26 @@ mod tests {
 
         let ignored_args: Vec<String> = ["--ignored"].iter().map(|s| (*s).to_string()).collect();
         assert!(TestFilter::parse(&ignored_args).force_full);
+    }
+
+    #[test]
+    fn daemon_request_check_deserializes_with_default_color() {
+        let req: DaemonRequest = serde_json::from_str(r#"{"Check":{}}"#).unwrap();
+        assert!(matches!(req, DaemonRequest::Check { color: false }));
+
+        let req_colored: DaemonRequest =
+            serde_json::from_str(r#"{"Check":{"color":true}}"#).unwrap();
+        assert!(matches!(req_colored, DaemonRequest::Check { color: true }));
+
+        let scoped: DaemonRequest =
+            serde_json::from_str(r#"{"CheckScoped":{"package":"spacetime"}}"#).unwrap();
+        assert!(matches!(
+            scoped,
+            DaemonRequest::CheckScoped {
+                package,
+                color: false,
+            } if package == "spacetime"
+        ));
     }
 
     #[test]
