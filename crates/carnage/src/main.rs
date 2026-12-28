@@ -607,19 +607,14 @@ fn main() -> ExitCode {
                         is_body_only = false;
                         break;
                     };
-                    let (Ok(old_fp), Ok(new_fp)) = (
-                        carnage::gate::fingerprint_source(&old_src),
-                        carnage::gate::fingerprint_source(&new_src),
+                    let (Some(old_hdr), Some(new_hdr)) = (
+                        carnage::header::strip_concrete_bodies(&old_src),
+                        carnage::header::strip_concrete_bodies(&new_src),
                     ) else {
                         is_body_only = false;
                         break;
                     };
-                    if !matches!(
-                        carnage::gate::evaluate_gate(&old_fp, &new_fp),
-                        carnage::gate::GateDecision::NoChange
-                            | carnage::gate::GateDecision::BodyOnly { .. }
-                            | carnage::gate::GateDecision::TestOnly { .. }
-                    ) {
+                    if old_hdr != new_hdr {
                         is_body_only = false;
                         break;
                     }
@@ -678,19 +673,14 @@ fn main() -> ExitCode {
                 }
                 let old_src = String::from_utf8_lossy(&old_out.stdout);
                 let new_src = String::from_utf8_lossy(&new_out.stdout);
-                let (Ok(old_fp), Ok(new_fp)) = (
-                    carnage::gate::fingerprint_source(&old_src),
-                    carnage::gate::fingerprint_source(&new_src),
+                let (Some(old_hdr), Some(new_hdr)) = (
+                    carnage::header::strip_concrete_bodies(&old_src),
+                    carnage::header::strip_concrete_bodies(&new_src),
                 ) else {
                     is_body_only = false;
                     break;
                 };
-                if !matches!(
-                    carnage::gate::evaluate_gate(&old_fp, &new_fp),
-                    carnage::gate::GateDecision::NoChange
-                        | carnage::gate::GateDecision::BodyOnly { .. }
-                        | carnage::gate::GateDecision::TestOnly { .. }
-                ) {
+                if old_hdr != new_hdr {
                     is_body_only = false;
                     break;
                 }
