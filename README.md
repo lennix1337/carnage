@@ -10,6 +10,11 @@
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
+**Never recompile the world for a change the world cannot see:**
+- **Edit a function body or test:** Only that crate checks or rebuilds. Downstream crates stay cached.
+- **Edit a `pub` signature nobody imports:** Only that crate checks or rebuilds. Downstream crates stay cached.
+- **Edit a `pub` signature callers use:** Downstream callers rebuild normally, so broken code never slips through.
+
 **How it works (1-minute reads):** 
 - [Primer: How Rust Compiles, Links, and Relocates](docs/techniques/how-rust-compiles-and-links.md)
 1. [AST Isolation Gate](docs/techniques/ast-isolation-gate.md)
