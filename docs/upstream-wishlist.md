@@ -1,32 +1,23 @@
 # Upstream Wishlist: What Would Make `carnage` Obsolete
 
-`carnage` exists because `rustc`, `cargo`, and `rules_rust` still pay crate-wide costs for small, isolated edits. If upstream Rust shipped these 7 capabilities, `carnage` would not be needed:
+`carnage` exists because `rustc`, `cargo`, and `rules_rust` still pay crate-wide costs for small, isolated edits. If upstream Rust shipped these capabilities, `carnage` would not be needed:
 
 1. **Interface-only `.rmeta` & SVH (`-Z svh-interface-only` + body stripping):**
-   - Emit `.rmeta` and Strict Version Hash (SVH) solely from public signatures, types, and `#[inline]`/`const`/generic bodies, ignoring concrete function bodies and `#[cfg(test)]`.
-   - Disable inferred cross-crate inlining of non-`#[inline]` functions in dev/fastbuild so downstream `.rlib`s stay link-compatible with **0 `E0460`** errors.
-   - *Replaces:* `carnage_header` and `carnage-svh-driver`.
+   - Derive `.rmeta` and SVH strictly from public signatures, ignoring concrete function bodies and `#[cfg(test)]`, and disable inferred cross-crate inlining of non-`#[inline]` functions in dev builds.
+   - *Replaces:* [`.rmeta` Early Cutoff](techniques/rmeta-early-cutoff.md#what-would-replace-this-upstream) (`carnage_header` + `carnage-svh-driver`).
 
 2. **Persistent `rustc` daemon / query server:**
-   - Keep `SessionGlobals`, parsed AST/HIR, and `TyCtxt` resident in RAM across `cargo check` invocations instead of cold-starting `rustc` and writing `.rmeta` to disk on every edit.
-   - *Replaces:* `carnage daemon` and `carnage-driver`.
+   - Keep `SessionGlobals`, parsed AST/HIR, and `TyCtxt` resident in RAM across `cargo check` invocations without writing `.rmeta` to disk.
+   - *Replaces:* [AST Isolation Gate](techniques/ast-isolation-gate.md#what-would-replace-this-upstream) (`carnage daemon` + `carnage-driver`).
 
 3. **Symbol-level / per-item incremental metadata:**
-   - Track downstream crate dependencies at the imported-symbol level (not monolithic crate `.rmeta`), so editing an unused `pub fn` never invalidates unrelated downstream crates.
-   - *Replaces:* `daemon-symbol-direct` and `CARNAGE_FILTER_FOR` per-edge `pub` pruning.
+   - Track downstream dependencies at the imported-symbol level so editing an unused `pub fn` never invalidates unrelated downstream crates.
+   - *Replaces:* [`pub` Symbol Pruning](techniques/pub-symbol-pruning.md#what-would-replace-this-upstream) (`daemon-symbol-direct` + `CARNAGE_FILTER_FOR`).
 
-4. **Built-in dev hot-patching (Cranelift JIT / `dlopen` trampoline):**
-   - Patch edited concrete functions into a warm test or dev process without relinking the full binary.
-   - *Replaces:* `carnage test` (`hot_runner.rs`).
+4. **Built-in dev hot-patching & per-`#[test]` body caching:**
+   - Patch edited concrete functions into a warm test or dev process without relinking, and skip unchanged passing `#[test]` functions.
+   - *Replaces:* [JIT Hot-Patching](techniques/jit-hot-patching.md#what-would-replace-this-upstream) (`carnage test` + `compute_changed_test_filter`).
 
-5. **Per-`#[test]` body caching (`executed=1 cached=N`):**
-   - Hash individual `#[test]` bodies and skip unchanged passing tests when only a test body changes.
-   - *Replaces:* `run_test_only` and `compute_changed_test_filter`.
-
-6. **Fast dev defaults out of the box in `cargo`:**
-   - Default dev builds to `lld`/`mold`, `rustc_codegen_cranelift` (with LLVM fallback for unsupported `asm!`/SIMD), and fast dev linking without manual `.cargo/config.toml` setup.
-   - *Replaces:* `carnage init` scaffolding.
-
-7. **Built-in crate-graph velocity lints in `cargo` / `clippy`:**
-   - Warn on monolithic crates, high `pub`-fanout (`pub_items * rdeps`), and `.rmeta` leaks (large generic/`#[inline]`/`async` bodies).
-   - *Replaces:* `carnage analyze` and `carnage ratchet`.
+5. **Fast dev defaults & crate-graph velocity lints in `cargo` / `clippy`:**
+   - Default dev builds to `lld`/`mold` and `rustc_codegen_cranelift` (with LLVM fallback), and warn on monolithic crates, high `pub`-fanout (`pub_items * rdeps`), and `.rmeta` leaks.
+   - *Replaces:* [Velocity Ratchet](techniques/velocity-ratchet.md#what-would-replace-this-upstream) (`carnage init`, `carnage analyze`, `carnage ratchet`).

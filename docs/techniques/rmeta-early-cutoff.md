@@ -17,3 +17,6 @@ Give downstream crates a header that contains only signatures, not function bodi
 - Remote compiles per body-only batch: **521 -> 6** (**98.8% less compute**, **87x fewer**)
 - Batch wall time: **120.3 s -> 28.7 s** (**4.2x faster**, **76% cut**)
 - Verified across **922 Linux + 377 Windows tests** with **0 `E0460`** errors.
+
+## What Would Replace This Upstream
+A `rustc` flag (such as `-Z svh-interface-only`) that derives `.rmeta` and SVH strictly from public signatures while disabling inferred cross-crate inlining of non-`#[inline]` functions in dev builds. See [upstream-wishlist.md](../upstream-wishlist.md).

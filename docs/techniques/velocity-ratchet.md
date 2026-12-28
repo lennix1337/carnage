@@ -16,3 +16,6 @@ Fast build tools cannot outrun a tangled crate graph forever. Measure the exact 
 ## Measured Impact
 - Splitting `tokio::util::rand` out of `tokio`'s 503-file monolith: **188.1 ms -> 35.1 ms** (**5.4x faster**, **17.3x** vs `cargo`).
 - `carnage analyze` on `starlift` (2.33M LOC) immediately ranked `starlift-win32-core` (`score = 38,892`) as a **7.5x** larger blast radius than #2.
+
+## What Would Replace This Upstream
+Fast dev defaults out of the box in `cargo` (`lld`/`mold`, Cranelift with LLVM fallback) plus built-in `clippy` / `cargo` lints for monolithic crates, `pub`-fanout, and `.rmeta` leaks. See [upstream-wishlist.md](../upstream-wishlist.md).
