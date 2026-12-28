@@ -1,11 +1,47 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::path::Path;
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
 use syn::{ExprCall, ExprMethodCall, Item, ItemFn, ItemImpl, ItemMod, UseTree, Visibility};
 
-use crate::workspace::WorkspaceState;
+use crate::workspace::{CrateInfo, WorkspaceState};
+
+/// Compute the Rust module prefix (e.g. `"sub"` or `"foo::bar"`) for `path` inside `cinfo`.
+/// Returns `""` for crate roots (`src/lib.rs`, `src/main.rs`) or unknown paths.
+pub fn file_mod_prefix(cinfo: Option<&CrateInfo>, path: &Path) -> String {
+    let Some(cinfo) = cinfo else {
+        return String::new();
+    };
+    let Some(src_dir) = cinfo.src_root.parent() else {
+        return String::new();
+    };
+    let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let Ok(rel) = path
+        .strip_prefix(&canon_src_dir)
+        .or_else(|_| path.strip_prefix(src_dir))
+    else {
+        return String::new();
+    };
+    if rel == Path::new("lib.rs") || rel == Path::new("main.rs") {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let s = comp.as_os_str().to_string_lossy();
+        if idx + 1 == comps.len() {
+            let stem = s.strip_suffix(".rs").unwrap_or(&s);
+            if stem != "mod" {
+                parts.push(stem.to_string());
+            }
+        } else {
+            parts.push(s.to_string());
+        }
+    }
+    parts.join("::")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestEntry {
@@ -180,7 +216,14 @@ impl CallGraph {
         for (path, crate_name) in &state.file_to_crate {
             if let Ok(src) = fs::read_to_string(path)
                 && let Ok(file) = syn::parse_file(&src) {
-                    collect_items(crate_name, &file.items, "", &mut reverse_edges, &mut tests);
+                    let mod_prefix = file_mod_prefix(state.crates.get(crate_name), path);
+                    collect_items(
+                        crate_name,
+                        &file.items,
+                        &mod_prefix,
+                        &mut reverse_edges,
+                        &mut tests,
+                    );
                 }
         }
         tests.sort_by(|a, b| a.qualified.cmp(&b.qualified));

@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::callgraph::{CallGraph, SymbolIndex, impacted_crates_for_symbol_diff};
+use crate::callgraph::{CallGraph, SymbolIndex, file_mod_prefix, impacted_crates_for_symbol_diff};
 use crate::check::{CheckReport, run_cargo_check_with_capture, run_direct_rustc_check};
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
@@ -153,36 +153,11 @@ fn libtest_path_for_file(
     path: &Path,
     test_name: &str,
 ) -> String {
-    let Some(cinfo) = cinfo else {
-        return test_name.to_string();
-    };
-    let Some(src_dir) = cinfo.src_root.parent() else {
-        return test_name.to_string();
-    };
-    let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
-    let Ok(rel) = path.strip_prefix(&canon_src_dir) else {
-        return test_name.to_string();
-    };
-    if rel == Path::new("lib.rs") || rel == Path::new("main.rs") {
-        return test_name.to_string();
-    }
-    let mut parts: Vec<String> = Vec::new();
-    let comps: Vec<_> = rel.components().collect();
-    for (idx, comp) in comps.iter().enumerate() {
-        let s = comp.as_os_str().to_string_lossy();
-        if idx + 1 == comps.len() {
-            let stem = s.strip_suffix(".rs").unwrap_or(&s);
-            if stem != "mod" {
-                parts.push(stem.to_string());
-            }
-        } else {
-            parts.push(s.to_string());
-        }
-    }
-    if parts.is_empty() {
+    let prefix = file_mod_prefix(cinfo, path);
+    if prefix.is_empty() {
         test_name.to_string()
     } else {
-        format!("{}::{test_name}", parts.join("::"))
+        format!("{prefix}::{test_name}")
     }
 }
 
@@ -259,6 +234,9 @@ pub struct TestFilter {
     pub include: Vec<String>,
     pub skip: Vec<String>,
     pub exact: bool,
+    /// Non-filter `libtest` flags (e.g. `--nocapture`, `--test-threads=4`, `--color always`)
+    /// preserved when invoking `cargo test -- --exact <tests...>`.
+    pub passthrough_flags: Vec<String>,
     /// Flags that alter test discovery/execution semantics (e.g. `--ignored`, `--include-ignored`,
     /// `--list`, `--bench`) and must fail closed to `cargo test`.
     pub force_full: bool,
@@ -289,7 +267,13 @@ impl TestFilter {
                 }
                 "--test-threads" | "--color" | "--format" | "--logfile" | "--shuffle-seed"
                 | "--report-time" | "-Z" => {
-                    i += 2;
+                    filter.passthrough_flags.push(arg.to_string());
+                    if let Some(val) = args.get(i + 1) {
+                        filter.passthrough_flags.push(val.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
                 _ if arg.starts_with("--skip=") => {
                     if let Some(pat) = arg.strip_prefix("--skip=") {
@@ -298,6 +282,7 @@ impl TestFilter {
                     i += 1;
                 }
                 _ if arg.starts_with('-') => {
+                    filter.passthrough_flags.push(arg.to_string());
                     i += 1;
                 }
                 _ => {
@@ -770,7 +755,7 @@ impl ResidentWorker {
                     let cinfo = self.state.crates.get(crate_name);
                     for t in tests {
                         let libtest_path = libtest_path_for_file(cinfo, path, &t);
-                        let cg_qual = format!("{crate_name}::{t}");
+                        let cg_qual = format!("{crate_name}::{libtest_path}");
                         changed_tests.push((crate_name.clone(), libtest_path, cg_qual));
                     }
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
@@ -1388,7 +1373,33 @@ impl ResidentWorker {
             }
         }
 
-        // Path B: Categorical symbol-scoped test fallback (Salsa-style early cutoff for `test`).
+        // Path B: Categorical, zero-AST-rewriting call-graph test scoping.
+        // When `scope` has a verified (or failed-with-open-tests) baseline and changed functions
+        // were isolated, run only the call-graph-impacted + open failed tests via `cargo test -- --exact`.
+        if self.test_session.can_hot_patch(&scope) && !changed_fn_names.is_empty() {
+            let had_impacted_in_scope = plan.impacted_tests.iter().any(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+            });
+            if let Some(report) = self.try_run_callgraph_scoped(
+                &scope,
+                &filter,
+                &updated_fps,
+                &edited_crates,
+                &changed_fn_names,
+                &scoped_tests_to_run,
+                had_impacted_in_scope,
+                total_t0,
+                gate_ms,
+                rustc_ms,
+            )? {
+                return Ok(report);
+            }
+        }
+
+        // Fail-closed fallback: package or symbol-scoped full cargo test.
         if scope.package.is_some() {
             return self.full_cargo_test(
                 &scope,
@@ -1432,6 +1443,307 @@ impl ResidentWorker {
             total_t0,
             gate_ms,
         )
+    }
+
+    /// True if any edited file belongs to a `main.rs` or `src/bin/*` target of a mixed lib+bin crate.
+    fn has_mixed_bin_edit(
+        &self,
+        updated_fps: &[(PathBuf, String, crate::gate::FileFingerprint)],
+    ) -> bool {
+        for (path, cname, _) in updated_fps {
+            if let Some(cinfo) = self.state.crates.get(cname)
+                && !cinfo.is_bin_only
+            {
+                let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
+                let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                    || rel.components().any(|c| c.as_os_str() == "bin");
+                if is_bin_file {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolve every entry in `scoped_tests` (either call-graph qualified `"crate::mod::t"` or
+    /// `libtest` path `"mod::t"`) to `(crate_name -> BTreeSet<libtest_path>, resolved_qualifieds)`.
+    /// Returns `None` if any entry cannot be resolved cleanly, so callers fail closed.
+    fn resolve_scoped_tests(
+        &self,
+        scope: &TestScope,
+        scoped_tests: &[String],
+    ) -> Option<(BTreeMap<String, BTreeSet<String>>, BTreeSet<String>)> {
+        let mut by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut resolved_quals = BTreeSet::new();
+
+        for entry in scoped_tests {
+            let mut matched = false;
+            for t in &self.callgraph.tests {
+                if scope
+                    .package
+                    .as_ref()
+                    .is_some_and(|pkg| pkg != &t.crate_name)
+                {
+                    continue;
+                }
+                if t.qualified == *entry {
+                    by_crate
+                        .entry(t.crate_name.clone())
+                        .or_default()
+                        .insert(t.test_name.clone());
+                    resolved_quals.insert(t.qualified.clone());
+                    matched = true;
+                }
+            }
+            if matched {
+                continue;
+            }
+            for t in &self.callgraph.tests {
+                if scope
+                    .package
+                    .as_ref()
+                    .is_some_and(|pkg| pkg != &t.crate_name)
+                {
+                    continue;
+                }
+                if t.test_name == *entry {
+                    by_crate
+                        .entry(t.crate_name.clone())
+                        .or_default()
+                        .insert(t.test_name.clone());
+                    resolved_quals.insert(t.qualified.clone());
+                    matched = true;
+                }
+            }
+            if !matched {
+                return None;
+            }
+        }
+
+        Some((by_crate, resolved_quals))
+    }
+
+    /// Attempt Path B call-graph-scoped test execution via `cargo test -p <crate> -- --exact ...`.
+    /// Returns `Ok(Some(report))` when handled soundly, or `Ok(None)` to fail closed to `full_cargo_test`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_callgraph_scoped(
+        &mut self,
+        scope: &TestScope,
+        filter: &TestFilter,
+        updated_fps: &[(PathBuf, String, crate::gate::FileFingerprint)],
+        edited_crates: &[String],
+        changed_fn_names: &[String],
+        scoped_tests_to_run: &[String],
+        had_impacted_in_scope: bool,
+        total_t0: Instant,
+        gate_ms: f64,
+        rustc_ms: f64,
+    ) -> Result<Option<TestReport>, String> {
+        if self.has_mixed_bin_edit(updated_fps) {
+            return Ok(None);
+        }
+
+        let open_failed = self.test_session.failed_tests_for(scope);
+
+        // Case 2: Every impacted test in this scope was excluded by the user's filter (e.g. `--skip`),
+        // and there are no open failed tests for this scope. If `plan.impacted_tests` had zero tests
+        // in scope even before filtering, fail closed (0 false greens for macro/trait callers).
+        if scoped_tests_to_run.is_empty() {
+            if !open_failed.is_empty() || !had_impacted_in_scope {
+                return Ok(None);
+            }
+            for (p, _, fp) in updated_fps {
+                if let Some(st) = read_stamp(p) {
+                    self.stamps.insert(p.clone(), st);
+                }
+                self.state.fingerprints.insert(p.clone(), fp.clone());
+            }
+            let _ = self.state.save();
+            self.edits_handled += 1;
+            let affected = self.affected_crates(edited_crates);
+            self.test_session
+                .record_hot_patch_test(scope, true, &[], &[], &affected);
+            let tests_skipped: Vec<String> = self
+                .callgraph
+                .tests
+                .iter()
+                .filter(|t| {
+                    scope
+                        .package
+                        .as_ref()
+                        .is_none_or(|pkg| pkg == &t.crate_name)
+                })
+                .map(|t| t.qualified.clone())
+                .collect();
+            return Ok(Some(TestReport {
+                mode: "daemon-callgraph-scoped".into(),
+                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                gate_ms,
+                rustc_ms,
+                cranelift_ms: 0.0,
+                patch_ms: 0.0,
+                run_ms: 0.0,
+                cache_hits: self.clif.hits,
+                cache_misses: self.clif.misses,
+                edited_crates: edited_crates.to_vec(),
+                changed_fns: changed_fn_names.to_vec(),
+                tests_run: Vec::new(),
+                tests_passed: Vec::new(),
+                tests_failed: Vec::new(),
+                tests_skipped,
+                fallback_reason: None,
+                ok: true,
+                exit_code: 0,
+                stderr: String::new(),
+            }));
+        }
+
+        // Case 1: Resolve every entry in `scoped_tests_to_run` to `(crate_name, libtest_path)`.
+        let Some((by_crate, resolved_quals)) =
+            self.resolve_scoped_tests(scope, scoped_tests_to_run)
+        else {
+            return Ok(None);
+        };
+        if by_crate.is_empty() {
+            return Ok(None);
+        }
+
+        // Order edited crates first for fail-fast feedback before downstream crates.
+        let mut ordered_crates: Vec<String> = Vec::with_capacity(by_crate.len());
+        for c in edited_crates {
+            if by_crate.contains_key(c) && !ordered_crates.contains(c) {
+                ordered_crates.push(c.clone());
+            }
+        }
+        for c in by_crate.keys() {
+            if !ordered_crates.contains(c) {
+                ordered_crates.push(c.clone());
+            }
+        }
+
+        let run_t0 = Instant::now();
+        let mut tests_run = Vec::new();
+        let mut tests_passed = Vec::new();
+        let mut tests_failed = Vec::new();
+        let mut session_passed = Vec::new();
+        let mut combined_out = Vec::new();
+        let mut all_ok = true;
+        let mut exit_code = 0;
+
+        for cname in &ordered_crates {
+            let libtest_paths = &by_crate[cname];
+            let mut cmd = Command::new("cargo");
+            cmd.arg("test").args(["-p", cname]);
+            if self
+                .state
+                .crates
+                .get(cname)
+                .is_some_and(|c| c.is_bin_only)
+            {
+                cmd.arg("--bins");
+            } else {
+                cmd.arg("--lib");
+            }
+            for flag in crate::check::cargo_lock_offline_flags(&self.root) {
+                cmd.arg(flag);
+            }
+            cmd.arg("--").arg("--exact");
+            for flag in &filter.passthrough_flags {
+                cmd.arg(flag);
+            }
+            for p in libtest_paths {
+                cmd.arg(p);
+            }
+            let out = cmd
+                .current_dir(&self.root)
+                .output()
+                .map_err(|e| format!("cargo test (callgraph-scoped): {e}"))?;
+            let ok = out.status.success();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+            let (run, passed, failed) = parse_libtest_output(&stdout);
+
+            // Case 3: Fail closed on compile/link failure (no tests executed) or if `libtest`
+            // exited 0 while executing fewer tests than requested (e.g. `#[path = ...]` mismatch).
+            if !ok && run.is_empty() && failed.is_empty() {
+                return Ok(None);
+            }
+            if ok && run.len() < libtest_paths.len() {
+                return Ok(None);
+            }
+
+            if !ok {
+                all_ok = false;
+                exit_code = out.status.code().unwrap_or(101);
+            }
+            for p in &passed {
+                session_passed.push(p.clone());
+                session_passed.push(format!("{cname}::{p}"));
+            }
+            tests_run.extend(run);
+            tests_passed.extend(passed);
+            tests_failed.extend(failed);
+            if !stdout.is_empty() {
+                combined_out.push(stdout);
+            }
+            if !stderr_raw.is_empty() {
+                combined_out.push(stderr_raw);
+            }
+        }
+
+        let run_ms = run_t0.elapsed().as_secs_f64() * 1000.0;
+        let tests_skipped: Vec<String> = self
+            .callgraph
+            .tests
+            .iter()
+            .filter(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+                    && !resolved_quals.contains(&t.qualified)
+            })
+            .map(|t| t.qualified.clone())
+            .collect();
+
+        for (p, _, fp) in updated_fps {
+            if let Some(st) = read_stamp(p) {
+                self.stamps.insert(p.clone(), st);
+            }
+            self.state.fingerprints.insert(p.clone(), fp.clone());
+        }
+        let _ = self.state.save();
+        self.edits_handled += 1;
+        let affected = self.affected_crates(edited_crates);
+        self.test_session.record_hot_patch_test(
+            scope,
+            all_ok,
+            &session_passed,
+            &tests_failed,
+            &affected,
+        );
+
+        Ok(Some(TestReport {
+            mode: "daemon-callgraph-scoped".into(),
+            elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            gate_ms,
+            rustc_ms,
+            cranelift_ms: 0.0,
+            patch_ms: 0.0,
+            run_ms,
+            cache_hits: self.clif.hits,
+            cache_misses: self.clif.misses,
+            edited_crates: edited_crates.to_vec(),
+            changed_fns: changed_fn_names.to_vec(),
+            tests_run,
+            tests_passed,
+            tests_failed,
+            tests_skipped,
+            fallback_reason: None,
+            ok: all_ok,
+            exit_code,
+            stderr: combined_out.join("\n"),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2165,6 +2477,177 @@ mod tests {
         let rb_after = daemon.test_scoped(Some("crate_b"), &[]).unwrap();
         assert!(!rb_after.ok, "crate_b must fail when crate_a::val() changed to 2");
         assert_ne!(rb_after.mode, "daemon-no-change");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_filter_preserves_passthrough_flags() {
+        let args: Vec<String> = [
+            "--skip",
+            "gpu::",
+            "--nocapture",
+            "--test-threads",
+            "1",
+            "--color=never",
+            "sub::",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let f = TestFilter::parse(&args);
+        assert!(!f.force_full);
+        assert_eq!(f.include, vec!["sub::"]);
+        assert_eq!(f.skip, vec!["gpu::"]);
+        assert_eq!(
+            f.passthrough_flags,
+            vec!["--nocapture", "--test-threads", "1", "--color=never"]
+        );
+    }
+
+    #[test]
+    fn e2e_path_b_callgraph_scoped_submodule_pass_fail_and_skip_demotion() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_e2e_path_b_scoped_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("app/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            ws.join("app/src/lib.rs"),
+            r#"pub mod sub;
+
+pub fn unrelated_val() -> i64 { 7 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unrelated_ok() { assert_eq!(unrelated_val(), 7); }
+}
+"#,
+        )
+        .unwrap();
+
+        let sub_rs = ws.join("app/src/sub.rs");
+        let sub_src = r#"pub struct Foo {
+    pub x: i64,
+}
+
+impl Foo {
+    pub fn bar(&self) -> i64 {
+        self.x + 1
+    }
+
+    pub fn gpu_only(&self) -> i64 {
+        self.x * 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_works() {
+        let f = Foo { x: 41 };
+        assert_eq!(f.bar(), 42);
+    }
+
+    #[test]
+    fn gpu_render_works() {
+        let f = Foo { x: 21 };
+        assert_eq!(f.gpu_only(), 42);
+    }
+}
+"#;
+        fs::write(&sub_rs, sub_src).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+        // 1. Establish Verified baseline for unfiltered `-p app` (runs all 3 tests).
+        let base = daemon.test_scoped(Some("app"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.mode, "fallback-full-test");
+        assert_eq!(base.tests_run.len(), 3);
+
+        // 2. Submodule production body edit (`impl Foo { pub fn bar() }` in `src/sub.rs`)
+        //    must run ONLY `sub::tests::bar_works` via `daemon-callgraph-scoped`, skipping
+        //    `tests::unrelated_ok` and `sub::tests::gpu_render_works`.
+        let sub_pass_edit = sub_src.replace("self.x + 1", "self.x + (2 - 1)");
+        fs::write(&sub_rs, &sub_pass_edit).unwrap();
+        let r_pass = daemon.test_scoped(Some("app"), &[]).unwrap();
+        assert!(r_pass.ok, "scoped pass failed: {}", r_pass.stderr);
+        assert_eq!(r_pass.mode, "daemon-callgraph-scoped");
+        assert_eq!(r_pass.tests_run, vec!["sub::tests::bar_works"]);
+        assert_eq!(r_pass.tests_passed, vec!["sub::tests::bar_works"]);
+        assert!(r_pass.tests_failed.is_empty());
+        assert!(r_pass
+            .tests_skipped
+            .iter()
+            .any(|t| t == "app::tests::unrelated_ok"));
+        assert!(r_pass
+            .tests_skipped
+            .iter()
+            .any(|t| t == "app::sub::tests::gpu_render_works"));
+
+        // 3. Breaking `Foo::bar()` must fail in `daemon-callgraph-scoped` with 0 false greens.
+        let sub_break_edit = sub_src.replace("self.x + 1", "self.x + 9999");
+        fs::write(&sub_rs, &sub_break_edit).unwrap();
+        let r_fail = daemon.test_scoped(Some("app"), &[]).unwrap();
+        assert!(!r_fail.ok, "broken Foo::bar() must fail");
+        assert_eq!(r_fail.mode, "daemon-callgraph-scoped");
+        assert_eq!(r_fail.tests_failed, vec!["sub::tests::bar_works"]);
+
+        // Fixing `Foo::bar()` re-runs the open failed test via `daemon-callgraph-scoped` and
+        // transitions the scope back to Verified.
+        let sub_fix_edit = sub_src.replace("self.x + 1", "self.x + (3 - 2)");
+        fs::write(&sub_rs, &sub_fix_edit).unwrap();
+        let r_fix = daemon.test_scoped(Some("app"), &[]).unwrap();
+        assert!(r_fix.ok, "fixed Foo::bar() failed: {}", r_fix.stderr);
+        assert_eq!(r_fix.mode, "daemon-callgraph-scoped");
+        assert_eq!(r_fix.tests_passed, vec!["sub::tests::bar_works"]);
+
+        // 4. Verify `--skip gpu_` scope as well, then edit `Foo::gpu_only()` (only called by
+        //    the skipped test `sub::tests::gpu_render_works`).
+        let skip_base = daemon
+            .test_scoped(Some("app"), &["--skip", "gpu_"])
+            .unwrap();
+        assert!(skip_base.ok, "skip_base failed: {}", skip_base.stderr);
+        assert_eq!(skip_base.tests_run.len(), 2);
+
+        let sub_gpu_edit = sub_fix_edit.replace("self.x * 2", "self.x * 999");
+        fs::write(&sub_rs, &sub_gpu_edit).unwrap();
+
+        // Under `--skip gpu_`, `daemon-callgraph-scoped` runs 0 tests and succeeds,
+        // while demoting the unfiltered `(app, [])` scope to Unverified!
+        let r_skip = daemon
+            .test_scoped(Some("app"), &["--skip", "gpu_"])
+            .unwrap();
+        assert!(r_skip.ok, "r_skip failed: {}", r_skip.stderr);
+        assert_eq!(r_skip.mode, "daemon-callgraph-scoped");
+        assert!(r_skip.tests_run.is_empty());
+
+        // Unfiltered `(app, [])` MUST be demoted to Unverified and catch the broken `gpu_only()`!
+        let r_unfiltered = daemon.test_scoped(Some("app"), &[]).unwrap();
+        assert!(
+            !r_unfiltered.ok,
+            "unfiltered scope must fail on broken gpu_only()"
+        );
+        assert_eq!(r_unfiltered.mode, "fallback-full-test");
+        assert_eq!(r_unfiltered.tests_failed, vec!["sub::tests::gpu_render_works"]);
 
         let _ = fs::remove_dir_all(&ws);
     }
