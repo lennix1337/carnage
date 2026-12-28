@@ -97,6 +97,8 @@ fn main() -> ExitCode {
     let mut test_args: Vec<String> = Vec::new();
     let mut bin_name: Option<String> = None;
     let mut base_ref = String::from("HEAD~1");
+    let mut old_files: Vec<PathBuf> = Vec::new();
+    let mut new_files: Vec<PathBuf> = Vec::new();
     let mut passthrough_args: Vec<String> = Vec::new();
     let mut cargo_extra_args: Vec<String> = Vec::new();
 
@@ -107,6 +109,24 @@ fn main() -> ExitCode {
                 test_args.extend(args[i + 1..].iter().cloned());
                 passthrough_args.extend_from_slice(&args[i + 1..]);
                 break;
+            }
+            "--old" => {
+                if let Some(p) = args.get(i + 1) {
+                    old_files.push(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    eprintln!("missing path for --old");
+                    return ExitCode::from(2);
+                }
+            }
+            "--new" => {
+                if let Some(p) = args.get(i + 1) {
+                    new_files.push(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    eprintln!("missing path for --new");
+                    return ExitCode::from(2);
+                }
             }
             "--base" => {
                 if let Some(b) = args.get(i + 1) {
@@ -564,6 +584,47 @@ fn main() -> ExitCode {
             }
         }
         "classify-diff" => {
+            if !old_files.is_empty() || !new_files.is_empty() {
+                if old_files.len() != new_files.len() {
+                    eprintln!("--old and --new must be passed in matching pairs");
+                    return ExitCode::from(2);
+                }
+                let mut is_body_only = true;
+                for (old_p, new_p) in old_files.iter().zip(new_files.iter()) {
+                    let (Ok(old_src), Ok(new_src)) =
+                        (std::fs::read_to_string(old_p), std::fs::read_to_string(new_p))
+                    else {
+                        is_body_only = false;
+                        break;
+                    };
+                    let (Ok(old_fp), Ok(new_fp)) = (
+                        carnage::gate::fingerprint_source(&old_src),
+                        carnage::gate::fingerprint_source(&new_src),
+                    ) else {
+                        is_body_only = false;
+                        break;
+                    };
+                    if !matches!(
+                        carnage::gate::evaluate_gate(&old_fp, &new_fp),
+                        carnage::gate::GateDecision::NoChange
+                            | carnage::gate::GateDecision::BodyOnly { .. }
+                            | carnage::gate::GateDecision::TestOnly { .. }
+                    ) {
+                        is_body_only = false;
+                        break;
+                    }
+                }
+                let blast_radius = if is_body_only { "isolated" } else { "pub-interface" };
+                if json_out {
+                    println!(
+                        "{{\"blast_radius\":\"{blast_radius}\",\"files\":{}}}",
+                        old_files.len()
+                    );
+                } else {
+                    println!("{blast_radius}");
+                }
+                return ExitCode::SUCCESS;
+            }
             let out = Command::new("git")
                 .args(["diff", "--name-only", &format!("{base_ref}..HEAD")])
                 .current_dir(&ws_dir)
