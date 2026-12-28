@@ -13,6 +13,34 @@ Fast build tools cannot outrun a tangled crate graph forever. Measure the exact 
 - `carnage init` scaffolds `.cargo/config.toml`, `clippy.toml`, and `CARNAGE.md`.
 - `carnage ratchet` tightens `.carnage/ratchet.json` automatically on improvement and fails CI on regressions.
 
+### Literally How It Works (Code Example)
+
+**Before (`.rmeta` leak — every edit rebuilds downstream crates):**
+```rust
+pub fn parse_input<R: AsRef<str>>(raw: R) -> Option<u64> {
+    let s = raw.as_ref().trim();
+    // 80 lines of hot logic inside a generic fn -> copied into .rmeta!
+    s.parse().ok()
+}
+```
+
+**After (thin generic wrapper + concrete `*_inner` helper -> 12–60 ms fast path):**
+```rust
+pub fn parse_input<R: AsRef<str>>(raw: R) -> Option<u64> {
+    parse_input_inner(raw.as_ref())
+}
+
+fn parse_input_inner(s: &str) -> Option<u64> {
+    // 80 lines of hot logic here -> isolated from downstream crates!
+    s.trim().parse().ok()
+}
+```
+
+**Locked in CI (`.carnage/ratchet.json`):**
+```json
+{ "velocity_hotspots": 4, "max_velocity_score": 156, "build_config_gaps": 0 }
+```
+
 ## Measured Impact
 - Splitting `tokio::util::rand` out of `tokio`'s 503-file monolith: **188.1 ms -> 35.1 ms** (**5.4x faster**, **17.3x** vs `cargo`).
 - `carnage analyze` on `starlift` (2.33M LOC) immediately ranked `starlift-win32-core` (`score = 38,892`) as a **7.5x** larger blast radius than #2.

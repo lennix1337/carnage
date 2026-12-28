@@ -13,6 +13,33 @@ Give downstream crates a header that contains only signatures, not function bodi
 - `carnage-svh-driver` overrides `crate_hash` with a deterministic interface SVH so stripped `.rmeta` and full `.rlib` always match (**0 `E0460`** errors).
 - Disables cross-crate stub inlining (`InliningThreshold::Never`) so `{ loop {} }` stubs can never inline into downstream crates.
 
+### Literally How It Works (Code Example)
+
+1. **Your source file (`lib.rs`):**
+```rust
+pub fn add(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b) // edit this line anytime
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() { assert_eq!(super::add(1, 2), 3); }
+}
+```
+
+2. **What `carnage_header` feeds to `rustc --emit=metadata`:**
+```rust
+pub fn add(a: i32, b: i32) -> i32 { loop {} }
+// #[cfg(test)] and unreferenced private fns are stripped -> bit-identical .rmeta SHA-256!
+```
+
+3. **Linking without `E0460`:**
+```bash
+# Action A (.rmeta) and Action B (.rlib) both get the exact same interface SVH:
+CARNAGE_SVH_HEX=a1b2c3d4e5f60708 carnage-svh-driver ...
+```
+
 ## Measured Impact (`starlift`, 2.33M LOC, 80-core RBE)
 - Remote compiles per body-only batch: **521 -> 6** (**98.8% less compute**, **87x fewer**)
 - Batch wall time: **120.3 s -> 28.7 s** (**4.2x faster**, **76% cut**)

@@ -13,6 +13,24 @@ Never recompile the world for a change the world cannot see. If you only edit in
 - If only concrete bodies changed, runs real `rustc` `typeck` + `mir_borrowck` in RAM via `carnage-driver` with zero `.rmeta` writes and never mutates `target/`.
 - If any signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changed, fails closed to `cargo`.
 
+### Literally How It Works (Code Example)
+
+**Fast path (12–60 ms, skips all downstream crates):**
+```rust
+pub fn validate_name(name: &str) -> bool {
+    // Only this concrete body changed -> signature fingerprint is identical
+    !name.is_empty() && !name.contains("..")
+}
+```
+
+**Fail-closed path (runs full `cargo check`):**
+```rust
+// Changed return type (or added #[inline] / <T> / async) -> interface changed
+pub fn validate_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() { Err("empty") } else { Ok(()) }
+}
+```
+
 ## Measured Impact
 - `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
 - Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
