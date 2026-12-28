@@ -13,6 +13,7 @@ fn print_usage() {
     eprintln!("Commands:");
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
     eprintln!("  test     Hot-patched, call-graph-scoped tests (auto-starts daemon)");
+    eprintln!("  run      Fast fail-fast / cached dev binary runner (falls back to cargo run)");
     eprintln!("  ratchet  Rank hotspots, lock/tighten .carnage/ratchet.json (--init drops clippy.toml)");
 }
 
@@ -91,13 +92,25 @@ fn main() -> ExitCode {
     let mut force = false;
     let mut do_init = false;
     let mut test_args: Vec<String> = Vec::new();
+    let mut bin_name: Option<String> = None;
+    let mut passthrough_args: Vec<String> = Vec::new();
 
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--" => {
                 test_args.extend(args[i + 1..].iter().cloned());
+                passthrough_args.extend_from_slice(&args[i + 1..]);
                 break;
+            }
+            "--bin" => {
+                if let Some(b) = args.get(i + 1) {
+                    bin_name = Some(b.clone());
+                    i += 2;
+                } else {
+                    eprintln!("missing name for --bin");
+                    return ExitCode::from(2);
+                }
             }
             "--workspace" | "-w" => {
                 if let Some(p) = args.get(i + 1) {
@@ -411,6 +424,65 @@ fn main() -> ExitCode {
             }
             _ => ExitCode::from(1),
         }
+        }
+        "run" => {
+            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
+            let target_bin = bin_name.clone().or_else(|| pkg.clone());
+            // Fast path when daemon is already warm: fail fast in 12-60ms on compile errors,
+            // or execute the cached debug binary directly on no-change (~2-5ms, zero cargo overhead).
+            let req = match &pkg {
+                Some(p) => DaemonRequest::CheckScoped { package: p.clone() },
+                None => DaemonRequest::Check,
+            };
+            if let Ok(DaemonResponse::Check(res)) = daemon::send_request(&ws_dir, &req) {
+                if !res.ok {
+                    eprintln!(
+                        "carnage run [{}] FAIL ({:.2}ms)",
+                        res.mode, res.elapsed_ms
+                    );
+                    if !res.stderr.is_empty() {
+                        eprintln!("{}", res.stderr);
+                    }
+                    return ExitCode::from(1);
+                }
+                if res.mode == "daemon-no-change"
+                    && let Some(ref bname) = target_bin
+                {
+                    let bin_path = ws_dir.join("target").join("debug").join(bname);
+                    if bin_path.is_file() {
+                        let status = Command::new(&bin_path)
+                            .args(&passthrough_args)
+                            .current_dir(&ws_dir)
+                            .status();
+                        return match status {
+                            Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                            Err(e) => {
+                                eprintln!("carnage run exec error: {e}");
+                                ExitCode::from(1)
+                            }
+                        };
+                    }
+                }
+            }
+            // Fallback / rebuild path: invoke `cargo run` with inherited stdio.
+            let mut cmd = Command::new("cargo");
+            cmd.arg("run").current_dir(&ws_dir);
+            if let Some(ref p) = pkg {
+                cmd.arg("-p").arg(p);
+            }
+            if let Some(ref b) = bin_name {
+                cmd.arg("--bin").arg(b);
+            }
+            if !passthrough_args.is_empty() {
+                cmd.arg("--").args(&passthrough_args);
+            }
+            match cmd.status() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("carnage run cargo error: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         "status" => {
             if let Ok(DaemonResponse::Status(st)) =
