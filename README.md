@@ -83,3 +83,10 @@ See the [full gap, hole, and production comparison report](docs/benchmarks.md#5-
 ## Why I Built This
 
 My career constantly finds me working on build systems. I have picked up a few tricks over the years, and AI lets me apply them at record speed. This work started with Cranelift-based Rust JIT loops for iteration speed, alongside TLA+, Lean, nemesis testing, and property testing for correctness. Seeing [Blood](https://blood-lang.org/) isolate work per definition and guide code toward fast patterns by default pushed me to share these findings and think further outside the box. Rust has significant untapped headroom in both compile-time velocity and default runtime patterns—hopefully Blood and AI-driven workflows push the ecosystem to close that gap.
+
+## When `carnage` Is Slower Than `cargo`
+
+1. **Fail-closed edits (signature, generic, `#[inline]`, macro):** `carnage` falls back to `cargo`, adding ~1–20 ms of AST gate overhead.
+2. **First cold run / daemon warm-up:** Starting `carnage daemon` runs one normal `cargo check` plus a background `hot_runner` build before hot-patching activates.
+3. **Single crate with many `[[bin]]` targets:** `carnage check` checks all captured targets in that package rather than `--lib` alone.
+4. **Tiny 1-crate repos (`< 50 ms` `cargo check`):** Little downstream work exists to skip, so `carnage` ties `cargo`.
