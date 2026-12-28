@@ -19,7 +19,7 @@
 3. **Production `target/` is never mutated:**
    - Fast checks write only to `.carnage/scratch/`. Your next `cargo build` or `bazel build` always sees the modified `.rs` file and links the real binary cleanly.
 4. **Mechanically verified invariants:**
-   - Locked by an 8-state TLA+ spec ([CarnageGate.tla](../specs/CarnageGate.tla)), property/nemesis tests ([nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs)), and fault-injection tests across `ripgrep`, `clap`, `ratatui`, `tokio`, `bazel.rs`, and `starlift` (0 false greens).
+   - Locked by an 8-state TLA+ spec ([CarnageGate.tla](../specs/CarnageGate.tla)), property/nemesis tests ([nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs)), and fault-injection tests across `ripgrep`, `clap`, `ratatui`, `tokio`, a 17-crate internal Rust workspace, and `starlift` (0 false greens).
 
 ## 3. Prior Art & Ongoing Work in `rust-lang`
 

@@ -15,7 +15,7 @@ Never recompile the world for a change the world cannot see. If you only edit in
 
 ## Measured Impact
 - `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
-- `bazel.rs` (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
+- Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
 - Soundness: **0 false greens** (always runs real `rustc` type and borrow checking).
 
 ## What Would Replace This Upstream

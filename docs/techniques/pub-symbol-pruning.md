@@ -15,7 +15,7 @@ A fat shared crate forces every downstream crate to rebuild when any `pub` item 
 
 ## Measured Impact
 - `starlift-win32-core` (`1,389` `pub` items, `28` `rdeps`): **28/28 consumers prunable** (`0` glob bailouts), **98.7% of `pub` items prunable** per consumer (avg `17.9 / 1,389` imported).
-- Local `bazel.rs` (`daemon-symbol-direct`): editing an unused `pub fn` skips **16/17 crates** (`403 ms`).
+- Internal Rust workspace (`daemon-symbol-direct`): editing an unused `pub fn` skips **16/17 crates** (`403 ms`).
 
 ## What Would Replace This Upstream
 Symbol-level incremental metadata in `rustc` and `cargo` / `rules_rust` so downstream crates only invalidate when an imported `pub` item changes, not when any item in the crate changes. See [upstream-wishlist.md](../upstream-wishlist.md).

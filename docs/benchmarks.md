@@ -78,17 +78,17 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 | Edit Type | Normal Rust (`cargo`) | Blood 0.0.24 | `carnage` | Winner / Gap |
 |---|---:|---:|---:|---|
 | **Breaking signature edit (`bench-ws`)** | 222.7 ms | **21.9 ms** | 242.6 ms *(fallback)* | **Blood (10.2×)** — definition-level caching; `carnage` fails closed to `cargo` |
-| **Unused `pub fn` (`bazel.rs`, 17 crates)** | 2,800 ms | n/a | **430 ms** *(daemon `SymbolIndex`)* | **`carnage` (6.5×)** — scopes to defining crate only, 0 false greens on re-exports |
+| **Unused `pub fn` (internal Rust workspace, 17 crates)** | 2,800 ms | n/a | **430 ms** *(daemon `SymbolIndex`)* | **`carnage` (6.5×)** — scopes to defining crate only, 0 false greens on re-exports |
 | **Unused `pub fn` (`tokio`, 503 files)** | 2,495 ms | n/a | **1,106 ms** *(one-shot)* | **`carnage` (2.26×)** |
 | **Generics / `const` / `async` / `impl Trait`** | 77.6–116.5 ms | **15.7 ms** | 77.6–116.5 ms *(fallback)* | **Blood (5–7×)** — Rust leaks these bodies into `.rmeta` |
 
-### 5.2 Production Workspaces (`bazel.rs` & `starlift`)
+### 5.2 Production Workspaces (Internal Rust Workspace & `starlift`)
 
 | Workspace | Workload | Baseline | `carnage` | Speedup / Result |
 |---|---|---:|---:|---|
-| **`bazel.rs`** (17 crates, 281 files) | Warm fn-body `check` (`label::check_target_name`) | 2,800 ms | **60–96 ms** | **30×–46×** (`E0308` caught in 96.5 ms) |
-| **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/ladder`) | 11,460 ms | **69–129 ms** | **128.6×** (0 false greens) |
-| **`bazel.rs`** (17 crates) | Live Cranelift JIT `test` (`crates/label`, `#![forbid(unsafe_code)]`) | 404.9 ms | **51.5–66.8 ms** | **7.9×** (`rc=101` on bug) |
+| **Internal Rust workspace** (17 crates, 281 files) | Warm fn-body `check` (`label::check_target_name`) | 2,800 ms | **60–96 ms** | **30×–46×** (`E0308` caught in 96.5 ms) |
+| **Internal Rust workspace** (17 crates) | Live Cranelift JIT `test` (`crates/ladder`) | 11,460 ms | **69–129 ms** | **128.6×** (0 false greens) |
+| **Internal Rust workspace** (17 crates) | Live Cranelift JIT `test` (`crates/label`, `#![forbid(unsafe_code)]`) | 404.9 ms | **51.5–66.8 ms** | **7.9×** (`rc=101` on bug) |
 | **`starlift`** (50+ crates, Bazel RBE) | `carnage header` `.rmeta` (`starlift-common`, `-Dwarnings`) | 180 ms *(hash changes)* | **130 ms** *(identical SHA-256)* | **1.38×** + **100% RBE early cutoff** (39 downstream crates skipped) |
 | **`starlift`** (RBE `linux_amd64_node`) | Bzlmod `@carnage//crates/carnage:carnage_header_test` | n/a | **36/36 PASS in 0.4 s** | Hermetic Bazel sandbox verified |
 | **SVH Turbine (`a -> b -> c`)** | `CARNAGE_TURBINE_SVH=1 carnage_header -- carnage-driver` | Recompiles `b` (`E0460`) | **41.4 ms `liba.rlib`** *(0 `E0460`)* | Downstream `libb.rlib` untouched (`OUT=51 -> 75`); signature edit enforces `E0460` |
@@ -101,7 +101,7 @@ All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos
 3. **Monolithic crates (`tokio`, 503 files):** Even with `carnage-driver` (`typeck + borrowck` = 5.30 ms), `rustc`'s serial parse + macro-expand + resolve phase costs ~183 ms. Workaround: split monolithic crates.
 4. **Cold builds (`target/` clean):** `carnage` adds ~5% one-time flag-capture overhead on the first cold run; real cold-build wins require `sccache`, `lld`/`mold`, or Bazel RBE.
 5. **Non-`pub` private items in `carnage header`:** Stripping `#[cfg(test)]`, unreferenced private `fn`s, and unreferenced private inline `mod`s is now shipped (`7e2ba38`, failing closed on `const _: () = { impl ... }`, proc-macro attrs, and TAITs). Interface-derived `CARNAGE_SVH_HEX` (hashing `.rs` interfaces, assets, flags, and `--extern` digests) and compiler `tcx` call-graph enrichment (`query_graph`) are also shipped.
-6. **Warm `carnage test` on `ripgrep`/`clap`/`ratatui`/`tokio`:** `oss_bench` currently measures `cargo test --workspace --lib` as baseline; daemon `hot_runner` test numbers are measured on `bench-ws` (48.02–56.50 ms) and `bazel.rs` (51.5–129 ms), not yet across all 4 OSS repos.
+6. **Warm `carnage test` on `ripgrep`/`clap`/`ratatui`/`tokio`:** `oss_bench` currently measures `cargo test --workspace --lib` as baseline; daemon `hot_runner` test numbers are measured on `bench-ws` (48.02–56.50 ms) and a 17-crate internal Rust workspace (51.5–129 ms), not yet across all 4 OSS repos.
 
 ## Reproduce
 

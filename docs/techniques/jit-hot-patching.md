@@ -20,7 +20,7 @@ Do not relink a 100 MB test binary to test a 1-line function edit. Compile only 
 
 ## Measured Impact
 - `ladder` (8 crates, hot-patched JIT): **11.5 s -> 69 ms** (**128x faster**, zero relink)
-- `bazel.rs` (`test -p label`, scoped): **35.6 s -> 2.0 s** (**18x faster**, 4 vs 941 tests)
+- Internal Rust workspace (17 crates, scoped `test -p`): **35.6 s -> 2.0 s** (**18x faster**, 4 vs 941 tests)
 - `#[test]`-only edit (`compute_changed_test_filter`): runs only the edited `#[test]` function.
 
 ## What Would Replace This Upstream
