@@ -48,6 +48,8 @@ pub struct TestEntry {
     pub crate_name: String,
     pub test_name: String,
     pub qualified: String,
+    #[serde(default)]
+    pub test_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,10 +122,26 @@ fn is_test_fn(f: &ItemFn) -> bool {
     })
 }
 
+fn qualify_callgraph_item(
+    crate_name: &str,
+    test_target: Option<&str>,
+    mod_prefix: &str,
+    name: &str,
+) -> String {
+    match (test_target, mod_prefix.is_empty()) {
+        (Some(target), true) => format!("{crate_name}::test::{target}::{name}"),
+        (Some(target), false) => format!("{crate_name}::test::{target}::{mod_prefix}::{name}"),
+        (None, true) => format!("{crate_name}::{name}"),
+        (None, false) => format!("{crate_name}::{mod_prefix}::{name}"),
+    }
+}
+
 fn collect_items(
     crate_name: &str,
     items: &[Item],
     mod_prefix: &str,
+    test_target: Option<&str>,
+    record_tests: bool,
     reverse_edges: &mut BTreeMap<String, BTreeSet<String>>,
     tests: &mut Vec<TestEntry>,
 ) {
@@ -131,11 +149,7 @@ fn collect_items(
         match item {
             Item::Fn(f) => {
                 let name = f.sig.ident.to_string();
-                let qual = if mod_prefix.is_empty() {
-                    format!("{crate_name}::{name}")
-                } else {
-                    format!("{crate_name}::{mod_prefix}::{name}")
-                };
+                let qual = qualify_callgraph_item(crate_name, test_target, mod_prefix, &name);
                 let mut col = CalleeCollector {
                     callees: BTreeSet::new(),
                 };
@@ -143,7 +157,7 @@ fn collect_items(
                 for callee in col.callees {
                     reverse_edges.entry(callee).or_default().insert(qual.clone());
                 }
-                if is_test_fn(f) {
+                if record_tests && is_test_fn(f) {
                     let test_name = if mod_prefix.is_empty() {
                         name
                     } else {
@@ -153,6 +167,7 @@ fn collect_items(
                         crate_name: crate_name.to_string(),
                         test_name,
                         qualified: qual,
+                        test_target: test_target.map(str::to_string),
                     });
                 }
             }
@@ -160,7 +175,7 @@ fn collect_items(
                 for ii in impl_items {
                     if let syn::ImplItem::Fn(m) = ii {
                         let name = m.sig.ident.to_string();
-                        let qual = format!("{crate_name}::{name}");
+                        let qual = qualify_callgraph_item(crate_name, test_target, "", &name);
                         let mut col = CalleeCollector {
                             callees: BTreeSet::new(),
                         };
@@ -177,7 +192,15 @@ fn collect_items(
                 } else {
                     format!("{mod_prefix}::{ident}")
                 };
-                collect_items(crate_name, sub, &next, reverse_edges, tests);
+                collect_items(
+                    crate_name,
+                    sub,
+                    &next,
+                    test_target,
+                    record_tests,
+                    reverse_edges,
+                    tests,
+                );
             }
             _ => {}
         }
@@ -215,16 +238,46 @@ impl CallGraph {
         let mut tests = Vec::new();
         for (path, crate_name) in &state.file_to_crate {
             if let Ok(src) = fs::read_to_string(path)
-                && let Ok(file) = syn::parse_file(&src) {
-                    let mod_prefix = file_mod_prefix(state.crates.get(crate_name), path);
+                && let Ok(file) = syn::parse_file(&src)
+            {
+                let cinfo = state.crates.get(crate_name);
+                if let Some(c) = cinfo
+                    && c.is_integration_test_file(path)
+                {
+                    if let Some((target, mod_prefix)) = c.integration_test_target_and_prefix(path) {
+                        collect_items(
+                            crate_name,
+                            &file.items,
+                            &mod_prefix,
+                            Some(&target),
+                            true,
+                            &mut reverse_edges,
+                            &mut tests,
+                        );
+                    } else {
+                        collect_items(
+                            crate_name,
+                            &file.items,
+                            "test_helper",
+                            None,
+                            false,
+                            &mut reverse_edges,
+                            &mut tests,
+                        );
+                    }
+                } else {
+                    let mod_prefix = file_mod_prefix(cinfo, path);
                     collect_items(
                         crate_name,
                         &file.items,
                         &mod_prefix,
+                        None,
+                        true,
                         &mut reverse_edges,
                         &mut tests,
                     );
                 }
+            }
         }
         tests.sort_by(|a, b| a.qualified.cmp(&b.qualified));
         Self {
@@ -517,6 +570,13 @@ impl SymbolIndex {
 
         for (path, crate_name) in &state.file_to_crate {
             norm_to_crate.insert(crate_name.replace('-', "_"), crate_name.clone());
+            if state
+                .crates
+                .get(crate_name)
+                .is_some_and(|c| c.is_integration_test_file(path))
+            {
+                continue;
+            }
             if let Ok(src) = fs::read_to_string(path)
                 && let Ok(file) = syn::parse_file(&src) {
                     collect_exported_symbols(crate_name, &file.items, "", &mut exported_hashes);

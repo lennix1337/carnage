@@ -514,11 +514,13 @@ fn callgraph_merge_driver_edges_marks_missed_test_as_impacted() {
                 crate_name: "my-crate".into(),
                 test_name: "tests::test_via_trait".into(),
                 qualified: "my-crate::tests::test_via_trait".into(),
+                test_target: None,
             },
             TestEntry {
                 crate_name: "my-crate".into(),
                 test_name: "tests::test_unrelated".into(),
                 qualified: "my-crate::tests::test_unrelated".into(),
+                test_target: None,
             },
         ],
     };

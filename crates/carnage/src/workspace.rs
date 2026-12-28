@@ -43,6 +43,68 @@ pub struct CrateInfo {
     pub deps: Vec<String>,
     pub rdeps: Vec<String>,
     pub rs_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub integration_test_files: Vec<PathBuf>,
+}
+
+impl CrateInfo {
+    /// Returns `true` if `path` belongs to `<manifest_dir>/tests/` or `self.integration_test_files`.
+    pub fn is_integration_test_file(&self, path: &Path) -> bool {
+        let tests_dir = self.manifest_dir.join("tests");
+        let canon_tests_dir = fs::canonicalize(&tests_dir).unwrap_or_else(|_| tests_dir.clone());
+        if path.starts_with(&canon_tests_dir) || path.starts_with(&tests_dir) {
+            return true;
+        }
+        let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.integration_test_files.iter().any(|p| {
+            p == path || fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_path
+        })
+    }
+
+    /// If `path` belongs to a Cargo integration test target (`tests/<stem>.rs`,
+    /// `tests/<stem>/main.rs`, or a submodule under `tests/<stem>/` when `main.rs` exists),
+    /// returns `Some((target_name, mod_prefix))`.
+    /// Returns `None` for shared helper modules (e.g. `tests/common/mod.rs`) or non-test files.
+    pub fn integration_test_target_and_prefix(&self, path: &Path) -> Option<(String, String)> {
+        let tests_dir = self.manifest_dir.join("tests");
+        let canon_tests_dir = fs::canonicalize(&tests_dir).unwrap_or_else(|_| tests_dir.clone());
+        let rel = path
+            .strip_prefix(&canon_tests_dir)
+            .or_else(|_| path.strip_prefix(&tests_dir))
+            .ok()?;
+        let comps: Vec<_> = rel.components().collect();
+        if comps.is_empty() {
+            return None;
+        }
+        if comps.len() == 1 {
+            let s = comps[0].as_os_str().to_string_lossy();
+            let stem = s.strip_suffix(".rs")?;
+            return Some((stem.to_string(), String::new()));
+        }
+        let dir_name = comps[0].as_os_str().to_string_lossy().to_string();
+        let has_main = canon_tests_dir.join(&dir_name).join("main.rs").is_file()
+            || tests_dir.join(&dir_name).join("main.rs").is_file();
+        if !has_main {
+            return None;
+        }
+        let sub_comps = &comps[1..];
+        if sub_comps.len() == 1 && sub_comps[0].as_os_str() == "main.rs" {
+            return Some((dir_name, String::new()));
+        }
+        let mut parts = Vec::new();
+        for (idx, comp) in sub_comps.iter().enumerate() {
+            let s = comp.as_os_str().to_string_lossy();
+            if idx + 1 == sub_comps.len() {
+                let stem = s.strip_suffix(".rs").unwrap_or(&s);
+                if stem != "mod" {
+                    parts.push(stem.to_string());
+                }
+            } else {
+                parts.push(s.to_string());
+            }
+        }
+        Some((dir_name, parts.join("::")))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,7 +315,20 @@ impl WorkspaceState {
             rs_files.sort();
             rs_files.dedup();
 
-            for f in &rs_files {
+            let mut integration_test_files = Vec::new();
+            let tests_dir = manifest_dir.join("tests");
+            if tests_dir.is_dir() {
+                collect_rs_files(&tests_dir, &mut integration_test_files);
+            }
+            for t in &pkg.targets {
+                if t.kind.iter().any(|k| k == "test") && t.src_path.is_file() {
+                    integration_test_files.push(t.src_path.clone());
+                }
+            }
+            integration_test_files.sort();
+            integration_test_files.dedup();
+
+            for f in rs_files.iter().chain(integration_test_files.iter()) {
                 let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
                 file_to_crate.insert(canon.clone(), pkg.name.clone());
                 if let Some(st) = read_file_stamp(&canon) {
@@ -277,6 +352,7 @@ impl WorkspaceState {
                     deps,
                     rdeps: Vec::new(),
                     rs_files,
+                    integration_test_files,
                 },
             );
         }
@@ -433,6 +509,7 @@ mod tests {
             deps: Vec::new(),
             rdeps: Vec::new(),
             rs_files: Vec::new(),
+            integration_test_files: Vec::new(),
         };
 
         let cap = state.captured_rustc_for(&cinfo).expect("should match via CARGO_PKG_NAME");

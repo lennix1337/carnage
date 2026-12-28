@@ -140,8 +140,8 @@ struct ScanChanges {
     edited_crates: Vec<String>,
     /// (qual_fn_name, file_path, new_body_hash)
     changed_fn_details: Vec<(String, PathBuf, String)>,
-    /// (crate_name, libtest_path, callgraph_qualified)
-    changed_tests: Vec<(String, String, String)>,
+    /// (crate_name, test_target, libtest_path, callgraph_qualified)
+    changed_tests: Vec<(String, Option<String>, String, String)>,
     fallback: Option<String>,
 }
 
@@ -765,10 +765,48 @@ impl ResidentWorker {
                         edited_crates.push(crate_name.clone());
                     }
                     let cinfo = self.state.crates.get(crate_name);
-                    for t in tests {
-                        let libtest_path = libtest_path_for_file(cinfo, path, &t);
-                        let cg_qual = format!("{crate_name}::{libtest_path}");
-                        changed_tests.push((crate_name.clone(), libtest_path, cg_qual));
+                    if let Some(c) = cinfo
+                        && c.is_integration_test_file(path)
+                    {
+                        let Some((target, mod_prefix)) = c.integration_test_target_and_prefix(path)
+                        else {
+                            return Ok(ScanChanges {
+                                updated_fps: Vec::new(),
+                                edited_crates: Vec::new(),
+                                changed_fn_details: Vec::new(),
+                                changed_tests: Vec::new(),
+                                fallback: Some(format!(
+                                    "test edit in integration helper module: {}",
+                                    path.display()
+                                )),
+                            });
+                        };
+                        for t in tests {
+                            let libtest_path = if mod_prefix.is_empty() {
+                                t
+                            } else {
+                                format!("{mod_prefix}::{t}")
+                            };
+                            let cg_qual =
+                                format!("{crate_name}::test::{target}::{libtest_path}");
+                            changed_tests.push((
+                                crate_name.clone(),
+                                Some(target.clone()),
+                                libtest_path,
+                                cg_qual,
+                            ));
+                        }
+                    } else {
+                        for t in tests {
+                            let libtest_path = libtest_path_for_file(cinfo, path, &t);
+                            let cg_qual = format!("{crate_name}::{libtest_path}");
+                            changed_tests.push((
+                                crate_name.clone(),
+                                None,
+                                libtest_path,
+                                cg_qual,
+                            ));
+                        }
                     }
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
@@ -936,14 +974,15 @@ impl ResidentWorker {
                     skipped_rdeps.push(rdep);
                 }
             }
-            let crate_fns: Vec<String> = changed_fn_details
-                .iter()
-                .filter_map(|(q, _, _)| q.strip_prefix(&format!("{cname}::")).map(str::to_string))
-                .collect();
             let crate_files: Vec<PathBuf> = updated_fps
                 .iter()
-                .filter(|(_, c, _)| c == cname)
+                .filter(|(p, c, _)| c == cname && !cinfo.is_integration_test_file(p))
                 .map(|(p, _, _)| p.clone())
+                .collect();
+            let crate_fns: Vec<String> = changed_fn_details
+                .iter()
+                .filter(|(_, p, _)| !cinfo.is_integration_test_file(p))
+                .filter_map(|(q, _, _)| q.strip_prefix(&format!("{cname}::")).map(str::to_string))
                 .collect();
 
             let (ok, stderr) = self.check_single_crate(
@@ -956,7 +995,7 @@ impl ResidentWorker {
             if !ok {
                 let mut report_fns: Vec<String> =
                     changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
-                report_fns.extend(changed_tests.into_iter().map(|(_, _, q)| q));
+                report_fns.extend(changed_tests.into_iter().map(|(_, _, _, q)| q));
                 return Ok(CheckReport {
                     mode: if is_test_only {
                         "daemon-test-only-error".into()
@@ -991,7 +1030,7 @@ impl ResidentWorker {
 
         let mut report_fns: Vec<String> =
             changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
-        report_fns.extend(changed_tests.into_iter().map(|(_, _, q)| q));
+        report_fns.extend(changed_tests.into_iter().map(|(_, _, _, q)| q));
 
         Ok(CheckReport {
             mode: if is_test_only {
@@ -1135,6 +1174,18 @@ impl ResidentWorker {
             }
         }
 
+        if self.has_integration_test_edit(&updated_fps) {
+            return self.full_cargo_test(
+                &scope,
+                "helper body changed in integration test".into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+            );
+        }
+
         if filter.force_full || !self.test_session.can_hot_patch(&scope) {
             let reason = if filter.force_full {
                 "test args require full cargo test"
@@ -1239,14 +1290,24 @@ impl ResidentWorker {
 
         // Step 2: Check if all changed functions are patchable and every impacted/open test in
         // this scope is registered in HotRunner (fail closed to cargo test otherwise).
-        let can_hot_patch = self.hot_runner.as_ref().is_some_and(|hr| {
-            changed_fn_details
-                .iter()
-                .all(|(q, _, _)| hr.patchable_fns.contains(q))
-                && scoped_tests_to_run
+        // HotRunner only executes `--lib` unit tests, so any impacted integration test disables it.
+        let has_impacted_integration_test = plan.impacted_tests.iter().any(|t| {
+            t.test_target.is_some()
+                && scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+                && filter.matches(&t.test_name)
+        }) || scoped_tests_to_run.iter().any(|t| t.contains("::test::"));
+        let can_hot_patch = !has_impacted_integration_test
+            && self.hot_runner.as_ref().is_some_and(|hr| {
+                changed_fn_details
                     .iter()
-                    .all(|t| hr.registered_tests.contains(t))
-        });
+                    .all(|(q, _, _)| hr.patchable_fns.contains(q))
+                    && scoped_tests_to_run
+                        .iter()
+                        .all(|t| hr.registered_tests.contains(t))
+            });
 
         if can_hot_patch {
             let clif_t0 = Instant::now();
@@ -1286,26 +1347,16 @@ impl ResidentWorker {
             if clif_ok {
                 // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
                 // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
-                for (path, cname, _) in &updated_fps {
-                    if let Some(cinfo) = self.state.crates.get(cname)
-                        && !cinfo.is_bin_only
-                    {
-                        let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
-                        let is_bin_file = rel.file_name().and_then(|s| s.to_str())
-                            == Some("main.rs")
-                            || rel.components().any(|c| c.as_os_str() == "bin");
-                        if is_bin_file {
-                            return self.full_cargo_test(
-                                &scope,
-                                "edit in bin target of mixed lib+bin crate".into(),
-                                &[],
-                                true,
-                                false,
-                                total_t0,
-                                gate_ms,
-                            );
-                        }
-                    }
+                if self.has_mixed_bin_edit(&updated_fps) {
+                    return self.full_cargo_test(
+                        &scope,
+                        "edit in bin target of mixed lib+bin crate".into(),
+                        &[],
+                        true,
+                        false,
+                        total_t0,
+                        gate_ms,
+                    );
                 }
 
                 let patch_t0 = Instant::now();
@@ -1457,6 +1508,19 @@ impl ResidentWorker {
         )
     }
 
+    /// True if any edited file belongs to `<manifest_dir>/tests/`.
+    fn has_integration_test_edit(
+        &self,
+        updated_fps: &[(PathBuf, String, crate::gate::FileFingerprint)],
+    ) -> bool {
+        updated_fps.iter().any(|(path, cname, _)| {
+            self.state
+                .crates
+                .get(cname)
+                .is_some_and(|cinfo| cinfo.is_integration_test_file(path))
+        })
+    }
+
     /// True if any edited file belongs to a `main.rs` or `src/bin/*` target of a mixed lib+bin crate.
     fn has_mixed_bin_edit(
         &self,
@@ -1465,6 +1529,7 @@ impl ResidentWorker {
         for (path, cname, _) in updated_fps {
             if let Some(cinfo) = self.state.crates.get(cname)
                 && !cinfo.is_bin_only
+                && !cinfo.is_integration_test_file(path)
             {
                 let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
                 let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
@@ -1477,15 +1542,20 @@ impl ResidentWorker {
         false
     }
 
-    /// Resolve every entry in `scoped_tests` (either call-graph qualified `"crate::mod::t"` or
-    /// `libtest` path `"mod::t"`) to `(crate_name -> BTreeSet<libtest_path>, resolved_qualifieds)`.
+    /// Resolve every entry in `scoped_tests` (either call-graph qualified `"crate::mod::t"` /
+    /// `"crate::test::<target>::t"` or `libtest` path `"mod::t"`) to
+    /// `((crate_name, test_target) -> BTreeSet<libtest_path>, resolved_qualifieds)`.
     /// Returns `None` if any entry cannot be resolved cleanly, so callers fail closed.
+    #[allow(clippy::type_complexity)]
     fn resolve_scoped_tests(
         &self,
         scope: &TestScope,
         scoped_tests: &[String],
-    ) -> Option<(BTreeMap<String, BTreeSet<String>>, BTreeSet<String>)> {
-        let mut by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    ) -> Option<(
+        BTreeMap<(String, Option<String>), BTreeSet<String>>,
+        BTreeSet<String>,
+    )> {
+        let mut by_target: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
         let mut resolved_quals = BTreeSet::new();
 
         for entry in scoped_tests {
@@ -1499,8 +1569,8 @@ impl ResidentWorker {
                     continue;
                 }
                 if t.qualified == *entry {
-                    by_crate
-                        .entry(t.crate_name.clone())
+                    by_target
+                        .entry((t.crate_name.clone(), t.test_target.clone()))
                         .or_default()
                         .insert(t.test_name.clone());
                     resolved_quals.insert(t.qualified.clone());
@@ -1519,8 +1589,8 @@ impl ResidentWorker {
                     continue;
                 }
                 if t.test_name == *entry {
-                    by_crate
-                        .entry(t.crate_name.clone())
+                    by_target
+                        .entry((t.crate_name.clone(), t.test_target.clone()))
                         .or_default()
                         .insert(t.test_name.clone());
                     resolved_quals.insert(t.qualified.clone());
@@ -1532,7 +1602,7 @@ impl ResidentWorker {
             }
         }
 
-        Some((by_crate, resolved_quals))
+        Some((by_target, resolved_quals))
     }
 
     /// Attempt Path B call-graph-scoped test execution via `cargo test -p <crate> -- --exact ...`.
@@ -1616,8 +1686,8 @@ impl ResidentWorker {
             return Ok(Some(finish_zero_run(self)));
         }
 
-        // Case 1: Resolve every entry in `scoped_tests_to_run` to `(crate_name, libtest_path)`.
-        let Some((mut by_crate, mut resolved_quals)) =
+        // Case 1: Resolve every entry in `scoped_tests_to_run` to `((crate_name, test_target), libtest_path)`.
+        let Some((mut by_target, mut resolved_quals)) =
             self.resolve_scoped_tests(scope, scoped_tests_to_run)
         else {
             return Ok(None);
@@ -1627,21 +1697,25 @@ impl ResidentWorker {
         // compiled test set (while keeping any open failed tests) so `run.len() < libtest_paths.len()`
         // does not false-trigger a `full_cargo_test` double-run.
         if !baseline_known_tests.is_empty() {
-            for (cname, libtest_paths) in &mut by_crate {
+            for ((cname, target), libtest_paths) in &mut by_target {
                 libtest_paths.retain(|p| {
+                    let qual = match target {
+                        Some(t) => format!("{cname}::test::{t}::{p}"),
+                        None => format!("{cname}::{p}"),
+                    };
                     let keep = baseline_known_tests.contains(p)
                         || open_failed.contains(p)
-                        || open_failed.contains(&format!("{cname}::{p}"));
+                        || open_failed.contains(&qual);
                     if !keep {
-                        resolved_quals.remove(&format!("{cname}::{p}"));
+                        resolved_quals.remove(&qual);
                     }
                     keep
                 });
             }
-            by_crate.retain(|_, paths| !paths.is_empty());
+            by_target.retain(|_, paths| !paths.is_empty());
         }
 
-        if by_crate.is_empty() {
+        if by_target.is_empty() {
             if !open_failed.is_empty() || !had_impacted_in_scope {
                 return Ok(None);
             }
@@ -1649,15 +1723,18 @@ impl ResidentWorker {
         }
 
         // Order edited crates first for fail-fast feedback before downstream crates.
-        let mut ordered_crates: Vec<String> = Vec::with_capacity(by_crate.len());
+        let mut ordered_targets: Vec<(String, Option<String>)> =
+            Vec::with_capacity(by_target.len());
         for c in edited_crates {
-            if by_crate.contains_key(c) && !ordered_crates.contains(c) {
-                ordered_crates.push(c.clone());
+            for key in by_target.keys() {
+                if &key.0 == c && !ordered_targets.contains(key) {
+                    ordered_targets.push(key.clone());
+                }
             }
         }
-        for c in by_crate.keys() {
-            if !ordered_crates.contains(c) {
-                ordered_crates.push(c.clone());
+        for key in by_target.keys() {
+            if !ordered_targets.contains(key) {
+                ordered_targets.push(key.clone());
             }
         }
 
@@ -1670,19 +1747,26 @@ impl ResidentWorker {
         let mut all_ok = true;
         let mut exit_code = 0;
 
-        for cname in &ordered_crates {
-            let libtest_paths = &by_crate[cname];
+        for (cname, target) in &ordered_targets {
+            let libtest_paths = &by_target[&(cname.clone(), target.clone())];
             let mut cmd = Command::new("cargo");
             cmd.arg("test").args(["-p", cname]);
-            if self
-                .state
-                .crates
-                .get(cname)
-                .is_some_and(|c| c.is_bin_only)
-            {
-                cmd.arg("--bins");
-            } else {
-                cmd.arg("--lib");
+            match target {
+                Some(t) => {
+                    cmd.args(["--test", t]);
+                }
+                None => {
+                    if self
+                        .state
+                        .crates
+                        .get(cname)
+                        .is_some_and(|c| c.is_bin_only)
+                    {
+                        cmd.arg("--bins");
+                    } else {
+                        cmd.arg("--lib");
+                    }
+                }
             }
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
@@ -1718,7 +1802,10 @@ impl ResidentWorker {
             }
             for p in &passed {
                 session_passed.push(p.clone());
-                session_passed.push(format!("{cname}::{p}"));
+                match target {
+                    Some(t) => session_passed.push(format!("{cname}::test::{t}::{p}")),
+                    None => session_passed.push(format!("{cname}::{p}")),
+                }
             }
             tests_run.extend(run);
             tests_passed.extend(passed);
@@ -1793,46 +1880,37 @@ impl ResidentWorker {
         filter: &TestFilter,
         updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
         edited_crates: Vec<String>,
-        changed_tests: Vec<(String, String, String)>,
+        changed_tests: Vec<(String, Option<String>, String, String)>,
         total_t0: Instant,
         gate_ms: f64,
     ) -> Result<TestReport, String> {
         // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
         // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
-        for (path, cname, _) in &updated_fps {
-            if let Some(cinfo) = self.state.crates.get(cname)
-                && !cinfo.is_bin_only
-            {
-                let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
-                let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
-                    || rel.components().any(|c| c.as_os_str() == "bin");
-                if is_bin_file {
-                    return self.full_cargo_test(
-                        scope,
-                        "test-only edit in bin target of mixed lib+bin crate".into(),
-                        &[],
-                        true,
-                        false,
-                        total_t0,
-                        gate_ms,
-                    );
-                }
-            }
+        if self.has_mixed_bin_edit(&updated_fps) {
+            return self.full_cargo_test(
+                scope,
+                "test-only edit in bin target of mixed lib+bin crate".into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+            );
         }
 
         let run_t0 = Instant::now();
-        let mut by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_target: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
         let mut changed_cg_quals = BTreeSet::new();
         let mut changed_names = Vec::new();
-        for (cname, libtest_path, cg_qual) in &changed_tests {
+        for (cname, test_target, libtest_path, cg_qual) in &changed_tests {
             if scope.package.as_ref().is_some_and(|pkg| pkg != cname) {
                 continue;
             }
             if !filter.matches(libtest_path) {
                 continue;
             }
-            by_crate
-                .entry(cname.clone())
+            by_target
+                .entry((cname.clone(), test_target.clone()))
                 .or_default()
                 .push(libtest_path.clone());
             changed_cg_quals.insert(cg_qual.clone());
@@ -1842,27 +1920,38 @@ impl ResidentWorker {
         let mut tests_run = Vec::new();
         let mut tests_passed = Vec::new();
         let mut tests_failed = Vec::new();
+        let mut session_passed = Vec::new();
         let mut combined_out = Vec::new();
         let mut all_ok = true;
         let mut exit_code = 0;
 
-        for (cname, libtest_paths) in &by_crate {
+        for ((cname, target), libtest_paths) in &by_target {
             let mut cmd = Command::new("cargo");
             cmd.arg("test").args(["-p", cname]);
-            if self
-                .state
-                .crates
-                .get(cname)
-                .is_some_and(|c| c.is_bin_only)
-            {
-                cmd.arg("--bins");
-            } else {
-                cmd.arg("--lib");
+            match target {
+                Some(t) => {
+                    cmd.args(["--test", t]);
+                }
+                None => {
+                    if self
+                        .state
+                        .crates
+                        .get(cname)
+                        .is_some_and(|c| c.is_bin_only)
+                    {
+                        cmd.arg("--bins");
+                    } else {
+                        cmd.arg("--lib");
+                    }
+                }
             }
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
             cmd.arg("--").arg("--exact");
+            for flag in &filter.passthrough_flags {
+                cmd.arg(flag);
+            }
             for p in libtest_paths {
                 cmd.arg(p);
             }
@@ -1892,6 +1981,13 @@ impl ResidentWorker {
             if !ok {
                 all_ok = false;
                 exit_code = out.status.code().unwrap_or(101);
+            }
+            for p in &passed {
+                session_passed.push(p.clone());
+                match target {
+                    Some(t) => session_passed.push(format!("{cname}::test::{t}::{p}")),
+                    None => session_passed.push(format!("{cname}::{p}")),
+                }
             }
             tests_run.extend(run);
             tests_passed.extend(passed);
@@ -1934,7 +2030,7 @@ impl ResidentWorker {
         self.test_session.record_hot_patch_test(
             scope,
             all_ok,
-            &tests_passed,
+            &session_passed,
             &tests_failed,
             &absorbed,
         );
@@ -1977,30 +2073,14 @@ impl ResidentWorker {
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
         if let Some(pkg) = &scope.package {
-            cmd.args(["-p", pkg]);
-            if self
-                .state
-                .crates
-                .get(pkg)
-                .is_some_and(|info| !info.is_bin_only)
-            {
-                cmd.arg("--lib");
-            }
+            cmd.args(["-p", pkg, "--tests"]);
         } else if scoped_crates.is_empty() {
             cmd.arg("--workspace");
         } else {
-            let all_have_lib = scoped_crates.iter().all(|c| {
-                self.state
-                    .crates
-                    .get(c)
-                    .is_some_and(|info| !info.is_bin_only)
-            });
             for c in scoped_crates {
                 cmd.args(["-p", c]);
             }
-            if all_have_lib {
-                cmd.arg("--lib");
-            }
+            cmd.arg("--tests");
         }
         for flag in crate::check::cargo_lock_offline_flags(&self.root) {
             cmd.arg(flag);
@@ -2909,6 +2989,153 @@ mod tests {
         assert!(cache.join("scratch").is_dir());
 
         let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_integration_tests_discovered_scoped_and_never_false_green() {
+        let uniq = format!(
+            "carnage_e2e_integration_tests_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("calc_crate/src")).unwrap();
+        fs::create_dir_all(ws.join("calc_crate/tests")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"calc_crate\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("calc_crate/Cargo.toml"),
+            "[package]\nname = \"calc_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        let lib_rs = ws.join("calc_crate/src/lib.rs");
+        let lib_src = r#"pub fn calc(x: i64) -> i64 {
+    x + 1
+}
+
+pub fn unrelated() -> i64 {
+    7
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_unrelated_ok() {
+        assert_eq!(unrelated(), 7);
+    }
+}
+"#;
+        fs::write(&lib_rs, lib_src).unwrap();
+
+        let integ_rs = ws.join("calc_crate/tests/integration.rs");
+        let integ_src = r#"#[test]
+fn integration_calc_works() {
+    assert_eq!(calc_crate::calc(41), 42);
+}
+"#;
+        fs::write(&integ_rs, integ_src).unwrap();
+
+        let other_rs = ws.join("calc_crate/tests/other.rs");
+        fs::write(
+            &other_rs,
+            r#"#[test]
+fn other_unrelated_works() {
+    assert_eq!(calc_crate::unrelated(), 7);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+        // (a) Baseline `carnage test -p calc_crate` runs unit tests + tests/integration.rs + tests/other.rs.
+        let base = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.mode, "fallback-full-test");
+        assert!(
+            base.tests_run.iter().any(|t| t == "tests::unit_unrelated_ok"),
+            "missing unit test in baseline: {:?}",
+            base.tests_run
+        );
+        assert!(
+            base.tests_run.iter().any(|t| t == "integration_calc_works"),
+            "missing integration.rs test in baseline: {:?}",
+            base.tests_run
+        );
+        assert!(
+            base.tests_run.iter().any(|t| t == "other_unrelated_works"),
+            "missing other.rs test in baseline: {:?}",
+            base.tests_run
+        );
+        assert_eq!(base.tests_run.len(), 3);
+
+        // (b) Breaking `calc()` in `src/lib.rs` MUST FAIL and report `integration_calc_works`
+        //     (0 false greens!), while callgraph-scoping skips `tests/other.rs`.
+        let lib_broken = lib_src.replace("x + 1", "x + 999");
+        fs::write(&lib_rs, &lib_broken).unwrap();
+        let r_fail = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(!r_fail.ok, "broken calc() must fail integration test!");
+        assert_eq!(r_fail.mode, "daemon-callgraph-scoped");
+        assert_eq!(r_fail.tests_failed, vec!["integration_calc_works"]);
+        assert!(
+            !r_fail
+                .tests_run
+                .iter()
+                .any(|t| t == "other_unrelated_works"),
+            "unrelated tests/other.rs should be skipped, ran: {:?}",
+            r_fail.tests_run
+        );
+        assert!(
+            r_fail
+                .tests_skipped
+                .iter()
+                .any(|t| t == "calc_crate::test::other::other_unrelated_works"),
+            "tests/other.rs should be in tests_skipped: {:?}",
+            r_fail.tests_skipped
+        );
+
+        // (c) Fixing `calc()` recovers green and enables ReuseGreen.
+        let lib_fixed = lib_src.replace("x + 1", "x + (2 - 1)");
+        fs::write(&lib_rs, &lib_fixed).unwrap();
+        let r_fix = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(r_fix.ok, "fixed calc() failed: {}", r_fix.stderr);
+        assert_eq!(r_fix.mode, "daemon-callgraph-scoped");
+        assert_eq!(r_fix.tests_passed, vec!["integration_calc_works"]);
+
+        let r_reuse = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(r_reuse.ok);
+        assert_eq!(r_reuse.mode, "daemon-no-change");
+
+        // (d) Breaking an assertion inside `tests/integration.rs` invalidates ReuseGreen
+        //     and fails `carnage test`.
+        let integ_broken = integ_src.replace("42", "999");
+        fs::write(&integ_rs, &integ_broken).unwrap();
+        let r_integ_fail = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(
+            !r_integ_fail.ok,
+            "broken assertion in tests/integration.rs must fail!"
+        );
+        assert_ne!(r_integ_fail.mode, "daemon-no-change");
+        assert_eq!(r_integ_fail.tests_failed, vec!["integration_calc_works"]);
+
+        // Re-running with no further edits must NOT return ReuseGreen while failed.
+        let r_still_fail = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
+        assert!(!r_still_fail.ok);
+        assert_ne!(r_still_fail.mode, "daemon-no-change");
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
         let _ = fs::remove_dir_all(&ws);
     }
 }
