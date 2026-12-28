@@ -97,6 +97,7 @@ fn main() -> ExitCode {
     let mut test_args: Vec<String> = Vec::new();
     let mut bin_name: Option<String> = None;
     let mut base_ref = String::from("HEAD~1");
+    let mut head_ref = String::from("HEAD");
     let mut old_files: Vec<PathBuf> = Vec::new();
     let mut new_files: Vec<PathBuf> = Vec::new();
     let mut passthrough_args: Vec<String> = Vec::new();
@@ -125,6 +126,15 @@ fn main() -> ExitCode {
                     i += 2;
                 } else {
                     eprintln!("missing path for --new");
+                    return ExitCode::from(2);
+                }
+            }
+            "--head" => {
+                if let Some(h) = args.get(i + 1) {
+                    head_ref = h.clone();
+                    i += 2;
+                } else {
+                    eprintln!("missing git ref for --head");
                     return ExitCode::from(2);
                 }
             }
@@ -626,15 +636,15 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let out = Command::new("git")
-                .args(["diff", "--name-only", &format!("{base_ref}..HEAD")])
+                .args(["diff", "--name-only", &format!("{base_ref}..{head_ref}")])
                 .current_dir(&ws_dir)
                 .output();
             let Ok(out) = out else {
-                println!("signature");
+                println!("pub-interface");
                 return ExitCode::SUCCESS;
             };
             if !out.status.success() {
-                println!("signature");
+                println!("pub-interface");
                 return ExitCode::SUCCESS;
             }
             let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
@@ -645,31 +655,29 @@ fn main() -> ExitCode {
                 .collect();
             let mut is_body_only = !files.is_empty();
             for f in &files {
-                if f.ends_with("Cargo.toml")
-                    || f.ends_with("Cargo.lock")
-                    || f.ends_with("BUILD.bazel")
-                    || f.ends_with("MODULE.bazel")
-                    || f.ends_with(".bazelrc")
-                {
+                // Fail closed on any non-.rs file (C, Python, Bazel, Cargo.toml, etc.).
+                if !f.ends_with(".rs") {
                     is_body_only = false;
                     break;
-                }
-                if !f.ends_with(".rs") {
-                    continue;
                 }
                 let old_out = Command::new("git")
                     .args(["show", &format!("{base_ref}:{f}")])
                     .current_dir(&ws_dir)
                     .output();
-                let (Ok(old_out), Ok(new_src)) = (old_out, std::fs::read_to_string(ws_dir.join(f))) else {
+                let new_out = Command::new("git")
+                    .args(["show", &format!("{head_ref}:{f}")])
+                    .current_dir(&ws_dir)
+                    .output();
+                let (Ok(old_out), Ok(new_out)) = (old_out, new_out) else {
                     is_body_only = false;
                     break;
                 };
-                if !old_out.status.success() {
+                if !old_out.status.success() || !new_out.status.success() {
                     is_body_only = false;
                     break;
                 }
                 let old_src = String::from_utf8_lossy(&old_out.stdout);
+                let new_src = String::from_utf8_lossy(&new_out.stdout);
                 let (Ok(old_fp), Ok(new_fp)) = (
                     carnage::gate::fingerprint_source(&old_src),
                     carnage::gate::fingerprint_source(&new_src),
