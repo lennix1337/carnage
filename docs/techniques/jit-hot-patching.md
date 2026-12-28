@@ -13,6 +13,36 @@ Do not relink a 100 MB test binary to test a 1-line function edit. Compile only 
 - **Thread-safe & OS-legal:** Swapping one `AtomicUsize` (`Release` on write, `Acquire` on call) is a normal memory write that works cleanly with both Cranelift JIT and `dlopen` `dylib`s.
 - **Tiny cost:** Adds ~1–2 ns per call in dev, and **0 ns** in `--release` (trampolines are never generated for release builds).
 
+### Literally How It Works (Code Example)
+
+1. **Your original function:**
+```rust
+pub fn compute(x: i64) -> i64 {
+    x + 1
+}
+```
+
+2. **What `carnage` compiles once into the warm test harness:**
+```rust
+static COMPUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn compute(x: i64) -> i64 {
+    let ptr = COMPUTE_SLOT.load(Ordering::Acquire);
+    if ptr != 0 {
+        let patched: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        return patched(x);
+    }
+    x + 1
+}
+```
+
+3. **When you edit `x + 1` to `x + 2` (zero relink):**
+```rust
+let new_addr: usize = compile_just_compute_to_ram(); // Cranelift JIT or dlopen dylib
+COMPUTE_SLOT.store(new_addr, Ordering::Release);     // 1 atomic write swaps all callers
+// Re-run tests immediately in the same warm process!
+```
+
 ## How `carnage` Does It
 - Compiles the workspace test harness once with `AtomicUsize` trampoline slots for eligible concrete functions.
 - On a body edit, compiles only the edited function via Cranelift JIT (or a tiny `rustc` `dylib` loaded with `dlopen`).
