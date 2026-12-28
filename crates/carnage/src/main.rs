@@ -157,6 +157,7 @@ fn print_usage() {
     eprintln!("  check          Fast concrete-body check (auto-uses daemon if running)");
     eprintln!("  test           Hot-patched, call-graph-scoped tests (auto-starts daemon)");
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
+    eprintln!("  clippy         Run cargo clippy with workspace sans-IO clippy.toml (-D warnings)");
     eprintln!("  compare        Benchmark cargo vs carnage side-by-side on this workspace");
     eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");
     eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update, --check)");
@@ -214,7 +215,11 @@ fn main() -> ExitCode {
     if let Some(code) = check::maybe_run_rustc_wrapper() {
         return code;
     }
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+    // Support `cargo carnage <subcommand>` invocation seamlessly.
+    if args.get(1).map(String::as_str) == Some("carnage") {
+        args.remove(1);
+    }
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("carnage {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -350,7 +355,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                if cmd == "run" {
+                if cmd == "run" || cmd == "clippy" {
                     cargo_extra_args.push(other.to_string());
                     i += 1;
                 } else {
@@ -750,6 +755,31 @@ fn main() -> ExitCode {
                 Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
                 Err(e) => {
                     eprintln!("carnage run cargo error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "clippy" => {
+            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
+            let mut cmd = Command::new("cargo");
+            cmd.arg("clippy").current_dir(&ws_dir);
+            if let Some(ref p) = pkg {
+                cmd.arg("-p").arg(p);
+            }
+            if cargo_extra_args.is_empty() {
+                cmd.arg("--all-targets");
+            } else {
+                cmd.args(&cargo_extra_args);
+            }
+            if passthrough_args.is_empty() {
+                cmd.args(["--", "-D", "warnings"]);
+            } else {
+                cmd.arg("--").args(&passthrough_args);
+            }
+            match cmd.status() {
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("carnage clippy error: {e}");
                     ExitCode::from(1)
                 }
             }
