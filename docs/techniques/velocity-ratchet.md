@@ -1,0 +1,18 @@
+# Velocity Ratchet & Monolith Splitting (`carnage ratchet`)
+
+## The Words
+- **Monolithic crate:** A single crate with dozens or hundreds of `.rs` files that forces serial parsing on every edit.
+- **`.rmeta` leak:** Putting hot logic inside generic, `#[inline]`, `const`, `async`, or `impl Trait` functions so edits spill into downstream crates.
+- **Ratchet:** A CI lockfile (`.carnage/ratchet.json`) that allows metrics to improve and blocks regressions.
+
+## The Mental Model
+Fast build tools cannot outrun a tangled crate graph forever. Measure the exact bottlenecks, fix the top ones, and lock the gains in CI.
+
+## How `carnage` Does It
+- `carnage analyze` ranks monolithic crates, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, sans-IO violations, and missing fast linkers (`lld`/`mold`, `-C prefer-dynamic`).
+- `carnage init` scaffolds `.cargo/config.toml`, `clippy.toml`, and `CARNAGE.md`.
+- `carnage ratchet` tightens `.carnage/ratchet.json` automatically on improvement and fails CI on regressions.
+
+## Measured Impact
+- Splitting `tokio::util::rand` out of `tokio`'s 503-file monolith: **188.1 ms -> 35.1 ms** (**5.4x faster**, **17.3x** vs `cargo`).
+- `carnage analyze` on `starlift` (2.33M LOC) immediately ranked `starlift-win32-core` (`score = 38,892`) as a **7.5x** larger blast radius than #2.

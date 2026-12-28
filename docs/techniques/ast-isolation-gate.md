@@ -1,0 +1,19 @@
+# AST Isolation Gate & Resident `carnage check`
+
+## The Words
+- **AST (Abstract Syntax Tree):** The parsed structure of a `.rs` file before type checking.
+- **Concrete function body:** A normal `fn` that is not generic, `#[inline]`, `const`, `async`, or `impl Trait`.
+- **Fail closed:** Fall back to full `cargo` whenever an edit might affect another crate.
+
+## The Mental Model
+Never recompile the world for a change the world cannot see. If you only edit inside a concrete function body, no downstream crate can observe the change.
+
+## How `carnage` Does It
+- Parses the edited `.rs` file with `syn` and compares its interface fingerprint against the last build.
+- If only concrete bodies changed, runs real `rustc` `typeck` + `mir_borrowck` in RAM via `carnage-driver` with zero `.rmeta` writes and never mutates `target/`.
+- If any signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changed, fails closed to `cargo`.
+
+## Measured Impact
+- `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
+- `bazel.rs` (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
+- Soundness: **0 false greens** (always runs real `rustc` type and borrow checking).

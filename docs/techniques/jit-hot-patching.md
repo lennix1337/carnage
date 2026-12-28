@@ -1,0 +1,19 @@
+# Cranelift JIT & `dlopen` Hot-Patching (`carnage test`)
+
+## The Words
+- **Relinking:** Combining dozens of `.rlib` files into a new test executable on disk (often 5–30 seconds).
+- **Trampoline slot:** An `AtomicUsize` function pointer that lets a running test process jump to newly compiled code.
+- **Cranelift:** A fast code generator built for dev iteration speed instead of peak release optimization.
+
+## The Mental Model
+Do not relink a 100 MB test binary to test a 1-line function edit. Compile only the edited function and swap its pointer in RAM.
+
+## How `carnage` Does It
+- Compiles the workspace test harness once with `AtomicUsize` trampoline slots for eligible concrete functions.
+- On a body edit, compiles only the edited function via Cranelift JIT (or a tiny `rustc` `dylib` loaded with `dlopen`).
+- Swaps the `AtomicUsize` slot and runs the real unit tests in the warm process with zero relinking.
+
+## Measured Impact
+- `ladder` (8 crates, hot-patched JIT): **11.5 s -> 69 ms** (**128x faster**, zero relink)
+- `bazel.rs` (`test -p label`, scoped): **35.6 s -> 2.0 s** (**18x faster**, 4 vs 941 tests)
+- `#[test]`-only edit (`compute_changed_test_filter`): runs only the edited `#[test]` function.

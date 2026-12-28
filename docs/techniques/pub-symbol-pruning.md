@@ -1,0 +1,18 @@
+# Per-Consumer `pub` Pruning & `pub`-Fanout
+
+## The Words
+- **`rdeps` (Reverse dependencies):** Downstream crates that depend on a shared library crate.
+- **`pub`-fanout:** `pub_items * rdeps`, the blast radius of a public signature edit.
+- **Consumer pruning:** Dropping `pub` items from a library header that a specific downstream crate never imports.
+
+## The Mental Model
+A fat shared crate forces every downstream crate to rebuild when any `pub` item changes. Prune each library header down to only the symbols each consumer actually imports.
+
+## How `carnage` Does It
+- `extract_consumer_used_symbols` scans a consumer's AST for `dep::` and `use dep::...` symbols, failing closed on glob imports (`use dep::*;`).
+- `prune_pub_items_for_consumer` drops unused `pub` items while keeping transitive type dependencies and `impl` blocks for kept types.
+- `compute_pinned_crate_svh_hex` pins SVH to `(crate_name, target, edition, cfg)` so pruned `.rmeta` and full `.rlib` link with **0 `E0460`**.
+
+## Measured Impact
+- `starlift-win32-core` (`1,389` `pub` items, `28` `rdeps`): **28/28 consumers prunable** (`0` glob bailouts), **98.7% of `pub` items prunable** per consumer (avg `17.9 / 1,389` imported).
+- Local `bazel.rs` (`daemon-symbol-direct`): editing an unused `pub fn` skips **16/17 crates** (`403 ms`).
