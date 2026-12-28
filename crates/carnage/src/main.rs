@@ -655,6 +655,16 @@ fn main() -> ExitCode {
                     is_body_only = false;
                     break;
                 }
+                // Separate test files (tests/*.rs, src/**/tests/**, **/tests.rs, *_test.rs)
+                // are never part of a library's `.rmeta` interface.
+                if f.starts_with("tests/")
+                    || f.contains("/tests/")
+                    || f.ends_with("/tests.rs")
+                    || f.ends_with("_test.rs")
+                    || f.ends_with("_tests.rs")
+                {
+                    continue;
+                }
                 let old_out = Command::new("git")
                     .args(["show", &format!("{base_ref}:{f}")])
                     .current_dir(&ws_dir)
