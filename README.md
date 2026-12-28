@@ -11,6 +11,7 @@
 </p>
 
 **How it works (1-minute reads):** 
+- [Primer: How Rust Compiles, Links, and Relocates](docs/techniques/how-rust-compiles-and-links.md)
 1. [AST Isolation Gate](docs/techniques/ast-isolation-gate.md)
 2. [JIT Hot-Patching](docs/techniques/jit-hot-patching.md)
 3. [`.rmeta` Early Cutoff](docs/techniques/rmeta-early-cutoff.md)
