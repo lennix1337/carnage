@@ -661,34 +661,62 @@ fn main() -> ExitCode {
                 }
             }
 
-            let (cargo_body_ms, carnage_body_ms) = if let Some((fpath, orig, edited)) = target_edit
-            {
-                let _ = std::fs::write(&fpath, &edited);
-                let tb0 = std::time::Instant::now();
-                let _ = daemon::send_request(&ws_dir, &req);
-                let cr_ms = tb0.elapsed().as_secs_f64() * 1000.0;
+            let (cargo_body_ms, carnage_body_ms, cargo_err_ms, carnage_err_ms, err_caught) =
+                if let Some((fpath, orig, edited)) = target_edit {
+                    let _ = std::fs::write(&fpath, &edited);
+                    let tb0 = std::time::Instant::now();
+                    let _ = daemon::send_request(&ws_dir, &req);
+                    let cr_ms = tb0.elapsed().as_secs_f64() * 1000.0;
 
-                // Re-write edited file so cargo sees a fresh mtime.
-                let _ = std::fs::write(&fpath, &edited);
-                let tb1 = std::time::Instant::now();
-                let mut c2 = Command::new("cargo");
-                c2.arg("check").current_dir(&ws_dir);
-                if let Some(ref p) = pkg {
-                    c2.arg("-p").arg(p);
-                }
-                let _ = c2.output();
-                let cg_ms = tb1.elapsed().as_secs_f64() * 1000.0;
+                    // Re-write edited file so cargo sees a fresh mtime.
+                    let _ = std::fs::write(&fpath, &edited);
+                    let tb1 = std::time::Instant::now();
+                    let mut c2 = Command::new("cargo");
+                    c2.arg("check").current_dir(&ws_dir);
+                    if let Some(ref p) = pkg {
+                        c2.arg("-p").arg(p);
+                    }
+                    let _ = c2.output();
+                    let cg_ms = tb1.elapsed().as_secs_f64() * 1000.0;
 
-                // Always restore original file bytes.
-                let _ = std::fs::write(&fpath, &orig);
-                (Some(cg_ms), Some(cr_ms))
-            } else {
-                (None, None)
-            };
+                    // Scenario 3: Real type error (E0308) inside the same concrete fn body.
+                    let err_src = edited.replacen(
+                        "    let _ = 0;\n",
+                        "    let _: usize = \"carnage_type_error\";\n",
+                        1,
+                    );
+                    let _ = std::fs::write(&fpath, &err_src);
+                    let te0 = std::time::Instant::now();
+                    let cr_err_res = daemon::send_request(&ws_dir, &req);
+                    let cr_err_ms = te0.elapsed().as_secs_f64() * 1000.0;
+                    let caught = matches!(cr_err_res, Ok(DaemonResponse::Check(r)) if !r.ok);
+
+                    let _ = std::fs::write(&fpath, &err_src);
+                    let te1 = std::time::Instant::now();
+                    let mut c3 = Command::new("cargo");
+                    c3.arg("check").current_dir(&ws_dir);
+                    if let Some(ref p) = pkg {
+                        c3.arg("-p").arg(p);
+                    }
+                    let _ = c3.output();
+                    let cg_err_ms = te1.elapsed().as_secs_f64() * 1000.0;
+
+                    // Always restore original file bytes.
+                    let _ = std::fs::write(&fpath, &orig);
+                    (
+                        Some(cg_ms),
+                        Some(cr_ms),
+                        Some(cg_err_ms),
+                        Some(cr_err_ms),
+                        caught,
+                    )
+                } else {
+                    (None, None, None, None, false)
+                };
 
             if json_out {
                 println!(
-                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}}}}",
+                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"type_error\":{{\"cargo_ms\":{},\"carnage_ms\":{},\"caught\":{}}}}}",
                     cargo_nochange_ms,
                     carnage_nochange_ms,
                     cargo_nochange_ms / carnage_nochange_ms.max(0.01),
@@ -698,6 +726,13 @@ fn main() -> ExitCode {
                     carnage_body_ms
                         .map(|v| format!("{v:.2}"))
                         .unwrap_or_else(|| "null".into()),
+                    cargo_err_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    carnage_err_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    err_caught,
                 );
             } else {
                 println!("=== carnage compare ({}) ===", ws_dir.display());
@@ -712,6 +747,15 @@ fn main() -> ExitCode {
                 if let (Some(cg), Some(cr)) = (cargo_body_ms, carnage_body_ms) {
                     println!(
                         "| 1-line fn-body edit check | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        cg,
+                        cr,
+                        cg / cr.max(0.01),
+                    );
+                }
+                if let (Some(cg), Some(cr)) = (cargo_err_ms, carnage_err_ms) {
+                    let badge = if err_caught { "caught" } else { "MISSED" };
+                    println!(
+                        "| Type-error check ({badge}) | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
                         cg,
                         cr,
                         cg / cr.max(0.01),
