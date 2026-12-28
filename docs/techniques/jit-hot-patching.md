@@ -45,10 +45,10 @@ SLOTS[0].store(new_ptr, Ordering::Release);           // 1 atomic write swaps al
 - On a body edit, compiles only the edited function via Cranelift JIT (or a tiny `rustc` `dylib` loaded with `dlopen`).
 - Swaps the `AtomicUsize` slot and runs the real unit tests in the warm process with zero relinking.
 
-## Measured Impact
-- `ladder` (8 crates, hot-patched JIT): **11.5 s -> 69 ms** (**128x faster**, zero relink)
-- Internal Rust workspace (17 crates, scoped `test -p`): **35.6 s -> 2.0 s** (**18x faster**, 4 vs 941 tests)
-- `#[test]`-only edit (`compute_changed_test_filter`): runs only the edited `#[test]` function.
+## Measured Impact (This Technique Alone)
+- `ladder` (8 crates, live Cranelift JIT): **11.5 s -> 69 ms** (**128x faster**, zero relink)
+- Internal Rust workspace (`crates/label`, live Cranelift JIT): **404.9 ms -> 51.5 ms** (**7.9x faster**, zero relink)
+- `#[test]`-only edit (`compute_changed_test_filter`): **1,538.9 ms -> 353.7 ms** (**4.3x faster**, 1 run vs 11)
 
 ## What's the Catch?
 - When `carnage daemon` starts, it does one normal dev build in the background to insert the trampoline slots. Until that finishes, `carnage test` runs normal `cargo test`.
