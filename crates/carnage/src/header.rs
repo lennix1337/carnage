@@ -67,6 +67,30 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
     Some(file.to_token_stream().to_string())
 }
 
+fn droppable_private_use_ident(item: &Item) -> Option<String> {
+    let Item::Use(u) = item else {
+        return None;
+    };
+    if !matches!(u.vis, syn::Visibility::Inherited) || !has_only_doc_or_allow_attrs(&u.attrs) {
+        return None;
+    }
+    fn leaf_ident(tree: &syn::UseTree) -> Option<String> {
+        match tree {
+            syn::UseTree::Path(p) => leaf_ident(&p.tree),
+            syn::UseTree::Name(n) => {
+                let s = n.ident.to_string();
+                if s == "self" { None } else { Some(s) }
+            }
+            syn::UseTree::Rename(r) => {
+                let s = r.rename.to_string();
+                if s == "_" { None } else { Some(s) }
+            }
+            syn::UseTree::Glob(_) | syn::UseTree::Group(_) => None,
+        }
+    }
+    leaf_ident(&u.tree)
+}
+
 fn droppable_item_ident(item: &Item) -> Option<String> {
     if let Item::Fn(f) = item
         && is_droppable_private_fn(item)
@@ -77,6 +101,9 @@ fn droppable_item_ident(item: &Item) -> Option<String> {
         && is_droppable_private_mod(item)
     {
         return Some(m.ident.to_string());
+    }
+    if let Some(use_ident) = droppable_private_use_ident(item) {
+        return Some(use_ident);
     }
     None
 }
@@ -1889,5 +1916,33 @@ pub fn api() -> S { S }
             None,
             "production edit must fail closed to None (run full suite)"
         );
+    }
+
+    #[test]
+    fn unreferenced_private_use_is_dropped_while_pub_use_and_sig_use_are_kept() {
+        let v1 = r#"
+            use std::path::PathBuf;
+            use std::io::Write as _;
+            pub use std::fmt::Display;
+
+            pub fn check_path(p: PathBuf) -> bool { p.exists() }
+        "#;
+        let v2_with_body_only_use = r#"
+            use std::path::PathBuf;
+            use std::collections::HashMap;
+            use std::io::Write as _;
+            pub use std::fmt::Display;
+
+            pub fn check_path(p: PathBuf) -> bool {
+                let _m: HashMap<u8, u8> = HashMap::new();
+                p.exists()
+            }
+        "#;
+        let s1 = strip_concrete_bodies(v1).unwrap();
+        let s2 = strip_concrete_bodies(v2_with_body_only_use).unwrap();
+        assert_eq!(s1, s2, "body-only private use must not change stripped header");
+        assert!(s1.contains("PathBuf"), "signature-referenced use must be kept");
+        assert!(s1.contains("Write as _"), "trait-in-scope `as _` use must be kept");
+        assert!(s1.contains("pub use std :: fmt :: Display"), "pub use must be kept");
     }
 }
