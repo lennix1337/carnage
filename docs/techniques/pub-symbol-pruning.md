@@ -9,7 +9,7 @@
 A fat shared crate forces every downstream crate to rebuild when any `pub` item changes. Prune each library header down to only the symbols each consumer actually imports.
 
 ## How `carnage` Does It
-- `extract_consumer_used_symbols` scans a consumer's AST for `dep::` and `use dep::...` symbols, failing closed on glob imports (`use dep::*;`).
+- `extract_consumer_used_symbols` scans a consumer's AST (via [`syn`](https://docs.rs/syn)) for `dep::` and `use dep::...` symbols, failing closed on glob imports (`use dep::*;`).
 - `prune_pub_items_for_consumer` drops unused `pub` items while keeping transitive type dependencies and `impl` blocks for kept types.
 - `compute_pinned_crate_svh_hex` pins SVH to `(crate_name, target, edition, cfg)` so pruned `.rmeta` and full `.rlib` link with **0 `E0460`**.
 

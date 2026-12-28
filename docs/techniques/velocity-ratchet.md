@@ -9,8 +9,8 @@
 Fast build tools cannot outrun a tangled crate graph forever. Measure the exact bottlenecks, fix the top ones, and lock the gains in CI.
 
 ## How `carnage` Does It
-- `carnage analyze` ranks monolithic crates, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, sans-IO violations, and missing fast linkers (`lld`/`mold`, `-C prefer-dynamic`).
-- `carnage init` scaffolds `.cargo/config.toml`, `clippy.toml`, and `CARNAGE.md`.
+- `carnage analyze` ranks monolithic crates, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, sans-IO violations, and missing fast linkers ([`lld`](https://lld.llvm.org/)/[`mold`](https://github.com/rui314/mold), `-C prefer-dynamic`).
+- `carnage init` scaffolds `.cargo/config.toml`, [`clippy.toml`](https://doc.rust-lang.org/clippy/configuration.html), and `CARNAGE.md`.
 - `carnage ratchet` tightens `.carnage/ratchet.json` automatically on improvement and fails CI on regressions.
 
 ### Literally How It Works (Code Example)

@@ -1,8 +1,8 @@
 # `.rmeta` Header Stripping & SVH Early Cutoff
 
 ## The Words
-- **`.rmeta`:** The metadata file `rustc` emits so downstream crates can type-check against a library.
-- **SVH (Strict Version Hash):** A hash `rustc` embeds in `.rmeta` and `.rlib` to ensure they match at link time.
+- **`.rmeta`:** The metadata file [`rustc`](https://doc.rust-lang.org/rustc/) emits so downstream crates can type-check against a library.
+- **SVH ([Strict Version Hash](https://rustc-dev-guide.rust-lang.org/backend/updating-calling-convention.html)):** A hash `rustc` embeds in `.rmeta` and `.rlib` to ensure they match at link time.
 - **Early cutoff:** Stopping a rebuild chain as soon as an upstream output hash stays identical.
 
 ## The Mental Model

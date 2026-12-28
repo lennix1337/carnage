@@ -9,9 +9,9 @@
 Never recompile the world for a change the world cannot see. If you only edit inside a concrete function body, no downstream crate can observe the change.
 
 ## How `carnage` Does It
-- Parses the edited `.rs` file with `syn` and compares its interface fingerprint against the last build.
-- If only concrete bodies changed, runs real `rustc` `typeck` + `mir_borrowck` in RAM via `carnage-driver` with zero `.rmeta` writes and never mutates `target/`.
-- If any signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changed, fails closed to `cargo`.
+- Parses the edited `.rs` file with [`syn`](https://docs.rs/syn) (a Rust syntax parser) and compares its interface fingerprint against the last build.
+- If only concrete bodies changed, runs real [`rustc`](https://doc.rust-lang.org/rustc/) `typeck` + `mir_borrowck` in RAM via `carnage-driver` with zero `.rmeta` writes and never mutates `target/`.
+- If any signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changed, fails closed to [`cargo`](https://doc.rust-lang.org/cargo/).
 
 ### Literally How It Works (Code Example)
 

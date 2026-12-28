@@ -2,8 +2,8 @@
 
 ## The Words
 - **Relinking:** Combining dozens of `.rlib` files into a new test executable on disk (often 5–30 seconds).
-- **`AtomicUsize` trampoline slot:** A global `AtomicUsize` storing a function's memory address, paired with a 2-line wrapper ("trampoline") that loads that address and calls it.
-- **Cranelift:** A fast code generator built for dev iteration speed instead of peak release optimization.
+- **`AtomicUsize` trampoline slot:** A global [`AtomicUsize`](https://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html) storing a function's memory address, paired with a 2-line wrapper ("trampoline") that loads that address and calls it.
+- **[Cranelift](https://cranelift.dev/):** A fast code generator built for dev iteration speed instead of peak release optimization.
 
 ## The Mental Model
 Do not relink a 100 MB test binary to test a 1-line function edit. Compile only the edited function and swap its pointer in RAM.
