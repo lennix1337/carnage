@@ -38,6 +38,12 @@ The signature did not change, so no downstream crate can observe this edit.
 ```
 The return type changed, so downstream callers might break. `carnage` falls back to `cargo`.
 
+## How the Runtime Still Gets Your Change
+Skipping downstream recompilation only skips **re-checking** downstream crates, never running stale code:
+- **`carnage check`:** Checks types and borrows in RAM (`12–60 ms`) without touching `target/`.
+- **`carnage test`:** Compiles only the edited function and swaps its trampoline pointer in RAM so downstream callers run the new code immediately ([jit-hot-patching.md](jit-hot-patching.md)).
+- **`cargo build` / Bazel RBE:** Recompiles only your edited crate's `.rlib`; cached downstream `.rlib`s link against the new `.rlib` at final link time, so the binary runs your new code.
+
 ## Measured Impact
 - `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
 - Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
