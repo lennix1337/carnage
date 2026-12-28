@@ -34,13 +34,23 @@ pub fn add(a: i32, b: i32) -> i32 { loop {} }
 // #[cfg(test)] and unreferenced private fns are stripped -> bit-identical .rmeta SHA-256!
 ```
 
-3. **Where the early cutoff happens (Bazel / RBE action cache):**
+3. **Where the early cutoff happens (Bazel vs Cargo):**
+
+**Bazel (automatic via SHA-256 content hashing):**
 ```text
 Edit libA.rs body
-  -> Action A1 (RustcMetadata): produces libA.rmeta (IDENTICAL SHA-256!)
-  -> Action B  (downstream crate B): input hash(libA.rmeta) UNCHANGED -> RBE CACHE HIT (SKIPPED!)
-  -> Action A2 (Rustc): produces new libA.rlib with your edited body
+  -> Action A1 (carnage_header): emits libA.rmeta (IDENTICAL SHA-256!)
+  -> Action B  (downstream crate B): Bazel hashes inputs -> sha256(libA.rmeta) UNCHANGED -> CACHE HIT (SKIPPED!)
+  -> Action A2 (Rustc): builds new libA.rlib with your edited body
   -> Final link: links cached libB.rlib + new libA.rlib -> binary runs your new code
+```
+
+**Cargo (handled by `carnage daemon`, because Cargo tracks file timestamps):**
+```text
+Edit libA.rs body
+  -> carnage check: AST Isolation Gate sees only a concrete body changed
+  -> carnage-driver: type-checks + borrow-checks crate A alone in RAM (0 .rmeta writes, target/ untouched)
+  -> Downstream crate B: never invoked at all!
 ```
 
 4. **Why final link succeeds with 0 `E0460`:**
