@@ -94,6 +94,7 @@ fn main() -> ExitCode {
     let mut test_args: Vec<String> = Vec::new();
     let mut bin_name: Option<String> = None;
     let mut passthrough_args: Vec<String> = Vec::new();
+    let mut cargo_extra_args: Vec<String> = Vec::new();
 
     let mut i = 2;
     while i < args.len() {
@@ -148,8 +149,13 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                return ExitCode::from(2);
+                if cmd == "run" {
+                    cargo_extra_args.push(other.to_string());
+                    i += 1;
+                } else {
+                    eprintln!("unknown arg: {other}");
+                    return ExitCode::from(2);
+                }
             }
         }
     }
@@ -428,13 +434,30 @@ fn main() -> ExitCode {
         "run" => {
             let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
             let target_bin = bin_name.clone().or_else(|| pkg.clone());
+            let bypass_debug_shortcut = cargo_extra_args.iter().any(|a| {
+                a == "--release"
+                    || a == "-r"
+                    || a == "--profile"
+                    || a.starts_with("--profile=")
+                    || a == "--example"
+                    || a.starts_with("--example=")
+                    || a == "--features"
+                    || a.starts_with("--features=")
+                    || a == "-F"
+                    || a == "--all-features"
+                    || a == "--no-default-features"
+                    || a == "--target"
+                    || a.starts_with("--target=")
+            });
             // Fast path when daemon is already warm: fail fast in 12-60ms on compile errors,
             // or execute the cached debug binary directly on no-change (~2-5ms, zero cargo overhead).
             let req = match &pkg {
                 Some(p) => DaemonRequest::CheckScoped { package: p.clone() },
                 None => DaemonRequest::Check,
             };
-            if let Ok(DaemonResponse::Check(res)) = daemon::send_request(&ws_dir, &req) {
+            if !bypass_debug_shortcut
+                && let Ok(DaemonResponse::Check(res)) = daemon::send_request(&ws_dir, &req)
+            {
                 if !res.ok {
                     eprintln!(
                         "carnage run [{}] FAIL ({:.2}ms)",
@@ -464,7 +487,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            // Fallback / rebuild path: invoke `cargo run` with inherited stdio.
+            // Fallback / rebuild path: invoke `cargo run` with all forwarded flags and inherited stdio.
             let mut cmd = Command::new("cargo");
             cmd.arg("run").current_dir(&ws_dir);
             if let Some(ref p) = pkg {
@@ -473,6 +496,7 @@ fn main() -> ExitCode {
             if let Some(ref b) = bin_name {
                 cmd.arg("--bin").arg(b);
             }
+            cmd.args(&cargo_extra_args);
             if !passthrough_args.is_empty() {
                 cmd.arg("--").args(&passthrough_args);
             }
