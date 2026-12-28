@@ -137,6 +137,14 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 suggestion: "Enable `-C prefer-dynamic` in dev `.cargo/config.toml` to avoid static relinking".to_string(),
             });
         }
+        if !active_lines.contains("cranelift") {
+            gaps.push(BuildConfigGap {
+                build_system: "cargo".to_string(),
+                check: "cranelift".to_string(),
+                file: ".cargo/config.toml".to_string(),
+                suggestion: "Install nightly `rustc-codegen-cranelift-preview` and set `codegen-backend = \"cranelift\"` for 2x-4x faster dev codegen".to_string(),
+            });
+        }
     }
 
     let is_bazel = workspace.join("MODULE.bazel").exists()
@@ -1177,7 +1185,7 @@ mod tests {
         fs::create_dir_all(tmp.join(".cargo")).unwrap();
         fs::write(
             tmp.join(".cargo/config.toml"),
-            "rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\", \"-C\", \"prefer-dynamic\"]\n",
+            "rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\", \"-C\", \"prefer-dynamic\"]\ncodegen-backend = \"cranelift\"\n",
         )
         .unwrap();
         fs::write(
