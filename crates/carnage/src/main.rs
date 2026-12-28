@@ -801,8 +801,17 @@ fn main() -> ExitCode {
                 }
             }
 
-            let (cargo_body_ms, carnage_body_ms, cargo_err_ms, carnage_err_ms, err_caught) =
-                if let Some((fpath, orig, edited)) = target_edit {
+            let (
+                cargo_body_ms,
+                carnage_body_ms,
+                cargo_err_ms,
+                carnage_err_ms,
+                err_caught,
+                cargo_unused_sig_ms,
+                carnage_unused_sig_ms,
+                cargo_used_sig_ms,
+                carnage_used_sig_ms,
+            ) = if let Some((fpath, orig, edited)) = target_edit {
                     let _ = std::fs::write(&fpath, &edited);
                     let tb0 = std::time::Instant::now();
                     let _ = daemon::send_request(&ws_dir, &req);
@@ -841,6 +850,42 @@ fn main() -> ExitCode {
                     let _ = c3.output();
                     let cg_err_ms = te1.elapsed().as_secs_f64() * 1000.0;
 
+                    // Scenario 4: Unused pub fn signature edit (cutoff helps: skips unrelated rdeps).
+                    let unused_sig_src = format!(
+                        "{orig}\n#[allow(dead_code)]\npub fn __carnage_cmp_unused(x: i32) -> i32 {{ x + 1 }}\n"
+                    );
+                    let _ = std::fs::write(&fpath, &unused_sig_src);
+                    let tu0 = std::time::Instant::now();
+                    let _ = daemon::send_request(&ws_dir, &req);
+                    let cr_unused_ms = tu0.elapsed().as_secs_f64() * 1000.0;
+
+                    let _ = std::fs::write(&fpath, &unused_sig_src);
+                    let tu1 = std::time::Instant::now();
+                    let mut c4 = Command::new("cargo");
+                    c4.arg("check").current_dir(&ws_dir);
+                    if let Some(ref p) = pkg {
+                        c4.arg("-p").arg(p);
+                    }
+                    let _ = c4.output();
+                    let cg_unused_ms = tu1.elapsed().as_secs_f64() * 1000.0;
+
+                    // Scenario 5: Used pub fn signature edit (cutoff fails closed -> full check).
+                    let used_sig_src = orig.replacen("pub fn ", "#[inline]\npub fn ", 1);
+                    let _ = std::fs::write(&fpath, &used_sig_src);
+                    let ts0 = std::time::Instant::now();
+                    let _ = daemon::send_request(&ws_dir, &req);
+                    let cr_used_ms = ts0.elapsed().as_secs_f64() * 1000.0;
+
+                    let _ = std::fs::write(&fpath, &used_sig_src);
+                    let ts1 = std::time::Instant::now();
+                    let mut c5 = Command::new("cargo");
+                    c5.arg("check").current_dir(&ws_dir);
+                    if let Some(ref p) = pkg {
+                        c5.arg("-p").arg(p);
+                    }
+                    let _ = c5.output();
+                    let cg_used_ms = ts1.elapsed().as_secs_f64() * 1000.0;
+
                     // Always restore original file bytes.
                     let _ = std::fs::write(&fpath, &orig);
                     (
@@ -849,14 +894,18 @@ fn main() -> ExitCode {
                         Some(cg_err_ms),
                         Some(cr_err_ms),
                         caught,
+                        Some(cg_unused_ms),
+                        Some(cr_unused_ms),
+                        Some(cg_used_ms),
+                        Some(cr_used_ms),
                     )
                 } else {
-                    (None, None, None, None, false)
+                    (None, None, None, None, false, None, None, None, None)
                 };
 
             if json_out {
                 println!(
-                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"type_error\":{{\"cargo_ms\":{},\"carnage_ms\":{},\"caught\":{}}}}}",
+                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"type_error\":{{\"cargo_ms\":{},\"carnage_ms\":{},\"caught\":{}}},\"unused_pub_sig\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"used_pub_sig\":{{\"cargo_ms\":{},\"carnage_ms\":{}}}}}",
                     cargo_nochange_ms,
                     carnage_nochange_ms,
                     cargo_nochange_ms / carnage_nochange_ms.max(0.01),
@@ -873,20 +922,32 @@ fn main() -> ExitCode {
                         .map(|v| format!("{v:.2}"))
                         .unwrap_or_else(|| "null".into()),
                     err_caught,
+                    cargo_unused_sig_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    carnage_unused_sig_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    cargo_used_sig_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    carnage_used_sig_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
                 );
             } else {
                 println!("=== carnage compare ({}) ===", ws_dir.display());
-                println!("| Scenario                  | cargo check | carnage check | Speedup |");
-                println!("|---------------------------|------------:|--------------:|--------:|");
+                println!("| Scenario                          | cargo check | carnage check | Speedup |");
+                println!("|-----------------------------------|------------:|--------------:|--------:|");
                 println!(
-                    "| No-change check           | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                    "| No-change check                   | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
                     cargo_nochange_ms,
                     carnage_nochange_ms,
                     cargo_nochange_ms / carnage_nochange_ms.max(0.01),
                 );
                 if let (Some(cg), Some(cr)) = (cargo_body_ms, carnage_body_ms) {
                     println!(
-                        "| 1-line fn-body edit check | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        "| 1-line fn-body edit               | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
                         cg,
                         cr,
                         cg / cr.max(0.01),
@@ -895,7 +956,23 @@ fn main() -> ExitCode {
                 if let (Some(cg), Some(cr)) = (cargo_err_ms, carnage_err_ms) {
                     let badge = if err_caught { "caught" } else { "MISSED" };
                     println!(
-                        "| Type-error check ({badge}) | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        "| Type-error E0308 ({badge:<6})         | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        cg,
+                        cr,
+                        cg / cr.max(0.01),
+                    );
+                }
+                if let (Some(cg), Some(cr)) = (cargo_unused_sig_ms, carnage_unused_sig_ms) {
+                    println!(
+                        "| Unused pub sig (cutoff helps)     | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        cg,
+                        cr,
+                        cg / cr.max(0.01),
+                    );
+                }
+                if let (Some(cg), Some(cr)) = (cargo_used_sig_ms, carnage_used_sig_ms) {
+                    println!(
+                        "| Used pub sig (fails closed)       | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
                         cg,
                         cr,
                         cg / cr.max(0.01),
