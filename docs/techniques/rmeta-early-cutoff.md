@@ -12,6 +12,7 @@ Give downstream crates a header that contains only signatures, not function bodi
 - `carnage_header` strips concrete function bodies to `{ loop {} }`, removes `#[cfg(test)]` items, and drops unreferenced private helpers before emitting `.rmeta`.
 - `carnage-svh-driver` overrides `crate_hash` with a deterministic interface SVH so stripped `.rmeta` and full `.rlib` always match (**0 `E0460`** errors).
 - Disables cross-crate stub inlining (`InliningThreshold::Never`) so `{ loop {} }` stubs can never inline into downstream crates.
+- Auto-enables [Cranelift](https://cranelift.dev/) on `opt-level=0` (`fastbuild`) when present in sysroot, with a `< 1 ms` pre-check routing `asm!` / `core::arch::` crates straight to LLVM (`CARNAGE_NO_CRANELIFT=1` to opt out; 0% impact on `--release`).
 
 ### Literally How It Works (Code Example)
 
