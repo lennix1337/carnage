@@ -10,14 +10,6 @@
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-    <img alt="carnage architecture: isolated edits route to fast local Cargo checks and Bazel RBE early cutoff, while non-isolated edits fail closed to cargo or bazel" src="assets/architecture-light.svg" width="1060">
-  </picture>
-</p>
-
 **Never recompile the world for a change the world cannot see.** See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
 **How it works (1-minute reads):** [AST Isolation Gate](docs/techniques/ast-isolation-gate.md) · [JIT Hot-Patching](docs/techniques/jit-hot-patching.md) · [`.rmeta` Early Cutoff](docs/techniques/rmeta-early-cutoff.md) · [`pub` Pruning](docs/techniques/pub-symbol-pruning.md) · [Velocity Ratchet](docs/techniques/velocity-ratchet.md)
