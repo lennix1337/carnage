@@ -133,6 +133,7 @@ fn ensure_cranelift_if_nightly_installed() {
                 "nightly",
             ])
             .status();
+        eprintln!();
     }
 }
 

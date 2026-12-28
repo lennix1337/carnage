@@ -154,8 +154,8 @@ fn print_usage() {
     eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [-v|--verbose] [--json] [-- <test_args>...]");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
-    eprintln!("  test     Hot-patched, call-graph-scoped tests (auto-starts daemon)");
+    eprintln!("  check          Fast concrete-body check (auto-uses daemon if running)");
+    eprintln!("  test           Hot-patched, call-graph-scoped tests (auto-starts daemon)");
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
     eprintln!("  compare        Benchmark cargo vs carnage side-by-side on this workspace");
     eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");

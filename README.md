@@ -53,13 +53,14 @@ cargo install --git https://github.com/stefanpenner/carnage carnage
 
 carnage check   -w /path/to/workspace          # fast function-body check
 carnage test    -w /path/to/workspace          # hot-patched, scoped tests (auto-starts daemon)
+carnage compare -w /path/to/workspace          # side-by-side cargo vs carnage benchmark
 carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten velocity + sans-IO
 ```
 
 **Bazel (Bzlmod):**
 ```starlark
 bazel_dep(name = "carnage", version = "0.1.0")
-git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "d7efaf5")
+git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "5c65c71")
 # Build/test `@carnage//crates/carnage:carnage_header` natively on any exec platform (macOS arm64, Linux x86_64 RBE)
 ```
 

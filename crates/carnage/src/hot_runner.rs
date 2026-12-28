@@ -21,6 +21,7 @@ enum CraneliftBackend {
     /// Default `rustc` accepts `-Z codegen-backend=cranelift` and has the backend installed.
     DefaultRustc,
     /// `rustc +nightly` accepts `-Z codegen-backend=cranelift` and has the backend installed.
+    #[allow(dead_code)]
     NightlyToolchain,
 }
 
@@ -69,13 +70,8 @@ fn detect_cranelift_backend() -> CraneliftBackend {
     if default_ok && sysroot_has_cranelift(None) {
         return CraneliftBackend::DefaultRustc;
     }
-    let nightly_ok = Command::new("rustc")
-        .args(["+nightly", "-Z", "codegen-backend=cranelift", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if nightly_ok && sysroot_has_cranelift(Some("+nightly")) {
-        return CraneliftBackend::NightlyToolchain;
-    }
+    // Never mix a `+nightly` Cranelift dylib into a stable host process: unwinding a panic
+    // across mismatched Rust std/unwind ABIs aborts with "Rust cannot catch foreign exceptions".
     CraneliftBackend::None
 }
 
