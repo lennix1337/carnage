@@ -1,95 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 390" width="1060" height="390" role="img" aria-label="carnage architecture: AST gate routes isolated edits to fast local Cargo checks and Bazel RBE early cutoff, and fails closed to cargo or bazel.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 380" width="1060" height="380" role="img" aria-label="carnage architecture: AST gate routes isolated edits to carnage daemon for fast check and JIT test, and fails closed to cargo.">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
       .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; fill: #8b949e; }
       .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; fill: #e6edf3; }
-      .body { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
-      .code-blue { font-size: 12.5px; font-weight: 600; fill: #58a6ff; }
-      .code-green { font-size: 12.5px; font-weight: 600; fill: #56d364; }
-      .code-amber { font-size: 12.5px; font-weight: 600; fill: #e3b341; }
-      .pill { font-size: 11.5px; font-weight: 600; }
-      .edge { font-size: 11px; font-weight: 600; }
+      .body { font-size: 13px; font-weight: 400; fill: #8b949e; }
+      .code-blue { font-size: 13px; font-weight: 600; fill: #58a6ff; }
+      .code-green { font-size: 13px; font-weight: 600; fill: #56d364; }
+      .code-amber { font-size: 13px; font-weight: 600; fill: #e3b341; }
+      .pill { font-size: 12px; font-weight: 600; }
+      .edge { font-size: 11.5px; font-weight: 600; }
     </style>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#58a6ff"/>
-    </marker>
-    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#3fb950"/>
     </marker>
     <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d29922"/>
     </marker>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1059" height="389" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <rect x="0.5" y="0.5" width="1059" height="379" rx="14" fill="#0d1117" stroke="#30363d"/>
 
   <!-- Column headers -->
-  <text x="28" y="34" class="sans eyebrow">1. EDIT &amp; GATE</text>
-  <text x="384" y="34" class="sans eyebrow">2. LOCAL DEV (CARGO)</text>
-  <text x="752" y="34" class="sans eyebrow">3. CI &amp; GIT-MQ (BAZEL)</text>
+  <text x="32" y="34" class="sans eyebrow">1. EDIT &amp; GATE</text>
+  <text x="560" y="34" class="sans eyebrow">2. CARNAGE DAEMON</text>
 
   <!-- Column 1: Gate -->
-  <rect x="28" y="50" width="280" height="204" rx="12" fill="#161b22" stroke="#30363d"/>
-  <text x="46" y="80" class="sans h2">AST Gate</text>
+  <rect x="32" y="50" width="452" height="198" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="52" y="80" class="sans h2">AST Gate</text>
 
-  <rect x="44" y="96" width="248" height="64" rx="8" fill="#0f291a" stroke="#3fb950"/>
-  <text x="58" y="120" class="mono code-green">Isolated</text>
-  <text x="58" y="142" class="sans body">fn body · #[test] · private fn</text>
+  <rect x="52" y="96" width="412" height="62" rx="8" fill="#0f291a" stroke="#3fb950"/>
+  <text x="68" y="120" class="mono code-green">Isolated</text>
+  <text x="68" y="142" class="sans body">fn body · #[test] · private fn</text>
 
-  <rect x="44" y="172" width="248" height="64" rx="8" fill="#291e08" stroke="#d29922"/>
-  <text x="58" y="196" class="mono code-amber">Non-isolated</text>
-  <text x="58" y="218" class="sans body">pub sig · generic · inline · macro</text>
+  <rect x="52" y="170" width="412" height="62" rx="8" fill="#291e08" stroke="#d29922"/>
+  <text x="68" y="194" class="mono code-amber">Non-isolated</text>
+  <text x="68" y="216" class="sans body">pub sig · generic · inline · macro</text>
 
-  <!-- Column 2: Cargo -->
-  <rect x="384" y="50" width="292" height="204" rx="12" fill="#0e223d" stroke="#58a6ff"/>
-  <text x="402" y="80" class="sans h2">carnage daemon</text>
+  <!-- Column 2: Daemon -->
+  <rect x="560" y="50" width="468" height="198" rx="12" fill="#0e223d" stroke="#58a6ff"/>
+  <text x="580" y="80" class="sans h2">carnage daemon</text>
 
-  <rect x="400" y="96" width="260" height="64" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="414" y="120" class="mono code-blue">carnage check</text>
-  <rect x="572" y="104" width="76" height="22" rx="11" fill="#21262d"/>
-  <text x="610" y="119" text-anchor="middle" class="mono pill" fill="#58a6ff">12-60 ms</text>
-  <text x="414" y="142" class="sans body">RAM typeck · 0 .rmeta writes</text>
+  <rect x="580" y="96" width="428" height="62" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="596" y="120" class="mono code-blue">carnage check</text>
+  <rect x="908" y="104" width="84" height="22" rx="11" fill="#21262d"/>
+  <text x="950" y="119" text-anchor="middle" class="mono pill" fill="#58a6ff">12-60 ms</text>
+  <text x="596" y="142" class="sans body">RAM typeck · 0 .rmeta writes</text>
 
-  <rect x="400" y="172" width="260" height="64" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="414" y="196" class="mono code-blue">carnage test</text>
-  <rect x="556" y="180" width="92" height="22" rx="11" fill="#21262d"/>
-  <text x="602" y="195" text-anchor="middle" class="mono pill" fill="#58a6ff">69 ms / 2 s</text>
-  <text x="414" y="218" class="sans body">JIT hot-patch · 0 relink</text>
-
-  <!-- Column 3: Bazel -->
-  <rect x="752" y="50" width="280" height="204" rx="12" fill="#0f291a" stroke="#3fb950"/>
-  <text x="770" y="80" class="sans h2">Bazel Turbine</text>
-
-  <rect x="768" y="96" width="248" height="64" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="782" y="120" class="mono code-green">carnage_header</text>
-  <rect x="920" y="104" width="84" height="22" rx="11" fill="#21262d"/>
-  <text x="962" y="119" text-anchor="middle" class="mono pill" fill="#56d364">98.8% cut</text>
-  <text x="782" y="142" class="sans body">521 -&gt; 6 remote compiles</text>
-
-  <rect x="768" y="172" width="248" height="64" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="782" y="196" class="mono code-green">SVH + pub prune</text>
-  <rect x="928" y="180" width="76" height="22" rx="11" fill="#21262d"/>
-  <text x="966" y="195" text-anchor="middle" class="mono pill" fill="#56d364">0 E0460</text>
-  <text x="782" y="218" class="sans body">Linkable early cutoff</text>
+  <rect x="580" y="170" width="428" height="62" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="596" y="194" class="mono code-blue">carnage test</text>
+  <rect x="892" y="178" width="100" height="22" rx="11" fill="#21262d"/>
+  <text x="942" y="193" text-anchor="middle" class="mono pill" fill="#58a6ff">69 ms / 2 s</text>
+  <text x="596" y="216" class="sans body">JIT hot-patch · 0 relink</text>
 
   <!-- Connectors -->
-  <path d="M 308 128 L 380 128" fill="none" stroke="#58a6ff" stroke-width="1.9" marker-end="url(#arrow-blue)"/>
-  <text x="344" y="120" text-anchor="middle" class="sans edge" fill="#58a6ff">fast path</text>
+  <path d="M 484 127 L 556 127" fill="none" stroke="#58a6ff" stroke-width="1.9" marker-end="url(#arrow-blue)"/>
+  <text x="520" y="118" text-anchor="middle" class="sans edge" fill="#58a6ff">fast path</text>
 
-  <path d="M 676 128 L 748 128" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-green)"/>
-  <text x="712" y="120" text-anchor="middle" class="sans edge" fill="#56d364">same core</text>
-
-  <path d="M 168 236 L 168 286" fill="none" stroke="#d29922" stroke-width="1.9" marker-end="url(#arrow-amber)"/>
-  <text x="218" y="272" text-anchor="middle" class="sans edge" fill="#e3b341">fails closed</text>
+  <path d="M 258 232 L 258 280" fill="none" stroke="#d29922" stroke-width="1.9" marker-end="url(#arrow-amber)"/>
+  <text x="312" y="266" text-anchor="middle" class="sans edge" fill="#e3b341">fails closed</text>
 
   <!-- Bottom Row -->
-  <rect x="28" y="290" width="490" height="72" rx="12" fill="#291e08" stroke="#d29922"/>
-  <text x="46" y="316" class="sans eyebrow" fill="#e3b341">FAIL-CLOSED SAFETY</text>
-  <text x="46" y="340" class="sans body">Real rustc · never mutates target/ · 0 false greens</text>
+  <rect x="32" y="284" width="452" height="68" rx="12" fill="#291e08" stroke="#d29922"/>
+  <text x="52" y="310" class="sans eyebrow" fill="#e3b341">FAIL-CLOSED SAFETY</text>
+  <text x="52" y="334" class="sans body">Real rustc · never mutates target/ · 0 false greens</text>
 
-  <rect x="542" y="290" width="490" height="72" rx="12" fill="#161b22" stroke="#30363d"/>
-  <text x="560" y="316" class="sans eyebrow">CARNAGE RATCHET (CI)</text>
-  <text x="560" y="340" class="sans body">Locks monoliths, pub-fanout, and fast linkers</text>
+  <rect x="560" y="284" width="468" height="68" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="580" y="310" class="sans eyebrow">CARNAGE RATCHET (CI)</text>
+  <text x="580" y="334" class="sans body">Locks monoliths, pub-fanout, and fast linkers</text>
 </svg>
