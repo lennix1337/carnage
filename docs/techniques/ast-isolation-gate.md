@@ -15,21 +15,28 @@ Never recompile the world for a change the world cannot see. If you only edit in
 
 ### Literally How It Works (Code Example)
 
-**Fast path (12–60 ms, skips all downstream crates):**
+Starting code:
 ```rust
 pub fn validate_name(name: &str) -> bool {
-    // Only this concrete body changed -> signature fingerprint is identical
-    !name.is_empty() && !name.contains("..")
+    !name.is_empty()
 }
 ```
 
-**Fail-closed path (runs full `cargo check`):**
-```rust
-// Changed return type (or added #[inline] / <T> / async) -> interface changed
-pub fn validate_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() { Err("empty") } else { Ok(()) }
-}
+**Edit A — Body-only edit (Fast path: 12–60 ms, skips downstream crates):**
+```diff
+ pub fn validate_name(name: &str) -> bool {
+-    !name.is_empty()
++    !name.is_empty() && !name.contains("..")
+ }
 ```
+The signature did not change, so no downstream crate can observe this edit.
+
+**Edit B — Signature edit (Fails closed: runs full `cargo check`):**
+```diff
+-pub fn validate_name(name: &str) -> bool {
++pub fn validate_name(name: &str) -> Result<(), &'static str> {
+```
+The return type changed, so downstream callers might break. `carnage` falls back to `cargo`.
 
 ## Measured Impact
 - `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
