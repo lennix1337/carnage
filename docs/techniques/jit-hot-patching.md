@@ -51,7 +51,7 @@ SLOTS[0].store(new_ptr, Ordering::Release);           // 1 atomic write swaps al
 - `#[test]`-only edit (`compute_changed_test_filter`): runs only the edited `#[test]` function.
 
 ## What's the Catch?
-- First warm-up compiles the instrumented test harness once before hot-patching is active.
+- When `carnage daemon` starts, it does one normal dev build in the background to insert the trampoline slots. Until that finishes, `carnage test` runs normal `cargo test`.
 - Only concrete function-body edits can hot-patch in place. Signature, struct-layout, or macro edits fall back to scoped `cargo test`.
 - Adds ~1–2 ns per call in dev (0 ns in `--release`), and functions that mutate crate-level `static` globals need shared dylib linkage or fallback.
 
