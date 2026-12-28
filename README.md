@@ -12,7 +12,12 @@
 
 **Never recompile the world for a change the world cannot see.** See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
-**How it works (1-minute reads):** [AST Isolation Gate](docs/techniques/ast-isolation-gate.md) · [JIT Hot-Patching](docs/techniques/jit-hot-patching.md) · [`.rmeta` Early Cutoff](docs/techniques/rmeta-early-cutoff.md) · [`pub` Pruning](docs/techniques/pub-symbol-pruning.md) · [Velocity Ratchet](docs/techniques/velocity-ratchet.md)
+**How it works (1-minute reads):** 
+1. [AST Isolation Gate](docs/techniques/ast-isolation-gate.md)
+2. [JIT Hot-Patching](docs/techniques/jit-hot-patching.md)
+3. [`.rmeta` Early Cutoff](docs/techniques/rmeta-early-cutoff.md)
+4. [`pub` Pruning](docs/techniques/pub-symbol-pruning.md)
+5. [Velocity Ratchet](docs/techniques/velocity-ratchet.md)
 
 ## Production Impact (In-Worktree + `git-mq` RBE)
 
