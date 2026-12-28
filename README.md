@@ -10,9 +10,25 @@
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
 
-Rust still pays crate-wide costs for small edits, and reaching hardware-floor runtime speed still takes discipline. **`carnage`** brings definition-level iteration speed, zero-cost SIMD/SoA patterns, and microsecond deterministic testing to plain Rust without giving up Rust's safety or ecosystem. **Never recompile the world for a change the world cannot see** — it installs with one command, requires zero project changes, and drops straight into real OSS workspaces like `tokio`, `ripgrep`, `clap`, and `ratatui`.
+```text
+carnage ("Never recompile the world for a change the world cannot see")
+├── Local Dev (Cargo)
+│   ├── carnage check        — 12–60 ms warm checks (resident RAM driver, zero .rmeta writes)
+│   ├── carnage test         — 69 ms Cranelift JIT hot-patch (zero relink) + scoped -p / per-#[test] runs
+│   └── carnage daemon       — warm background worker (auto-starts, logs to .carnage/daemon.log)
+├── CI & Merge Queue (Bazel / RBE)
+│   ├── carnage_header       — Bzlmod header compiler (strips bodies, #[cfg(test)], private fns -> bit-identical .rmeta)
+│   ├── carnage-svh-driver   — zero-dep SVH override (linkable early cutoff, 0 E0460, no stub inlining)
+│   └── Per-edge pub pruning — CARNAGE_FILTER_FOR + pinned SVH (prunes unused pub items per consumer)
+├── Guardrails & Ratchet
+│   ├── carnage init         — scaffolds .cargo/config.toml (lld/mold, Cranelift, sccache), clippy.toml (sans-IO), CARNAGE.md
+│   ├── carnage analyze      — ranks monoliths, .rmeta leaks, pub-fanout (pub_items × rdeps), and build-config gaps
+│   └── carnage ratchet      — locks & tightens .carnage/ratchet.json in CI so velocity never regresses
+└── Safety Contract
+    └── Fail-closed          — runs real rustc typeck + borrowck, never mutates target/, falls back to cargo/bazel (0 false greens)
+```
 
-**Why it is safe:** `rustc` has to handle 100% of Rust's whole-crate semantics (macros, generics, `#[inline]`, `const`, `async`, `impl Trait`). `carnage` only shortcuts the provably isolated concrete-body subset—always running real `rustc` `typeck` + `mir_borrowck`, never mutating `target/`, and failing closed to `cargo` or `bazel` on everything else ([why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md)).
+See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
 ## Production Impact (In-Worktree + `git-mq` RBE)
 
@@ -58,7 +74,7 @@ carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten ve
 **Bazel (Bzlmod):**
 ```starlark
 bazel_dep(name = "carnage", version = "0.1.0")
-git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "d9ef132")
+git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "d7efaf5")
 # Build/test `@carnage//crates/carnage:carnage_header` natively on any exec platform (macOS arm64, Linux x86_64 RBE)
 ```
 
