@@ -17,5 +17,10 @@ A fat shared crate forces every downstream crate to rebuild when any `pub` item 
 - `starlift-win32-core` (`1,389` `pub` items, `28` `rdeps`): **28/28 consumers prunable** (`0` glob bailouts), **98.7% of `pub` items prunable** per consumer (avg `17.9 / 1,389` imported).
 - Internal Rust workspace (`daemon-symbol-direct`): editing an unused `pub fn` skips **16/17 crates** (`403 ms`).
 
+## What's the Catch?
+- Consumers that use glob imports (`use dep::*;`) fail closed to the full unpruned `.rmeta`.
+- In Bazel, per-edge pruning creates one small header action per `(fat_crate, consumer)` pair, so it should only be enabled on high-fan-out shared crates (`rdeps >= 5`).
+- Pinned crate-identity SVH relies on the build system guaranteeing `.rmeta` and `.rlib` come from the same commit.
+
 ## What Would Replace This Upstream
 Symbol-level incremental metadata in `rustc` and `cargo` / `rules_rust` so downstream crates only invalidate when an imported `pub` item changes, not when any item in the crate changes. See [upstream-wishlist.md](../upstream-wishlist.md).

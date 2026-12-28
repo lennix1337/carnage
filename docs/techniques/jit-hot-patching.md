@@ -53,5 +53,10 @@ COMPUTE_SLOT.store(new_addr, Ordering::Release);     // 1 atomic write swaps all
 - Internal Rust workspace (17 crates, scoped `test -p`): **35.6 s -> 2.0 s** (**18x faster**, 4 vs 941 tests)
 - `#[test]`-only edit (`compute_changed_test_filter`): runs only the edited `#[test]` function.
 
+## What's the Catch?
+- First warm-up compiles the instrumented test harness once before hot-patching is active.
+- Only concrete function-body edits can hot-patch in place. Signature, struct-layout, or macro edits fall back to scoped `cargo test`.
+- Adds ~1–2 ns per call in dev (0 ns in `--release`), and functions that mutate crate-level `static` globals need shared dylib linkage or fallback.
+
 ## What Would Replace This Upstream
 Built-in dev hot-patching in `cargo test` / `cargo run` (Cranelift JIT or `dlopen` trampoline) plus per-`#[test]` body caching (`executed=1 cached=N`). See [upstream-wishlist.md](../upstream-wishlist.md).

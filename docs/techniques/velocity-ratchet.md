@@ -17,5 +17,10 @@ Fast build tools cannot outrun a tangled crate graph forever. Measure the exact 
 - Splitting `tokio::util::rand` out of `tokio`'s 503-file monolith: **188.1 ms -> 35.1 ms** (**5.4x faster**, **17.3x** vs `cargo`).
 - `carnage analyze` on `starlift` (2.33M LOC) immediately ranked `starlift-win32-core` (`score = 38,892`) as a **7.5x** larger blast radius than #2.
 
+## What's the Catch?
+- `carnage ratchet` flags and locks regressions, but humans or agents still have to do the crate split or `*_inner` extraction.
+- Splitting crates blindly without grouping by consumer cluster can create micro-crate sprawl; only split cohesive domains with low downstream overlap.
+- Fast linkers (`lld`/`mold`) and Cranelift require local toolchain installation (`carnage init` scaffolds the config, not the system binaries).
+
 ## What Would Replace This Upstream
 Fast dev defaults out of the box in `cargo` (`lld`/`mold`, Cranelift with LLVM fallback) plus built-in `clippy` / `cargo` lints for monolithic crates, `pub`-fanout, and `.rmeta` leaks. See [upstream-wishlist.md](../upstream-wishlist.md).

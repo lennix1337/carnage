@@ -18,5 +18,10 @@ Never recompile the world for a change the world cannot see. If you only edit in
 - Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
 - Soundness: **0 false greens** (always runs real `rustc` type and borrow checking).
 
+## What's the Catch?
+- Only concrete function bodies hit the fast path. Edits to signatures, generics, `#[inline]`, `const`, `async`, macros, or `impl Trait` fail closed to `cargo`.
+- Large monolithic crates (like `tokio`'s 503-file crate) still spend ~183 ms parsing signatures before `typeck` starts.
+- The 12–15 ms resident RAM driver requires nightly `rustc-dev` (stable falls back to ~45 ms one-shot `rustc`).
+
 ## What Would Replace This Upstream
 A persistent `rustc` daemon / query server that keeps `SessionGlobals`, AST/HIR, and `TyCtxt` resident in RAM across `cargo check` runs without writing `.rmeta` to disk. See [upstream-wishlist.md](../upstream-wishlist.md).
