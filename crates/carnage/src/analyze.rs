@@ -265,6 +265,34 @@ fn classify_io_path(segments: &[String]) -> Option<(&'static str, &'static str)>
     None
 }
 
+fn has_cross_crate_or_pub_glob(tree: &UseTree, is_pub: bool, depth: usize) -> bool {
+    match tree {
+        UseTree::Glob(_) => is_pub || depth > 0,
+        UseTree::Path(p) => {
+            let ident = p.ident.to_string();
+            if !is_pub && depth == 0 && (ident == "super" || ident == "self" || ident == "crate") {
+                return false;
+            }
+            has_cross_crate_or_pub_glob(&p.tree, is_pub, depth + 1)
+        }
+        UseTree::Group(g) => g
+            .items
+            .iter()
+            .any(|sub| has_cross_crate_or_pub_glob(sub, is_pub, depth)),
+        _ => false,
+    }
+}
+
+fn has_parent_relative_path_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("path") {
+            return false;
+        }
+        let s = quote::ToTokens::to_token_stream(a).to_string();
+        s.contains("\"../") || s.contains("\"\\\\..")
+    })
+}
+
 fn collect_use_paths(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
     match tree {
         UseTree::Path(p) => {
@@ -392,6 +420,23 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if is_test_attr(&node.attrs) {
             return;
         }
+        if has_parent_relative_path_attr(&node.attrs) {
+            let line = node.span().start().line;
+            self.velocity_hotspots.push(VelocityHotspot {
+                crate_name: self.crate_name.to_string(),
+                file: self.rel_file.to_string(),
+                start_line: line,
+                end_line: line,
+                fn_name: format!("mod {}", node.ident),
+                blast_radius: "parent-relative-include".to_string(),
+                reason: "#[path = \"../...\"] forces carnage_header to fail closed".to_string(),
+                rdeps: self.rdeps,
+                body_lines: 1,
+                score: (self.rdeps + 1) * 5,
+                verify_cmd: format!("carnage check -w . -p {}", self.crate_name),
+                suggestion: "Keep module files inside the crate's `src/` tree instead of `#[path = \"../...\"]`".to_string(),
+            });
+        }
         syn::visit::visit_item_mod(self, node);
     }
 
@@ -440,6 +485,24 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if is_test_attr(&node.attrs) {
             return;
         }
+        let is_pub = !matches!(node.vis, Visibility::Inherited);
+        if has_cross_crate_or_pub_glob(&node.tree, is_pub, 0) {
+            let line = node.span().start().line;
+            self.velocity_hotspots.push(VelocityHotspot {
+                crate_name: self.crate_name.to_string(),
+                file: self.rel_file.to_string(),
+                start_line: line,
+                end_line: line,
+                fn_name: "<glob-import>".to_string(),
+                blast_radius: "glob-import".to_string(),
+                reason: "wildcard `use ...::*;` forces pub-pruning to fail closed".to_string(),
+                rdeps: self.rdeps,
+                body_lines: 1,
+                score: (self.rdeps + 1) * 5,
+                verify_cmd: format!("carnage check -w . -p {}", self.crate_name),
+                suggestion: "Replace `use dep::*;` with explicit imports so per-symbol pub pruning stays active".to_string(),
+            });
+        }
         let mut prefix = Vec::new();
         let mut paths = Vec::new();
         collect_use_paths(&node.tree, &mut prefix, &mut paths);
@@ -479,10 +542,28 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
     }
 
     fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
-        if let Some(ident) = node.mac.path.segments.last().map(|s| s.ident.to_string())
-            && matches!(ident.as_str(), "panic" | "todo" | "unimplemented")
-        {
-            self.record_panic();
+        if let Some(ident) = node.mac.path.segments.last().map(|s| s.ident.to_string()) {
+            if matches!(ident.as_str(), "panic" | "todo" | "unimplemented") {
+                self.record_panic();
+            } else if matches!(ident.as_str(), "include_str" | "include_bytes" | "include")
+                && node.mac.tokens.to_string().contains("\"../")
+            {
+                let line = node.span().start().line;
+                self.velocity_hotspots.push(VelocityHotspot {
+                    crate_name: self.crate_name.to_string(),
+                    file: self.rel_file.to_string(),
+                    start_line: line,
+                    end_line: line,
+                    fn_name: format!("{ident}!"),
+                    blast_radius: "parent-relative-include".to_string(),
+                    reason: format!("{ident}!(\"../...\") forces carnage_header to fail closed"),
+                    rdeps: self.rdeps,
+                    body_lines: 1,
+                    score: (self.rdeps + 1) * 5,
+                    verify_cmd: format!("carnage check -w . -p {}", self.crate_name),
+                    suggestion: "Move included assets inside the crate directory or load via workspace data".to_string(),
+                });
+            }
         }
         syn::visit::visit_expr_macro(self, node);
     }

@@ -130,6 +130,8 @@ unsafe crates/carnage/src/hot_runner.rs::patch
 unsafe crates/carnage/src/hot_runner.rs::run_test
 unsafe crates/carnage/src/main.rs::main
 unsafe examples/src/effects_and_simd.rs::has_byte
+velocity crates/carnage/src/bin/carnage_header.rs::mod gate
+velocity crates/carnage/src/bin/carnage_header.rs::mod header
 velocity crates/carnage/src/daemon.rs::send_request_streaming
 velocity crates/carnage/src/header.rs::extract_consumer_used_symbols
 velocity crates/carnage/src/header.rs::has_svh_breaking_macro
