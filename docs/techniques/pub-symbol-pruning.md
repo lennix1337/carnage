@@ -46,3 +46,7 @@ pub fn check_handle(h: Handle) -> bool { loop {} }
 
 ## What Would Replace This Upstream
 Symbol-level incremental metadata in `rustc` and `cargo` / `rules_rust` so downstream crates only invalidate when an imported `pub` item changes, not when any item in the crate changes. See [upstream-wishlist.md](../upstream-wishlist.md).
+
+## Interactions With Other Techniques
+- **[`.rmeta` Early Cutoff](rmeta-early-cutoff.md):** Runs after concrete-body stripping and uses pinned SVH in `carnage-svh-driver` so pruned `.rmeta` and full `.rlib` link with **0 `E0460`**.
+- **[Velocity Ratchet](velocity-ratchet.md):** `carnage analyze` ranks `pub_items * rdeps` to pinpoint the exact fat shared crates where per-edge pruning or crate splitting pays off most.

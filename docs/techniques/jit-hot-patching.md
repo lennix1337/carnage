@@ -57,3 +57,7 @@ SLOTS[0].store(new_ptr, Ordering::Release);           // 1 atomic write swaps al
 
 ## What Would Replace This Upstream
 Native dev hot-patching inside `cargo test` / `cargo run` (removing the need for `carnage`'s shadow harness and AST trampoline rewriting) plus per-`#[test]` body caching (`executed=1 cached=N`). See [upstream-wishlist.md](../upstream-wishlist.md).
+
+## Interactions With Other Techniques
+- **[AST Isolation Gate](ast-isolation-gate.md):** Gates every edit first; only isolated concrete-body edits trigger a JIT/`dlopen` swap.
+- **[Velocity Ratchet](velocity-ratchet.md):** Keeping hot logic in concrete `*_inner` functions (instead of generics or `#[inline]`) maximizes the share of edits that hot-patch with zero relinking.

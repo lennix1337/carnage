@@ -56,3 +56,8 @@ Skipping downstream recompilation only skips **re-checking** downstream crates, 
 
 ## What Would Replace This Upstream
 A persistent `rustc` daemon / query server that keeps `SessionGlobals`, AST/HIR, and `TyCtxt` resident in RAM across `cargo check` runs without writing `.rmeta` to disk. See [upstream-wishlist.md](../upstream-wishlist.md).
+
+## Interactions With Other Techniques
+- **[JIT Hot-Patching](jit-hot-patching.md):** Uses this exact gate to decide whether a body edit can hot-patch in RAM (`69 ms`) or must fall back to scoped `cargo test`.
+- **[Velocity Ratchet](velocity-ratchet.md):** Extracting `*_inner` helpers and splitting monoliths keeps more edits on this gate's fast path and cuts the ~183 ms parse floor.
+- **[`.rmeta` Early Cutoff](rmeta-early-cutoff.md):** Shares the same concrete-body isolation rules for CI and Bazel RBE.

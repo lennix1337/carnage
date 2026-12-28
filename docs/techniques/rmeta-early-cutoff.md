@@ -52,3 +52,8 @@ CARNAGE_SVH_HEX=a1b2c3d4e5f60708 carnage-svh-driver ...
 
 ## What Would Replace This Upstream
 A `rustc` flag (such as `-Z svh-interface-only`) that derives `.rmeta` and SVH strictly from public signatures while disabling inferred cross-crate inlining of non-`#[inline]` functions in dev builds. See [upstream-wishlist.md](../upstream-wishlist.md).
+
+## Interactions With Other Techniques
+- **[`pub` Symbol Pruning](pub-symbol-pruning.md):** Stacks on top of `.rmeta` header stripping to also cut off downstream rebuilds when an unused `pub` signature changes.
+- **[AST Isolation Gate](ast-isolation-gate.md):** Uses the same body-stripping rules locally (`carnage check`) and on CI/RBE (`carnage_header`).
+- **[Velocity Ratchet](velocity-ratchet.md):** Removing `.rmeta` leaks (large generic/`#[inline]`/`async` bodies) directly raises RBE early-cutoff hit rate.

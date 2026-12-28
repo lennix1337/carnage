@@ -52,3 +52,7 @@ fn parse_input_inner(s: &str) -> Option<u64> {
 
 ## What Would Replace This Upstream
 Fast dev defaults out of the box in `cargo` (`lld`/`mold`, Cranelift with LLVM fallback) plus built-in `clippy` / `cargo` lints for monolithic crates, `pub`-fanout, and `.rmeta` leaks. See [upstream-wishlist.md](../upstream-wishlist.md).
+
+## Interactions With Other Techniques
+- **[AST Isolation Gate](ast-isolation-gate.md) & [JIT Hot-Patching](jit-hot-patching.md):** Splitting monoliths and extracting `*_inner` helpers multiplies local fast-path hit rate and cuts the serial parse floor.
+- **[`.rmeta` Early Cutoff](rmeta-early-cutoff.md) & [`pub` Symbol Pruning](pub-symbol-pruning.md):** Reducing `pub`-fanout and `.rmeta` leaks permanently shrinks CI and RBE blast radius.
