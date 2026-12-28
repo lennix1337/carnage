@@ -340,8 +340,15 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
             }
             skip_section = matches!(
                 trimmed,
-                "[[example]]" | "[[bench]]" | "[[bin]]" | "[[test]]" | "[dev-dependencies]"
-            );
+                "[[example]]"
+                    | "[[bench]]"
+                    | "[[bin]]"
+                    | "[[test]]"
+                    | "[dev-dependencies]"
+                    | "[workspace]"
+            ) || trimmed.starts_with("[workspace.")
+                || trimmed.starts_with("[patch.")
+                || trimmed.starts_with("[profile.");
             if !skip_section {
                 out.push_str(line);
                 out.push('\n');
@@ -358,11 +365,13 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
         if skip_section {
             continue;
         }
-        // Avoid duplicate keys if the original manifest already set auto* flags.
+        // Avoid duplicate keys if the original manifest already set auto* flags,
+        // and strip `default-run` since `autobins = false` removes bin targets.
         if trimmed.starts_with("autobins")
             || trimmed.starts_with("autoexamples")
             || trimmed.starts_with("autotests")
             || trimmed.starts_with("autobenches")
+            || trimmed.starts_with("default-run")
         {
             continue;
         }
@@ -378,6 +387,43 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
             out.push_str(dep);
             out.push('\n');
         }
+    }
+    out
+}
+
+/// Rewrite relative `path = "..."` dependency entries in a shadow member manifest so
+/// workspace members resolve to `../<member>` (even when the real member lives at workspace root)
+/// and external relative paths resolve to their canonical absolute paths.
+fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceState) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        if let Some(pos) = line.find("path = \"") {
+            let start = pos + 8;
+            if let Some(end_rel) = line[start..].find('"') {
+                let rel_path = &line[start..start + end_rel];
+                if !Path::new(rel_path).is_absolute() {
+                    let resolved = fs::canonicalize(manifest_dir.join(rel_path))
+                        .unwrap_or_else(|_| manifest_dir.join(rel_path));
+                    let replacement = state
+                        .crates
+                        .iter()
+                        .find(|(_, info)| {
+                            let info_dir = fs::canonicalize(&info.manifest_dir)
+                                .unwrap_or_else(|_| info.manifest_dir.clone());
+                            info_dir == resolved
+                        })
+                        .map(|(name, _)| format!("../{name}"))
+                        .unwrap_or_else(|| resolved.display().to_string());
+                    out.push_str(&line[..start]);
+                    out.push_str(&replacement);
+                    out.push_str(&line[start + end_rel..]);
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -474,11 +520,16 @@ impl HotRunner {
             let dst_toml = dst_crate_dir.join("Cargo.toml");
             let raw_toml = fs::read_to_string(&src_toml)
                 .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
-            fs::write(
-                &dst_toml,
-                sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps),
-            )
-            .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
+            let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps);
+            let rewritten = rewrite_member_dep_paths(&sanitized, &cinfo.manifest_dir, state);
+            fs::write(&dst_toml, rewritten)
+                .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
+
+            // Copy build.rs if the crate uses a build script.
+            let src_build_rs = cinfo.manifest_dir.join("build.rs");
+            if src_build_rs.is_file() {
+                let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
+            }
 
             // Copy & instrument src/lib.rs (and any sibling .rs files)
             let lib_src = fs::read_to_string(&cinfo.src_root)
@@ -1175,6 +1226,36 @@ label = { path = "../label" }
         assert!(!out.contains("[[test]]"));
         assert!(out.contains("[dependencies]"));
         assert!(out.contains("label = { path = \"../label\" }"));
+    }
+
+    #[test]
+    fn sanitize_member_manifest_strips_root_workspace_and_default_run() {
+        let raw = r#"[workspace]
+members = [".", "fast-jpeg"]
+resolver = "2"
+
+[package]
+name = "spacetime"
+version = "0.1.0"
+edition = "2021"
+default-run = "spacetime"
+
+[dependencies]
+serde = "1"
+
+[profile.release]
+debug = "line-tables-only"
+
+[patch.crates-io]
+block = { path = "third_party/block" }
+"#;
+        let out = sanitize_member_manifest(raw);
+        assert!(out.contains("autobins = false"));
+        assert!(!out.contains("[workspace]"));
+        assert!(!out.contains("default-run"));
+        assert!(!out.contains("[profile.release]"));
+        assert!(!out.contains("[patch.crates-io]"));
+        assert!(out.contains("serde = \"1\""));
     }
 
     #[test]

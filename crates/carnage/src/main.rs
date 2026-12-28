@@ -8,7 +8,7 @@ use daemon::{DaemonRequest, DaemonResponse};
 fn print_usage() {
     eprintln!("carnage — sub-second Rust check, hot-patched test, and velocity ratchet");
     eprintln!();
-    eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [--json]");
+    eprintln!("Usage: carnage <command> [-w <dir>] [-p <pkg>] [--json] [-- <test_args>...]");
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
@@ -90,10 +90,15 @@ fn main() -> ExitCode {
     let mut json_out = false;
     let mut force = false;
     let mut do_init = false;
+    let mut test_args: Vec<String> = Vec::new();
 
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                test_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "--workspace" | "-w" => {
                 if let Some(p) = args.get(i + 1) {
                     ws_dir = PathBuf::from(p);
@@ -357,8 +362,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let req = match env::var("CARNAGE_PACKAGE") {
-                Ok(pkg) if !pkg.is_empty() => DaemonRequest::TestScoped { package: pkg },
-                _ => DaemonRequest::Test,
+                Ok(pkg) if !pkg.is_empty() => DaemonRequest::TestScoped {
+                    package: pkg,
+                    test_args,
+                },
+                _ => DaemonRequest::Test { test_args },
             };
             match daemon::send_request(&ws_dir, &req) {
             Ok(DaemonResponse::Test(report)) => {

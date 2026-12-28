@@ -254,6 +254,21 @@ impl WorkspaceState {
         visited.into_iter().collect()
     }
 
+    pub fn transitive_deps(&self, crate_name: &str) -> Vec<String> {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![crate_name.to_string()];
+        while let Some(curr) = stack.pop() {
+            if let Some(info) = self.crates.get(&curr) {
+                for dep in &info.deps {
+                    if visited.insert(dep.clone()) {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        visited.into_iter().collect()
+    }
+
     /// Look up the primary captured `rustc` invocation for `cinfo`, matching `cinfo.lib_name`
     /// first and falling back to `CARGO_PKG_NAME == cinfo.name`.
     pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {

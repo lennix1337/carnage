@@ -192,75 +192,81 @@ fn nemesis_init_refuses_symlink_overwrite() {
 /// Nemesis test: fresh daemon, failed test, and full-check fallback must NEVER return ReuseGreen.
 #[test]
 fn nemesis_test_session_prevents_false_green_across_all_transitions() {
-    use crate::daemon::{NoChangeTestAction, TestBaselineState, TestSession};
+    use std::collections::BTreeSet;
+
+    use crate::daemon::{NoChangeTestAction, TestBaselineState, TestScope, TestSession};
+
+    let ws = TestScope::workspace();
+    let empty = BTreeSet::new();
 
     // 1. Fresh daemon starts Unverified: cannot skip or hot-patch without a passing baseline.
     let mut session = TestSession::default();
-    assert_eq!(session.baseline, TestBaselineState::Unverified);
-    assert!(!session.can_hot_patch());
+    assert_eq!(session.state_for(&ws), TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch(&ws));
     assert!(matches!(
-        session.no_change_action(),
-        NoChangeTestAction::FullWorkspace(_)
+        session.no_change_action(&ws),
+        NoChangeTestAction::FullScope(_)
     ));
 
-    // 2. Scoped test pass cannot promote Unverified -> Verified.
-    session.record_full_test(true, &["core".into()], &[]);
-    assert_eq!(session.baseline, TestBaselineState::Unverified);
-    assert!(!session.can_hot_patch());
+    // 2. Partial scoped test pass cannot promote Unverified workspace -> Verified.
+    session.record_full_test(&ws, true, false, &[], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch(&ws));
 
     // 3. Full workspace pass establishes Verified baseline.
-    session.record_full_test(true, &[], &[]);
-    assert_eq!(session.baseline, TestBaselineState::Verified);
-    assert!(session.can_hot_patch());
-    assert_eq!(session.no_change_action(), NoChangeTestAction::ReuseGreen);
+    session.record_full_test(&ws, true, true, &[], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
+    assert!(session.can_hot_patch(&ws));
+    assert_eq!(session.no_change_action(&ws), NoChangeTestAction::ReuseGreen);
 
     // 4. Hot-patch failure locks out ReuseGreen and tracks failing test until it passes.
-    session.record_hot_patch_test(false, &[], &["core::t_fail".into()]);
-    assert_eq!(session.baseline, TestBaselineState::Failed);
+    session.record_hot_patch_test(&ws, false, &[], &["core::t_fail".into()], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Failed);
     assert!(matches!(
-        session.no_change_action(),
-        NoChangeTestAction::FullWorkspace(_)
+        session.no_change_action(&ws),
+        NoChangeTestAction::FullScope(_)
     ));
-    assert!(session.can_hot_patch());
-    assert!(session.failed_tests.contains("core::t_fail"));
+    assert!(session.can_hot_patch(&ws));
+    assert!(session.failed_tests_for(&ws).contains("core::t_fail"));
 
     // Passing an unrelated test does NOT clear core::t_fail or return Verified.
-    session.record_hot_patch_test(true, &["core::t_other".into()], &[]);
-    assert_eq!(session.baseline, TestBaselineState::Failed);
+    session.record_hot_patch_test(&ws, true, &["core::t_other".into()], &[], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Failed);
     assert!(matches!(
-        session.no_change_action(),
-        NoChangeTestAction::FullWorkspace(_)
+        session.no_change_action(&ws),
+        NoChangeTestAction::FullScope(_)
     ));
 
     // Re-running and passing core::t_fail restores Verified.
-    session.record_hot_patch_test(true, &["core::t_fail".into()], &[]);
-    assert_eq!(session.baseline, TestBaselineState::Verified);
-    assert_eq!(session.no_change_action(), NoChangeTestAction::ReuseGreen);
+    session.record_hot_patch_test(&ws, true, &["core::t_fail".into()], &[], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
+    assert_eq!(session.no_change_action(&ws), NoChangeTestAction::ReuseGreen);
 
     // 5. Full check fallback resets Verified -> Unverified so untested signature edits run tests.
-    session.mark_full_check_fallback();
-    assert_eq!(session.baseline, TestBaselineState::Unverified);
-    assert!(!session.can_hot_patch());
+    session.demote_all_verified();
+    assert_eq!(session.state_for(&ws), TestBaselineState::Unverified);
+    assert!(!session.can_hot_patch(&ws));
     assert!(matches!(
-        session.no_change_action(),
-        NoChangeTestAction::FullWorkspace(_)
+        session.no_change_action(&ws),
+        NoChangeTestAction::FullScope(_)
     ));
 
     // 6. Compile failure (failed list empty) forbids hot-patch until full workspace passes.
-    session.record_full_test(false, &[], &[]);
-    assert_eq!(session.baseline, TestBaselineState::Failed);
-    assert!(!session.can_hot_patch());
-    assert!(!session.can_test_only());
+    session.record_full_test(&ws, false, true, &[], &empty);
+    assert_eq!(session.state_for(&ws), TestBaselineState::Failed);
+    assert!(!session.can_hot_patch(&ws));
+    assert!(!session.can_test_only(&ws));
 
-    // 7. TestOnly and hot-patch BOTH require empty pending_test_crates on Verified baseline.
-    session.record_full_test(true, &[], &[]);
-    assert!(session.can_test_only());
-    assert!(session.can_hot_patch());
-    session.mark_check_crates(&["core".into()]);
-    assert!(!session.can_test_only());
+    // 7. Absorbing a check edit demotes Verified workspace -> Unverified, blocking both TestOnly and hot-patch.
+    session.record_full_test(&ws, true, true, &[], &empty);
+    assert!(session.can_test_only(&ws));
+    assert!(session.can_hot_patch(&ws));
+    let affected: BTreeSet<String> = ["core".to_string()].into_iter().collect();
+    session.demote_affected(&affected, None);
+    assert!(!session.can_test_only(&ws));
     assert!(
-        !session.can_hot_patch(),
-        "pending_test_crates must block hot-patch so unchecked crates are never skipped"
+        !session.can_hot_patch(&ws),
+        "demoted scope must block hot-patch so unchecked crates are never skipped"
     );
 }
 

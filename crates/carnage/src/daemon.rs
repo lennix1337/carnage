@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,9 +19,18 @@ use crate::workspace::WorkspaceState;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Check,
-    CheckScoped { package: String },
-    Test,
-    TestScoped { package: String },
+    CheckScoped {
+        package: String,
+    },
+    Test {
+        #[serde(default)]
+        test_args: Vec<String>,
+    },
+    TestScoped {
+        package: String,
+        #[serde(default)]
+        test_args: Vec<String>,
+    },
     Status,
     Shutdown,
 }
@@ -225,112 +234,270 @@ fn current_rss_mb() -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TestScope {
+    pub package: Option<String>,
+    pub test_args: Vec<String>,
+}
+
+impl TestScope {
+    pub fn workspace() -> Self {
+        Self {
+            package: None,
+            test_args: Vec::new(),
+        }
+    }
+
+    pub fn new(package: Option<String>, test_args: Vec<String>) -> Self {
+        Self { package, test_args }
+    }
+}
+
+/// Parsed subset of Rust `libtest` CLI arguments passed after `--`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestFilter {
+    pub include: Vec<String>,
+    pub skip: Vec<String>,
+    pub exact: bool,
+    /// Flags that alter test discovery/execution semantics (e.g. `--ignored`, `--include-ignored`,
+    /// `--list`, `--bench`) and must fail closed to `cargo test`.
+    pub force_full: bool,
+}
+
+impl TestFilter {
+    pub fn parse(args: &[String]) -> Self {
+        let mut filter = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            match arg {
+                "--skip" => {
+                    if let Some(pat) = args.get(i + 1) {
+                        filter.skip.push(pat.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                "--exact" => {
+                    filter.exact = true;
+                    i += 1;
+                }
+                "--ignored" | "--include-ignored" | "--list" | "--bench" => {
+                    filter.force_full = true;
+                    i += 1;
+                }
+                "--test-threads" | "--color" | "--format" | "--logfile" | "--shuffle-seed"
+                | "--report-time" | "-Z" => {
+                    i += 2;
+                }
+                _ if arg.starts_with("--skip=") => {
+                    if let Some(pat) = arg.strip_prefix("--skip=") {
+                        filter.skip.push(pat.to_string());
+                    }
+                    i += 1;
+                }
+                _ if arg.starts_with('-') => {
+                    i += 1;
+                }
+                _ => {
+                    filter.include.push(arg.to_string());
+                    i += 1;
+                }
+            }
+        }
+        filter
+    }
+
+    /// Check whether a `libtest` test name (e.g. `gpu::render_ok`) is selected by this filter.
+    pub fn matches(&self, libtest_name: &str) -> bool {
+        let matched_include = if self.include.is_empty() {
+            true
+        } else if self.exact {
+            self.include.iter().any(|pat| libtest_name == pat)
+        } else {
+            self.include.iter().any(|pat| libtest_name.contains(pat))
+        };
+        if !matched_include {
+            return false;
+        }
+        let skipped = if self.exact {
+            self.skip.iter().any(|pat| libtest_name == pat)
+        } else {
+            self.skip.iter().any(|pat| libtest_name.contains(pat))
+        };
+        !skipped
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TestBaselineState {
-    /// No full workspace test pass has been recorded since daemon start or a full check fallback.
+    /// No full test pass has been recorded for this scope since daemon start or demotion.
     #[default]
     Unverified,
-    /// The last test run failed; cannot return `daemon-no-change` until all failures pass.
+    /// The last test run for this scope failed; cannot return `daemon-no-change` until it passes.
     Failed,
-    /// A full workspace test pass was recorded and all subsequent edits have been verified.
+    /// A full test pass was recorded for this scope and all subsequent edits have been verified.
     Verified,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeBaseline {
+    pub state: TestBaselineState,
+    pub failed_tests: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoChangeTestAction {
     ReuseGreen,
-    ScopedPending,
-    FullWorkspace(&'static str),
+    FullScope(&'static str),
 }
 
-/// Pure, fail-closed state machine tracking whether `carnage test` may skip or scope execution.
+/// Pure, fail-closed per-scope state machine matching `specs/TestBaseline.tla`.
+///
+/// No separate `pending` queue is needed: absorbing edits into `state.json` demotes every
+/// other `Verified` scope whose dependency closure intersects the absorbed crates back to
+/// `Unverified`, while preserving `Failed` scopes so open failures are never forgotten.
 #[derive(Debug, Clone, Default)]
 pub struct TestSession {
-    pub baseline: TestBaselineState,
-    pub failed_tests: std::collections::BTreeSet<String>,
-    pub pending_test_crates: Vec<String>,
+    pub baselines: BTreeMap<TestScope, ScopeBaseline>,
 }
 
 impl TestSession {
-    pub fn mark_check_crates(&mut self, crates: &[String]) {
-        for c in crates {
-            if !self.pending_test_crates.contains(c) {
-                self.pending_test_crates.push(c.clone());
+    pub fn state_for(&self, scope: &TestScope) -> TestBaselineState {
+        self.baselines
+            .get(scope)
+            .map(|b| b.state)
+            .unwrap_or(TestBaselineState::Unverified)
+    }
+
+    pub fn failed_tests_for(&self, scope: &TestScope) -> BTreeSet<String> {
+        self.baselines
+            .get(scope)
+            .map(|b| b.failed_tests.clone())
+            .unwrap_or_default()
+    }
+
+    /// Demote every `Verified` scope (except `keep_scope`) whose package is `None` (workspace)
+    /// or in `affected_crates` (`absorbed ∪ transitive_rdeps(absorbed)`).
+    pub fn demote_affected(
+        &mut self,
+        affected_crates: &BTreeSet<String>,
+        keep_scope: Option<&TestScope>,
+    ) {
+        if affected_crates.is_empty() {
+            return;
+        }
+        for (scope, entry) in &mut self.baselines {
+            if keep_scope == Some(scope) {
+                continue;
+            }
+            if entry.state != TestBaselineState::Verified {
+                continue;
+            }
+            let is_affected = match &scope.package {
+                None => true,
+                Some(pkg) => affected_crates.contains(pkg),
+            };
+            if is_affected {
+                entry.state = TestBaselineState::Unverified;
             }
         }
     }
 
-    pub fn mark_full_check_fallback(&mut self) {
-        self.baseline = TestBaselineState::Unverified;
-        self.pending_test_crates.clear();
+    /// Demote every `Verified` scope to `Unverified` (e.g. after a full workspace check fallback).
+    pub fn demote_all_verified(&mut self) {
+        for entry in self.baselines.values_mut() {
+            if entry.state == TestBaselineState::Verified {
+                entry.state = TestBaselineState::Unverified;
+            }
+        }
     }
 
-    pub fn no_change_action(&self) -> NoChangeTestAction {
-        match self.baseline {
-            TestBaselineState::Unverified => {
-                NoChangeTestAction::FullWorkspace("initial test baseline not verified")
-            }
-            TestBaselineState::Failed => {
-                NoChangeTestAction::FullWorkspace("previous test run failed")
-            }
-            TestBaselineState::Verified => {
-                if !self.failed_tests.is_empty() {
-                    NoChangeTestAction::FullWorkspace("previous test failures still open")
-                } else if !self.pending_test_crates.is_empty() {
-                    NoChangeTestAction::ScopedPending
-                } else {
-                    NoChangeTestAction::ReuseGreen
+    pub fn no_change_action(&self, scope: &TestScope) -> NoChangeTestAction {
+        match self.baselines.get(scope) {
+            None => NoChangeTestAction::FullScope("initial test baseline not verified"),
+            Some(entry) => match entry.state {
+                TestBaselineState::Unverified => {
+                    NoChangeTestAction::FullScope("initial test baseline not verified")
                 }
+                TestBaselineState::Failed => {
+                    NoChangeTestAction::FullScope("previous test run failed")
+                }
+                TestBaselineState::Verified => {
+                    if !entry.failed_tests.is_empty() {
+                        NoChangeTestAction::FullScope("previous test failures still open")
+                    } else {
+                        NoChangeTestAction::ReuseGreen
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn can_hot_patch(&self, scope: &TestScope) -> bool {
+        match self.baselines.get(scope) {
+            Some(entry) => match entry.state {
+                TestBaselineState::Verified => true,
+                TestBaselineState::Failed => !entry.failed_tests.is_empty(),
+                TestBaselineState::Unverified => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn can_test_only(&self, scope: &TestScope) -> bool {
+        match self.baselines.get(scope) {
+            Some(entry) => {
+                entry.state == TestBaselineState::Verified && entry.failed_tests.is_empty()
             }
+            None => false,
         }
     }
 
-    pub fn can_hot_patch(&self) -> bool {
-        if !self.pending_test_crates.is_empty() {
-            return false;
-        }
-        match self.baseline {
-            TestBaselineState::Verified => true,
-            TestBaselineState::Failed => !self.failed_tests.is_empty(),
-            TestBaselineState::Unverified => false,
-        }
-    }
-
-    pub fn can_test_only(&self) -> bool {
-        self.baseline == TestBaselineState::Verified
-            && self.failed_tests.is_empty()
-            && self.pending_test_crates.is_empty()
-    }
-
-    pub fn record_full_test(&mut self, ok: bool, scoped_crates: &[String], failed: &[String]) {
+    pub fn record_full_test(
+        &mut self,
+        scope: &TestScope,
+        ok: bool,
+        is_full_for_scope: bool,
+        failed: &[String],
+        affected_crates: &BTreeSet<String>,
+    ) {
+        self.demote_affected(affected_crates, Some(scope));
+        let entry = self.baselines.entry(scope.clone()).or_default();
         if ok {
-            if scoped_crates.is_empty() {
-                self.baseline = TestBaselineState::Verified;
-                self.failed_tests.clear();
-                self.pending_test_crates.clear();
-            } else {
-                self.pending_test_crates
-                    .retain(|c| !scoped_crates.contains(c));
+            if is_full_for_scope || entry.state == TestBaselineState::Verified {
+                entry.state = TestBaselineState::Verified;
+                entry.failed_tests.clear();
             }
         } else {
-            self.baseline = TestBaselineState::Failed;
+            entry.state = TestBaselineState::Failed;
             for f in failed {
-                self.failed_tests.insert(f.clone());
+                entry.failed_tests.insert(f.clone());
             }
         }
     }
 
-    pub fn record_hot_patch_test(&mut self, ok: bool, passed: &[String], failed: &[String]) {
+    pub fn record_hot_patch_test(
+        &mut self,
+        scope: &TestScope,
+        ok: bool,
+        passed: &[String],
+        failed: &[String],
+        affected_crates: &BTreeSet<String>,
+    ) {
+        self.demote_affected(affected_crates, Some(scope));
+        let entry = self.baselines.entry(scope.clone()).or_default();
         for p in passed {
-            self.failed_tests.remove(p);
+            entry.failed_tests.remove(p);
         }
         for f in failed {
-            self.failed_tests.insert(f.clone());
+            entry.failed_tests.insert(f.clone());
         }
         if !ok {
-            self.baseline = TestBaselineState::Failed;
-        } else if self.baseline == TestBaselineState::Failed && self.failed_tests.is_empty() {
-            self.baseline = TestBaselineState::Verified;
+            entry.state = TestBaselineState::Failed;
+        } else if entry.state == TestBaselineState::Failed && entry.failed_tests.is_empty() {
+            entry.state = TestBaselineState::Verified;
         }
     }
 }
@@ -349,9 +516,8 @@ struct ResidentWorker {
     hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
     driver: Option<DriverClient>,
     edits_handled: u64,
-    /// Fail-closed test baseline and failure tracker.
+    /// Fail-closed per-scope test baseline and failure tracker.
     test_session: TestSession,
-    active_test_package: Option<String>,
 }
 
 impl ResidentWorker {
@@ -388,7 +554,6 @@ impl ResidentWorker {
             driver,
             edits_handled: 0,
             test_session: TestSession::default(),
-            active_test_package: None,
         };
         worker.enrich_callgraph_from_driver();
         Ok(worker)
@@ -482,8 +647,35 @@ impl ResidentWorker {
         }
     }
 
-    fn refresh_full(&mut self) -> Result<(), String> {
+    fn affected_crates(&self, absorbed: &[String]) -> BTreeSet<String> {
+        let mut affected = BTreeSet::new();
+        for c in absorbed {
+            affected.insert(c.clone());
+            for rdep in self.state.transitive_rdeps(c) {
+                affected.insert(rdep);
+            }
+        }
+        affected
+    }
+
+    /// Transitive dependency closure of `scope` (`{pkg} ∪ transitive_deps(pkg)`),
+    /// or `None` for workspace scope (or an unknown package).
+    fn scope_closure(&self, scope: &TestScope) -> Option<BTreeSet<String>> {
+        let pkg = scope.package.as_ref()?;
+        if !self.state.crates.contains_key(pkg) {
+            return None;
+        }
+        let mut closure = BTreeSet::new();
+        closure.insert(pkg.clone());
+        for dep in self.state.transitive_deps(pkg) {
+            closure.insert(dep);
+        }
+        Some(closure)
+    }
+
+    fn refresh_full(&mut self) -> Result<Vec<String>, String> {
         let state = WorkspaceState::discover(&self.root)?;
+        let changed_crates = diff_changed_crates(&self.state, &state);
         state.save()?;
         self.stamps = collect_stamps(&state);
         self.callgraph = CallGraph::build(&state);
@@ -493,11 +685,16 @@ impl ResidentWorker {
         self.state = state;
         self.enrich_callgraph_from_driver();
         self.start_hot_runner_build();
-        Ok(())
+        Ok(changed_crates)
     }
 
     /// Scan ONLY files whose mtime/len changed since last check, then run T1 gate.
-    fn scan_changes(&self) -> Result<ScanChanges, String> {
+    /// When `scope_crates` is `Some`, only files belonging to crates in that closure are scanned
+    /// so unrelated crates keep their unabsorbed disk edits intact.
+    fn scan_changes_for(
+        &self,
+        scope_crates: Option<&BTreeSet<String>>,
+    ) -> Result<ScanChanges, String> {
         let mut updated_fps = Vec::new();
         let mut edited_crates = Vec::new();
         // (qual_fn_name, file_path, new_body_hash)
@@ -506,6 +703,11 @@ impl ResidentWorker {
         let mut changed_tests = Vec::new();
 
         for (path, crate_name) in &self.state.file_to_crate {
+            if let Some(allowed) = scope_crates
+                && !allowed.contains(crate_name)
+            {
+                continue;
+            }
             let Some(new_stamp) = read_stamp(path) else {
                 return Ok(ScanChanges {
                     updated_fps: Vec::new(),
@@ -602,7 +804,7 @@ impl ResidentWorker {
             changed_fn_details,
             changed_tests,
             fallback,
-        } = self.scan_changes()?;
+        } = self.scan_changes_for(None)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
         let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
 
@@ -653,7 +855,8 @@ impl ResidentWorker {
                 if ok {
                     self.symbols = new_symbols;
                     self.stamps = collect_stamps(&self.state);
-                    self.test_session.mark_check_crates(&scoped);
+                    let affected = self.affected_crates(&scoped);
+                    self.test_session.demote_affected(&affected, None);
                 }
                 let skipped_rdeps: Vec<String> = self
                     .state
@@ -680,8 +883,8 @@ impl ResidentWorker {
             let (ok, stderr) = run_cargo_check_with_capture(&self.root)?;
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
             if ok {
-                self.refresh_full()?;
-                self.test_session.mark_full_check_fallback();
+                let _ = self.refresh_full()?;
+                self.test_session.demote_all_verified();
             }
             return Ok(CheckReport {
                 mode: "fallback-full".into(),
@@ -786,7 +989,8 @@ impl ResidentWorker {
             self.state.fingerprints.insert(p, fp);
         }
         self.edits_handled += 1;
-        self.test_session.mark_check_crates(&edited_crates);
+        let affected = self.affected_crates(&edited_crates);
+        self.test_session.demote_affected(&affected, None);
 
         let mut report_fns: Vec<String> =
             changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
@@ -812,54 +1016,64 @@ impl ResidentWorker {
         })
     }
 
-    fn handle_test(&mut self, pkg_filter: Option<&str>) -> Result<TestReport, String> {
-        self.active_test_package = pkg_filter.map(str::to_string);
+    fn handle_test(&mut self, scope: TestScope) -> Result<TestReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
+        let filter = TestFilter::parse(&scope.test_args);
+        let scope_closure = self.scope_closure(&scope);
         let ScanChanges {
             updated_fps,
             edited_crates,
             changed_fn_details,
             changed_tests,
             fallback,
-        } = self.scan_changes()?;
+        } = self.scan_changes_for(scope_closure.as_ref())?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
-            return self.full_cargo_test(reason, &[], true, total_t0, gate_ms);
+            return self.full_cargo_test(&scope, reason, &[], true, true, total_t0, gate_ms);
         }
 
         if !changed_tests.is_empty() && !changed_fn_details.is_empty() {
             return self.full_cargo_test(
+                &scope,
                 "both production and test bodies changed".into(),
                 &[],
                 true,
+                false,
                 total_t0,
                 gate_ms,
             );
         }
 
         if !changed_tests.is_empty() {
-            if !self.test_session.can_test_only() {
-                let reason = match self.test_session.baseline {
-                    TestBaselineState::Unverified => "initial test baseline not verified",
-                    TestBaselineState::Failed => "previous test run failed",
-                    TestBaselineState::Verified => {
-                        if !self.test_session.failed_tests.is_empty() {
-                            "previous test failures still open"
-                        } else {
-                            "untested check edits pending"
-                        }
+            if filter.force_full || !self.test_session.can_test_only(&scope) {
+                let reason = if filter.force_full {
+                    "test args require full cargo test"
+                } else {
+                    match self.test_session.state_for(&scope) {
+                        TestBaselineState::Unverified => "initial test baseline not verified",
+                        TestBaselineState::Failed => "previous test run failed",
+                        TestBaselineState::Verified => "previous test failures still open",
                     }
                 };
-                let rep =
-                    self.full_cargo_test(reason.into(), &[], true, total_t0, gate_ms)?;
+                let rep = self.full_cargo_test(
+                    &scope,
+                    reason.into(),
+                    &[],
+                    true,
+                    false,
+                    total_t0,
+                    gate_ms,
+                )?;
                 if rep.ok {
                     self.wait_hot_runner();
                 }
                 return Ok(rep);
             }
             return self.run_test_only(
+                &scope,
+                &filter,
                 updated_fps,
                 edited_crates,
                 changed_tests,
@@ -869,32 +1083,36 @@ impl ResidentWorker {
         }
 
         if edited_crates.is_empty() {
-            match self.test_session.no_change_action() {
-                NoChangeTestAction::FullWorkspace(reason) => {
-                    let rep = self.full_cargo_test(reason.into(), &[], false, total_t0, gate_ms)?;
+            match self.test_session.no_change_action(&scope) {
+                NoChangeTestAction::FullScope(reason) => {
+                    let rep = self.full_cargo_test(
+                        &scope,
+                        reason.into(),
+                        &[],
+                        false,
+                        false,
+                        total_t0,
+                        gate_ms,
+                    )?;
                     if rep.ok {
                         self.wait_hot_runner();
                     }
                     return Ok(rep);
                 }
-                NoChangeTestAction::ScopedPending => {
-                    let mut scoped = std::mem::take(&mut self.test_session.pending_test_crates);
-                    for cname in scoped.clone() {
-                        for rdep in self.state.transitive_rdeps(&cname) {
-                            if !scoped.contains(&rdep) {
-                                scoped.push(rdep);
-                            }
-                        }
-                    }
-                    return self.full_cargo_test(
-                        "untested check edits pending".into(),
-                        &scoped,
-                        true,
-                        total_t0,
-                        gate_ms,
-                    );
-                }
                 NoChangeTestAction::ReuseGreen => {
+                    let tests_skipped = self
+                        .callgraph
+                        .tests
+                        .iter()
+                        .filter(|t| {
+                            scope
+                                .package
+                                .as_ref()
+                                .is_none_or(|pkg| pkg == &t.crate_name)
+                                && filter.matches(&t.test_name)
+                        })
+                        .map(|t| t.qualified.clone())
+                        .collect();
                     return Ok(TestReport {
                         mode: "daemon-no-change".into(),
                         elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
@@ -910,12 +1128,7 @@ impl ResidentWorker {
                         tests_run: Vec::new(),
                         tests_passed: Vec::new(),
                         tests_failed: Vec::new(),
-                        tests_skipped: self
-                            .callgraph
-                            .tests
-                            .iter()
-                            .map(|t| t.qualified.clone())
-                            .collect(),
+                        tests_skipped,
                         fallback_reason: None,
                         ok: true,
                         exit_code: 0,
@@ -925,11 +1138,18 @@ impl ResidentWorker {
             }
         }
 
-        if !self.test_session.can_hot_patch() {
+        if filter.force_full || !self.test_session.can_hot_patch(&scope) {
+            let reason = if filter.force_full {
+                "test args require full cargo test"
+            } else {
+                "initial test baseline not verified"
+            };
             let rep = self.full_cargo_test(
-                "initial test baseline not verified".into(),
+                &scope,
+                reason.into(),
                 &[],
                 true,
+                false,
                 total_t0,
                 gate_ms,
             )?;
@@ -1000,14 +1220,33 @@ impl ResidentWorker {
         }
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Step 2: Check if all changed functions are patchable and any open failures are registered.
+        // Compute the call-graph-impacted tests for this scope & filter.
+        let plan = self.callgraph.impacted_tests(&changed_fn_names);
+        let mut scoped_tests_to_run: Vec<String> = plan
+            .impacted_tests
+            .iter()
+            .filter(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+                    && filter.matches(&t.test_name)
+            })
+            .map(|t| t.qualified.clone())
+            .collect();
+        for failed_test in self.test_session.failed_tests_for(&scope) {
+            if !scoped_tests_to_run.contains(&failed_test) {
+                scoped_tests_to_run.push(failed_test);
+            }
+        }
+
+        // Step 2: Check if all changed functions are patchable and every impacted/open test in
+        // this scope is registered in HotRunner (fail closed to cargo test otherwise).
         let can_hot_patch = self.hot_runner.as_ref().is_some_and(|hr| {
             changed_fn_details
                 .iter()
                 .all(|(q, _, _)| hr.patchable_fns.contains(q))
-                && self
-                    .test_session
-                    .failed_tests
+                && scoped_tests_to_run
                     .iter()
                     .all(|t| hr.registered_tests.contains(t))
         });
@@ -1048,6 +1287,30 @@ impl ResidentWorker {
             let cranelift_ms = clif_t0.elapsed().as_secs_f64() * 1000.0;
 
             if clif_ok {
+                // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
+                // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
+                for (path, cname, _) in &updated_fps {
+                    if let Some(cinfo) = self.state.crates.get(cname)
+                        && !cinfo.is_bin_only
+                    {
+                        let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
+                        let is_bin_file = rel.file_name().and_then(|s| s.to_str())
+                            == Some("main.rs")
+                            || rel.components().any(|c| c.as_os_str() == "bin");
+                        if is_bin_file {
+                            return self.full_cargo_test(
+                                &scope,
+                                "edit in bin target of mixed lib+bin crate".into(),
+                                &[],
+                                true,
+                                false,
+                                total_t0,
+                                gate_ms,
+                            );
+                        }
+                    }
+                }
+
                 let patch_t0 = Instant::now();
                 let hr = self.hot_runner.as_ref().unwrap();
                 for (qual, ptr) in &compiled_patches {
@@ -1055,54 +1318,26 @@ impl ResidentWorker {
                 }
                 let patch_ms = patch_t0.elapsed().as_secs_f64() * 1000.0;
 
-                // Step 3: Call-graph-scoped test execution in warm runner (plus any prior failures).
-                // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
-        // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
-        for (path, cname, _) in &updated_fps {
-            if let Some(cinfo) = self.state.crates.get(cname)
-                && !cinfo.is_bin_only
-            {
-                let rel = path.strip_prefix(&cinfo.manifest_dir).unwrap_or(path);
-                let is_bin_file = rel.file_name().and_then(|s| s.to_str()) == Some("main.rs")
-                    || rel.components().any(|c| c.as_os_str() == "bin");
-                if is_bin_file {
-                    return self.full_cargo_test(
-                        "test-only edit in bin target of mixed lib+bin crate".into(),
-                        &[],
-                        true,
-                        total_t0,
-                        gate_ms,
-                    );
-                }
-            }
-        }
-
-        let run_t0 = Instant::now();
-                let plan = self.callgraph.impacted_tests(&changed_fn_names);
-                let mut tests_to_run: Vec<String> = plan
-                    .impacted_tests
-                    .iter()
-                    .map(|t| t.qualified.clone())
-                    .collect();
-                for failed_test in &self.test_session.failed_tests {
-                    if !tests_to_run.contains(failed_test) {
-                        tests_to_run.push(failed_test.clone());
-                    }
-                }
+                // Step 3: Call-graph-scoped, filter-respecting test execution in warm runner.
+                let run_t0 = Instant::now();
                 let mut tests_run = Vec::new();
                 let mut tests_passed = Vec::new();
                 let mut tests_failed = Vec::new();
-                let tests_skipped: Vec<String> = plan
-                    .skipped_tests
+                let tests_skipped: Vec<String> = self
+                    .callgraph
+                    .tests
                     .iter()
-                    .filter(|t| !tests_to_run.contains(&t.qualified))
+                    .filter(|t| {
+                        scope
+                            .package
+                            .as_ref()
+                            .is_none_or(|pkg| pkg == &t.crate_name)
+                            && !scoped_tests_to_run.contains(&t.qualified)
+                    })
                     .map(|t| t.qualified.clone())
                     .collect();
 
-                for qualified in &tests_to_run {
-                    if !hr.registered_tests.contains(qualified) {
-                        continue;
-                    }
+                for qualified in &scoped_tests_to_run {
                     tests_run.push(qualified.clone());
                     match hr.run_test(qualified)? {
                         true => tests_passed.push(qualified.clone()),
@@ -1120,8 +1355,14 @@ impl ResidentWorker {
                     self.state.fingerprints.insert(p, fp);
                 }
                 self.edits_handled += 1;
-                self.test_session
-                    .record_hot_patch_test(ok, &tests_passed, &tests_failed);
+                let affected = self.affected_crates(&edited_crates);
+                self.test_session.record_hot_patch_test(
+                    &scope,
+                    ok,
+                    &tests_passed,
+                    &tests_failed,
+                    &affected,
+                );
 
                 return Ok(TestReport {
                     mode: "daemon-hot-patch".into(),
@@ -1147,22 +1388,20 @@ impl ResidentWorker {
             }
         }
 
-        // Path B: Categorical symbol-scoped test fallback (Salsa-style early cutoff for `test`):
-        // 1. Always include `edited_crates` (fail-fast local tests first).
-        // 2. Add ONLY downstream crates that have at least one call-graph-impacted test
-        //    (skipping unaffected transitive rdeps).
-        let plan = self.callgraph.impacted_tests(&changed_fn_names);
-        let mut scoped = edited_crates.clone();
-        for pending in &self.test_session.pending_test_crates {
-            if !scoped.contains(pending) {
-                scoped.push(pending.clone());
-            }
-            for rdep in self.state.transitive_rdeps(pending) {
-                if !scoped.contains(&rdep) {
-                    scoped.push(rdep);
-                }
-            }
+        // Path B: Categorical symbol-scoped test fallback (Salsa-style early cutoff for `test`).
+        if scope.package.is_some() {
+            return self.full_cargo_test(
+                &scope,
+                "fn body outside cranelift fast-path; ran package cargo test".into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+            );
         }
+
+        let mut scoped = edited_crates.clone();
         for t in &plan.impacted_tests {
             if !scoped.contains(&t.crate_name) {
                 scoped.push(t.crate_name.clone());
@@ -1172,9 +1411,11 @@ impl ResidentWorker {
         // so local test failures report immediately without compiling/linking rdeps.
         if scoped.len() > edited_crates.len() {
             let local_res = self.full_cargo_test(
+                &scope,
                 "fn body outside cranelift fast-path; fail-fast local crate test".into(),
                 &edited_crates,
-                true,
+                false,
+                false,
                 total_t0,
                 gate_ms,
             )?;
@@ -1183,16 +1424,21 @@ impl ResidentWorker {
             }
         }
         self.full_cargo_test(
+            &scope,
             "fn body outside cranelift fast-path; ran symbol-scoped cargo test".into(),
             &scoped,
             true,
+            false,
             total_t0,
             gate_ms,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_test_only(
         &mut self,
+        scope: &TestScope,
+        filter: &TestFilter,
         updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
         edited_crates: Vec<String>,
         changed_tests: Vec<(String, String, String)>,
@@ -1210,9 +1456,11 @@ impl ResidentWorker {
                     || rel.components().any(|c| c.as_os_str() == "bin");
                 if is_bin_file {
                     return self.full_cargo_test(
+                        scope,
                         "test-only edit in bin target of mixed lib+bin crate".into(),
                         &[],
                         true,
+                        false,
                         total_t0,
                         gate_ms,
                     );
@@ -1222,9 +1470,15 @@ impl ResidentWorker {
 
         let run_t0 = Instant::now();
         let mut by_crate: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut changed_cg_quals = std::collections::BTreeSet::new();
+        let mut changed_cg_quals = BTreeSet::new();
         let mut changed_names = Vec::new();
         for (cname, libtest_path, cg_qual) in &changed_tests {
+            if scope.package.as_ref().is_some_and(|pkg| pkg != cname) {
+                continue;
+            }
+            if !filter.matches(libtest_path) {
+                continue;
+            }
             by_crate
                 .entry(cname.clone())
                 .or_default()
@@ -1273,9 +1527,11 @@ impl ResidentWorker {
             // (e.g., `#[path = ...]` module layout mismatch).
             if ok && run.len() < libtest_paths.len() {
                 return self.full_cargo_test(
+                    scope,
                     "test-only filter matched fewer tests than edited".into(),
                     &[],
                     true,
+                    false,
                     total_t0,
                     gate_ms,
                 );
@@ -1301,11 +1557,17 @@ impl ResidentWorker {
             .callgraph
             .tests
             .iter()
-            .filter(|t| !changed_cg_quals.contains(&t.qualified))
+            .filter(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+                    && !changed_cg_quals.contains(&t.qualified)
+            })
             .map(|t| t.qualified.clone())
             .collect();
 
-        if all_ok || !tests_failed.is_empty() {
+        let absorbed = if all_ok || !tests_failed.is_empty() {
             for (p, _, fp) in updated_fps {
                 if let Some(st) = read_stamp(&p) {
                     self.stamps.insert(p.clone(), st);
@@ -1313,9 +1575,17 @@ impl ResidentWorker {
                 self.state.fingerprints.insert(p, fp);
             }
             self.edits_handled += 1;
-        }
-        self.test_session
-            .record_hot_patch_test(all_ok, &tests_passed, &tests_failed);
+            self.affected_crates(&edited_crates)
+        } else {
+            BTreeSet::new()
+        };
+        self.test_session.record_hot_patch_test(
+            scope,
+            all_ok,
+            &tests_passed,
+            &tests_failed,
+            &absorbed,
+        );
 
         Ok(TestReport {
             mode: "daemon-test-only".into(),
@@ -1340,18 +1610,21 @@ impl ResidentWorker {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn full_cargo_test(
         &mut self,
+        scope: &TestScope,
         reason: String,
         scoped_crates: &[String],
         refresh_state: bool,
+        was_fallback: bool,
         total_t0: Instant,
         gate_ms: f64,
     ) -> Result<TestReport, String> {
         let rustc_t0 = Instant::now();
         let mut cmd = Command::new("cargo");
         cmd.arg("test");
-        if let Some(pkg) = &self.active_test_package {
+        if let Some(pkg) = &scope.package {
             cmd.args(["-p", pkg]);
             if self
                 .state
@@ -1380,6 +1653,10 @@ impl ResidentWorker {
         for flag in crate::check::cargo_lock_offline_flags(&self.root) {
             cmd.arg(flag);
         }
+        if !scope.test_args.is_empty() {
+            cmd.arg("--");
+            cmd.args(&scope.test_args);
+        }
         let out = cmd
             .current_dir(&self.root)
             .output()
@@ -1401,11 +1678,19 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
-        if ok && refresh_state {
-            self.refresh_full()?;
-        }
+        let affected = if ok && refresh_state {
+            let changed = self.refresh_full()?;
+            if was_fallback && changed.is_empty() {
+                self.state.crates.keys().cloned().collect()
+            } else {
+                self.affected_crates(&changed)
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let is_full_for_scope = scope.package.is_some() || scoped_crates.is_empty();
         self.test_session
-            .record_full_test(ok, scoped_crates, &tests_failed);
+            .record_full_test(scope, ok, is_full_for_scope, &tests_failed, &affected);
         Ok(TestReport {
             mode: if scoped_crates.is_empty() {
                 "fallback-full-test".into()
@@ -1480,6 +1765,23 @@ impl ResidentWorker {
     }
 }
 
+fn diff_changed_crates(old: &WorkspaceState, new: &WorkspaceState) -> Vec<String> {
+    let mut changed = BTreeSet::new();
+    for (path, new_fp) in &new.fingerprints {
+        if old.fingerprints.get(path) != Some(new_fp)
+            && let Some(cname) = new.file_to_crate.get(path)
+        {
+            changed.insert(cname.clone());
+        }
+    }
+    for (path, cname) in &old.file_to_crate {
+        if !new.file_to_crate.contains_key(path) {
+            changed.insert(cname.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
 fn collect_stamps(state: &WorkspaceState) -> BTreeMap<PathBuf, FileStamp> {
     let mut map = BTreeMap::new();
     for p in state.file_to_crate.keys() {
@@ -1529,14 +1831,18 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                 Ok(r) => DaemonResponse::Check(r),
                 Err(e) => DaemonResponse::Error(e),
             },
-            DaemonRequest::Test => match worker.handle_test(None) {
-                Ok(r) => DaemonResponse::Test(r),
-                Err(e) => DaemonResponse::Error(e),
-            },
-            DaemonRequest::TestScoped { package } => match worker.handle_test(Some(&package)) {
-                Ok(r) => DaemonResponse::Test(r),
-                Err(e) => DaemonResponse::Error(e),
-            },
+            DaemonRequest::Test { test_args } => {
+                match worker.handle_test(TestScope::new(None, test_args)) {
+                    Ok(r) => DaemonResponse::Test(r),
+                    Err(e) => DaemonResponse::Error(e),
+                }
+            }
+            DaemonRequest::TestScoped { package, test_args } => {
+                match worker.handle_test(TestScope::new(Some(package), test_args)) {
+                    Ok(r) => DaemonResponse::Test(r),
+                    Err(e) => DaemonResponse::Error(e),
+                }
+            }
             DaemonRequest::Status => DaemonResponse::Status(worker.status()),
             DaemonRequest::Shutdown => {
                 should_shutdown = true;
@@ -1582,7 +1888,6 @@ impl TestDaemonHarness {
             driver: None,
             edits_handled: 0,
             test_session: TestSession::default(),
-            active_test_package: None,
         }))
     }
 
@@ -1591,6 +1896,276 @@ impl TestDaemonHarness {
     }
 
     pub(crate) fn test(&mut self) -> Result<TestReport, String> {
-        self.0.handle_test(None)
+        self.0.handle_test(TestScope::workspace())
+    }
+
+    pub(crate) fn test_scoped(
+        &mut self,
+        package: Option<&str>,
+        test_args: &[&str],
+    ) -> Result<TestReport, String> {
+        self.0.handle_test(TestScope::new(
+            package.map(str::to_string),
+            test_args.iter().map(|s| (*s).to_string()).collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(pkg: Option<&str>, args: &[&str]) -> TestScope {
+        TestScope::new(
+            pkg.map(str::to_string),
+            args.iter().map(|s| (*s).to_string()).collect(),
+        )
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// TLA+ Hazard (a): Per-crate baseline (`-p A` verifies `A` independently of `B`).
+    #[test]
+    fn per_crate_baseline_verifies_a_independently_of_b() {
+        let mut session = TestSession::default();
+        let scope_a = scope(Some("A"), &[]);
+        let scope_b = scope(Some("B"), &[]);
+        let scope_ws = scope(None, &[]);
+
+        session.record_full_test(&scope_a, true, true, &[], &set(&[]));
+
+        assert_eq!(session.state_for(&scope_a), TestBaselineState::Verified);
+        assert_eq!(
+            session.no_change_action(&scope_a),
+            NoChangeTestAction::ReuseGreen
+        );
+        assert!(session.can_hot_patch(&scope_a));
+
+        // B and workspace remain Unverified (no false-green).
+        assert_eq!(session.state_for(&scope_b), TestBaselineState::Unverified);
+        assert!(matches!(
+            session.no_change_action(&scope_b),
+            NoChangeTestAction::FullScope(_)
+        ));
+        assert_eq!(session.state_for(&scope_ws), TestBaselineState::Unverified);
+        assert!(matches!(
+            session.no_change_action(&scope_ws),
+            NoChangeTestAction::FullScope(_)
+        ));
+    }
+
+    /// TLA+ Hazard (b): Cross-filter isolation (`(A, --skip slow)` pass does not verify `(A, [])`
+    /// and demotes `(A, [])` when `A` was edited).
+    #[test]
+    fn cross_filter_isolation_does_not_verify_and_demotes_on_edit() {
+        let mut session = TestSession::default();
+        let a_all = scope(Some("A"), &[]);
+        let a_fast = scope(Some("A"), &["--skip", "slow"]);
+
+        // Passing (A, --skip slow) does NOT verify (A, []).
+        session.record_full_test(&a_fast, true, true, &[], &set(&[]));
+        assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
+        assert_eq!(session.state_for(&a_all), TestBaselineState::Unverified);
+
+        // Now verify (A, []) as well.
+        session.record_full_test(&a_all, true, true, &[], &set(&[]));
+        assert_eq!(session.state_for(&a_all), TestBaselineState::Verified);
+
+        // Edit A and pass (A, --skip slow), absorbing A -> (A, []) MUST be demoted to Unverified!
+        session.record_full_test(&a_fast, true, true, &[], &set(&["A"]));
+        assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
+        assert_eq!(session.state_for(&a_all), TestBaselineState::Unverified);
+        assert!(matches!(
+            session.no_change_action(&a_all),
+            NoChangeTestAction::FullScope(_)
+        ));
+    }
+
+    /// TLA+ Hazard (c): Transitive rdep demotion (`A -> B`: verifying `B`, then editing `A`
+    /// and running `check` or `test -p A`, demotes `B` to `Unverified`).
+    #[test]
+    fn transitive_rdep_demotion_demotes_b_when_a_is_absorbed() {
+        let mut session = TestSession::default();
+        let scope_a = scope(Some("A"), &[]);
+        let scope_b = scope(Some("B"), &[]);
+        let scope_c = scope(Some("C"), &[]); // independent crate
+        let scope_ws = scope(None, &[]);
+
+        for s in [&scope_a, &scope_b, &scope_c, &scope_ws] {
+            session.record_full_test(s, true, true, &[], &set(&[]));
+            assert_eq!(session.state_for(s), TestBaselineState::Verified);
+        }
+
+        // Case 1: `carnage test -p A` absorbs A (affected = {A, B}).
+        session.record_full_test(&scope_a, true, true, &[], &set(&["A", "B"]));
+        assert_eq!(session.state_for(&scope_a), TestBaselineState::Verified);
+        assert_eq!(session.state_for(&scope_b), TestBaselineState::Unverified);
+        assert_eq!(session.state_for(&scope_ws), TestBaselineState::Unverified);
+        assert_eq!(session.state_for(&scope_c), TestBaselineState::Verified);
+
+        // Re-verify B and workspace, then run `carnage check` absorbing A (affected = {A, B}).
+        session.record_full_test(&scope_b, true, true, &[], &set(&[]));
+        session.record_full_test(&scope_ws, true, true, &[], &set(&[]));
+        session.demote_affected(&set(&["A", "B"]), None);
+        assert_eq!(session.state_for(&scope_a), TestBaselineState::Unverified);
+        assert_eq!(session.state_for(&scope_b), TestBaselineState::Unverified);
+        assert_eq!(session.state_for(&scope_ws), TestBaselineState::Unverified);
+        assert_eq!(session.state_for(&scope_c), TestBaselineState::Verified);
+    }
+
+    /// TLA+ Hazard (d): Cross-filter failure preservation (`(A, [])` failure is not cleared
+    /// by `(A, --skip slow)` pass).
+    #[test]
+    fn cross_filter_failure_preservation() {
+        let mut session = TestSession::default();
+        let a_all = scope(Some("A"), &[]);
+        let a_fast = scope(Some("A"), &["--skip", "slow"]);
+
+        // (A, []) fails on slow_test.
+        session.record_full_test(&a_all, false, true, &["A::tests::slow_test".into()], &set(&[]));
+        assert_eq!(session.state_for(&a_all), TestBaselineState::Failed);
+        assert!(session.failed_tests_for(&a_all).contains("A::tests::slow_test"));
+
+        // (A, --skip slow) passes (even absorbing edits to A) -> (A, []) MUST stay Failed!
+        session.record_full_test(&a_fast, true, true, &[], &set(&["A"]));
+        assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
+        assert_eq!(session.state_for(&a_all), TestBaselineState::Failed);
+        assert!(session.failed_tests_for(&a_all).contains("A::tests::slow_test"));
+        assert!(matches!(
+            session.no_change_action(&a_all),
+            NoChangeTestAction::FullScope(_)
+        ));
+    }
+
+    #[test]
+    fn test_filter_parses_skip_positional_exact_and_force_full() {
+        let args: Vec<String> = ["--skip", "gpu::", "--skip=bench::", "frame::"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let f = TestFilter::parse(&args);
+        assert!(!f.force_full);
+        assert!(f.matches("frame::tests::step_ok"));
+        assert!(!f.matches("gpu::frame::render"));
+        assert!(!f.matches("bench::frame::perf"));
+        assert!(!f.matches("look::tests::retone"));
+
+        let exact_args: Vec<String> = ["--exact", "tests::t_one"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let ef = TestFilter::parse(&exact_args);
+        assert!(ef.matches("tests::t_one"));
+        assert!(!ef.matches("tests::t_one_extra"));
+
+        let ignored_args: Vec<String> = ["--ignored"].iter().map(|s| (*s).to_string()).collect();
+        assert!(TestFilter::parse(&ignored_args).force_full);
+    }
+
+    #[test]
+    fn daemon_request_test_deserializes_with_default_test_args() {
+        let req: DaemonRequest = serde_json::from_str(r#"{"Test":{}}"#).unwrap();
+        assert!(matches!(req, DaemonRequest::Test { test_args } if test_args.is_empty()));
+
+        let scoped: DaemonRequest =
+            serde_json::from_str(r#"{"TestScoped":{"package":"spacetime"}}"#).unwrap();
+        assert!(
+            matches!(scoped, DaemonRequest::TestScoped { package, test_args } if package == "spacetime" && test_args.is_empty())
+        );
+
+        let with_args: DaemonRequest = serde_json::from_str(
+            r#"{"TestScoped":{"package":"spacetime","test_args":["--skip","gpu::"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(with_args, DaemonRequest::TestScoped { package, test_args } if package == "spacetime" && test_args == vec!["--skip", "gpu::"])
+        );
+    }
+
+    #[test]
+    fn e2e_per_scope_test_args_forwarding_and_demotion() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_e2e_per_scope_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("crate_a/src")).unwrap();
+        fs::create_dir_all(ws.join("crate_b/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crate_a\", \"crate_b\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crate_a/Cargo.toml"),
+            "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crate_b/Cargo.toml"),
+            "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n",
+        )
+        .unwrap();
+
+        let a_lib = ws.join("crate_a/src/lib.rs");
+        let a_src = r#"pub fn val() -> i64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fast_ok() { assert_eq!(val(), 1); }
+    #[test]
+    fn slow_ok() { assert_eq!(val(), 1); }
+}
+"#;
+        fs::write(&a_lib, a_src).unwrap();
+        fs::write(
+            ws.join("crate_b/src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn b_uses_a() { assert_eq!(crate_a::val(), 1); }\n}\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+        // 1. `-p crate_a -- --skip slow_` runs only `fast_ok` and verifies that scope.
+        let r1 = daemon
+            .test_scoped(Some("crate_a"), &["--skip", "slow_"])
+            .unwrap();
+        assert!(r1.ok, "r1 failed: {}", r1.stderr);
+        assert_eq!(r1.tests_run, vec!["tests::fast_ok"]);
+
+        // 2. Repeating the same scope with no edits returns ReuseGreen (`daemon-no-change`).
+        let r2 = daemon
+            .test_scoped(Some("crate_a"), &["--skip", "slow_"])
+            .unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.mode, "daemon-no-change");
+
+        // 3. Running `-p crate_a` (unfiltered) does NOT reuse green — runs both tests.
+        let r3 = daemon.test_scoped(Some("crate_a"), &[]).unwrap();
+        assert!(r3.ok, "r3 failed: {}", r3.stderr);
+        assert_eq!(r3.mode, "fallback-full-test");
+        assert_eq!(r3.tests_run.len(), 2);
+
+        // 4. Verify `crate_b`, then edit `crate_a` and run `check` -> `crate_b` is demoted.
+        let rb = daemon.test_scoped(Some("crate_b"), &[]).unwrap();
+        assert!(rb.ok, "rb failed: {}", rb.stderr);
+        assert_eq!(
+            daemon.test_scoped(Some("crate_b"), &[]).unwrap().mode,
+            "daemon-no-change"
+        );
+
+        let a_edited = a_src.replace("pub fn val() -> i64 { 1 }", "pub fn val() -> i64 { 2 }");
+        fs::write(&a_lib, &a_edited).unwrap();
+        // `test -p crate_b` must NOT return ReuseGreen (sees unabsorbed edit in dep crate_a).
+        let rb_after = daemon.test_scoped(Some("crate_b"), &[]).unwrap();
+        assert!(!rb_after.ok, "crate_b must fail when crate_a::val() changed to 2");
+        assert_ne!(rb_after.mode, "daemon-no-change");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
