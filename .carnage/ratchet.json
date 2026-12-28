@@ -1,9 +1,0 @@
-{
-  "velocity_hotspots": 6,
-  "max_velocity_score": 10,
-  "sans_io_hotspots": 23,
-  "unsafe_blocks": 19,
-  "panic_sites": 11,
-  "dep_count": 79,
-  "proc_macro_deps": 3
-}

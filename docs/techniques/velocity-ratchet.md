@@ -3,7 +3,7 @@
 ## The Words
 - **Monolithic crate:** A single crate with dozens or hundreds of `.rs` files that forces serial parsing on every edit.
 - **`.rmeta` leak:** Putting hot logic inside generic, `#[inline]`, `const`, `async`, or `impl Trait` functions so edits spill into downstream crates.
-- **Ratchet:** A CI lockfile (`.carnage/ratchet.json`) that allows metrics to improve and blocks regressions.
+- **Ratchet:** A CI allowlist (`.carnage/ratchet.txt`, sorted 1 entry per line) that lets fixes delete lines without Git merge conflicts and blocks new hotspots.
 
 ## The Mental Model
 Fast build tools cannot outrun a tangled crate graph forever. Measure the exact bottlenecks, fix the top ones, and lock the gains in CI.
@@ -11,7 +11,7 @@ Fast build tools cannot outrun a tangled crate graph forever. Measure the exact 
 ## How `carnage` Does It
 - `carnage analyze` ranks monolithic crates, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, sans-IO violations, and missing fast linkers ([`lld`](https://lld.llvm.org/)/[`mold`](https://github.com/rui314/mold), `-C prefer-dynamic`).
 - `carnage init` scaffolds `.cargo/config.toml`, [`clippy.toml`](https://doc.rust-lang.org/clippy/configuration.html), and `CARNAGE.md`.
-- `carnage ratchet` tightens `.carnage/ratchet.json` automatically on improvement and fails CI on regressions.
+- `carnage ratchet` tightens `.carnage/ratchet.txt` automatically on improvement (or runs read-only with `--check`) and fails CI on any new hotspot.
 
 ### Literally How It Works (Code Example)
 
@@ -36,9 +36,11 @@ fn parse_input_inner(s: &str) -> Option<u64> {
 }
 ```
 
-**Locked in CI (`.carnage/ratchet.json`):**
-```json
-{ "velocity_hotspots": 4, "max_velocity_score": 156, "build_config_gaps": 0 }
+**Locked in CI (`.carnage/ratchet.txt`):**
+```text
+# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)
+sans_io crates/core/src/io.rs::std::fs
+velocity crates/core/src/parse.rs::parse_input
 ```
 
 ## Measured Impact

@@ -14,7 +14,7 @@ RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
 ```bash
 carnage check   -w <ws>          # fast concrete-body check (never touches target/ on hit)
 carnage test    -w <ws>          # hot-patched, scoped tests (auto-starts daemon)
-carnage ratchet -w <ws> [--init] # rank hotspots + lock/tighten .carnage/ratchet.json in CI
+carnage ratchet -w <ws> [--init] [--check] # rank hotspots + lock/tighten .carnage/ratchet.txt in CI
 ```
 
 ## Verify This Repo

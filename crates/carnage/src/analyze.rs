@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
@@ -63,6 +63,51 @@ pub struct AnalyzeReport {
     pub velocity_hotspots: Vec<VelocityHotspot>,
     pub sans_io_hotspots: Vec<SansIoHotspot>,
     pub build_config_gaps: Vec<BuildConfigGap>,
+    #[serde(skip)]
+    pub dep_names: BTreeSet<String>,
+    #[serde(skip)]
+    pub proc_macro_names: BTreeSet<String>,
+    #[serde(skip)]
+    pub unsafe_sites: BTreeSet<String>,
+    #[serde(skip)]
+    pub panic_locations: BTreeSet<String>,
+}
+
+impl AnalyzeReport {
+    pub fn ratchet_keys(&self) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for h in &self.velocity_hotspots {
+            let file = h.file.replace('\\', "/");
+            let sym = if h.blast_radius == "pub-fanout" {
+                "pub_fanout"
+            } else {
+                h.fn_name.as_str()
+            };
+            keys.insert(format!("velocity {file}::{sym}"));
+        }
+        for h in &self.sans_io_hotspots {
+            let file = h.file.replace('\\', "/");
+            keys.insert(format!("sans_io {file}::{}", h.pattern));
+        }
+        for g in &self.build_config_gaps {
+            keys.insert(format!("build_config {}::{}", g.build_system, g.check));
+        }
+        for dep in &self.dep_names {
+            keys.insert(format!("dep {dep}"));
+        }
+        for pm in &self.proc_macro_names {
+            keys.insert(format!("proc_macro {pm}"));
+        }
+        for loc in &self.unsafe_sites {
+            let loc = loc.replace('\\', "/");
+            keys.insert(format!("unsafe {loc}"));
+        }
+        for loc in &self.panic_locations {
+            let loc = loc.replace('\\', "/");
+            keys.insert(format!("panic {loc}"));
+        }
+        keys
+    }
 }
 
 pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
@@ -245,15 +290,35 @@ struct AstAuditVisitor<'a> {
     rel_file: &'a str,
     rdeps: usize,
     skip_sans_io: bool,
+    current_fn: Option<String>,
     isolated_fns: usize,
     unsafe_blocks: usize,
     panic_sites: usize,
+    unsafe_sites: BTreeSet<String>,
+    panic_locations: BTreeSet<String>,
     velocity_hotspots: Vec<VelocityHotspot>,
     /// pattern -> (count, first_start_line, first_end_line, suggestion)
     io_hits: BTreeMap<&'static str, (usize, usize, usize, &'static str)>,
 }
 
 impl<'a> AstAuditVisitor<'a> {
+    fn location_key(&self) -> String {
+        match &self.current_fn {
+            Some(name) => format!("{}::{name}", self.rel_file),
+            None => self.rel_file.to_string(),
+        }
+    }
+
+    fn record_unsafe(&mut self) {
+        self.unsafe_blocks += 1;
+        self.unsafe_sites.insert(self.location_key());
+    }
+
+    fn record_panic(&mut self) {
+        self.panic_sites += 1;
+        self.panic_locations.insert(self.location_key());
+    }
+
     fn record_io(&mut self, pat: &'static str, suggestion: &'static str, span: proc_macro2::Span) {
         if self.skip_sans_io {
             return;
@@ -278,7 +343,7 @@ impl<'a> AstAuditVisitor<'a> {
             return;
         }
         if sig.unsafety.is_some() {
-            self.unsafe_blocks += 1;
+            self.record_unsafe();
         }
         match check_sig_and_body_eligibility(vis, attrs, sig, block) {
             Ok(()) => self.isolated_fns += 1,
@@ -326,8 +391,10 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if is_test_attr(&node.attrs) {
             return;
         }
+        let prev_fn = self.current_fn.replace(node.sig.ident.to_string());
         self.inspect_fn(&node.vis, &node.attrs, &node.sig, &node.block, node.span());
         syn::visit::visit_block(self, &node.block);
+        self.current_fn = prev_fn;
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -335,7 +402,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
             return;
         }
         if node.unsafety.is_some() {
-            self.unsafe_blocks += 1;
+            self.record_unsafe();
         }
         let is_inherent = node.trait_.is_none();
         for item in &node.items {
@@ -343,6 +410,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                 if is_test_attr(&method.attrs) {
                     continue;
                 }
+                let prev_fn = self.current_fn.replace(method.sig.ident.to_string());
                 if is_inherent {
                     self.inspect_fn(
                         &method.vis,
@@ -352,9 +420,10 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                         method.span(),
                     );
                 } else if method.sig.unsafety.is_some() {
-                    self.unsafe_blocks += 1;
+                    self.record_unsafe();
                 }
                 syn::visit::visit_block(self, &method.block);
+                self.current_fn = prev_fn;
             }
         }
     }
@@ -388,7 +457,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
 
     fn visit_expr(&mut self, node: &'ast Expr) {
         if matches!(node, Expr::Unsafe(_)) {
-            self.unsafe_blocks += 1;
+            self.record_unsafe();
         }
         syn::visit::visit_expr(self, node);
     }
@@ -396,7 +465,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         let m = node.method.to_string();
         if m == "unwrap" || m == "expect" {
-            self.panic_sites += 1;
+            self.record_panic();
         }
         syn::visit::visit_expr_method_call(self, node);
     }
@@ -405,7 +474,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if let Some(ident) = node.mac.path.segments.last().map(|s| s.ident.to_string())
             && matches!(ident.as_str(), "panic" | "todo" | "unimplemented")
         {
-            self.panic_sites += 1;
+            self.record_panic();
         }
         syn::visit::visit_expr_macro(self, node);
     }
@@ -457,7 +526,20 @@ fn check_pub_fanout_hotspot(
     })
 }
 
-fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
+struct DependencyAudit {
+    dep_count: usize,
+    proc_macro_deps: usize,
+    dep_names: BTreeSet<String>,
+    proc_macro_names: BTreeSet<String>,
+}
+
+fn query_dependencies(workspace: &Path) -> DependencyAudit {
+    let empty = DependencyAudit {
+        dep_count: 0,
+        proc_macro_deps: 0,
+        dep_names: BTreeSet::new(),
+        proc_macro_names: BTreeSet::new(),
+    };
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1"])
         .current_dir(workspace);
@@ -465,13 +547,13 @@ fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
         cmd.args(["--locked", "--offline"]);
     }
     let Ok(out) = cmd.output() else {
-        return (0, 0);
+        return empty;
     };
     if !out.status.success() {
-        return (0, 0);
+        return empty;
     }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return (0, 0);
+        return empty;
     };
     let member_ids: BTreeSet<String> = val
         .get("workspace_members")
@@ -485,6 +567,8 @@ fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
 
     let mut dep_count = 0usize;
     let mut proc_macro_deps = 0usize;
+    let mut dep_names = BTreeSet::new();
+    let mut proc_macro_names = BTreeSet::new();
     if let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) {
         for pkg in pkgs {
             let Some(id) = pkg.get("id").and_then(|v| v.as_str()) else {
@@ -494,6 +578,10 @@ fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
                 continue;
             }
             dep_count += 1;
+            let name = pkg.get("name").and_then(|v| v.as_str());
+            if let Some(n) = name {
+                dep_names.insert(n.to_string());
+            }
             let is_proc_macro = pkg
                 .get("targets")
                 .and_then(|v| v.as_array())
@@ -506,18 +594,29 @@ fn query_dependency_counts(workspace: &Path) -> (usize, usize) {
                 });
             if is_proc_macro {
                 proc_macro_deps += 1;
+                if let Some(n) = name {
+                    proc_macro_names.insert(n.to_string());
+                }
             }
         }
     }
-    (dep_count, proc_macro_deps)
+    DependencyAudit {
+        dep_count,
+        proc_macro_deps,
+        dep_names,
+        proc_macro_names,
+    }
 }
 
 pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let state = WorkspaceState::discover(workspace)?;
-    let (dep_count, proc_macro_deps) = query_dependency_counts(workspace);
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let dep_audit = query_dependencies(workspace);
     let mut isolated_fns = 0usize;
     let mut unsafe_blocks = 0usize;
     let mut panic_sites = 0usize;
+    let mut unsafe_sites = BTreeSet::new();
+    let mut panic_locations = BTreeSet::new();
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
 
@@ -527,14 +626,21 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         let crate_root_rel = info
             .rs_files
             .first()
-            .map(|p| p.strip_prefix(workspace).unwrap_or(p).display().to_string())
+            .map(|p| {
+                p.strip_prefix(&ws_canon)
+                    .or_else(|_| p.strip_prefix(workspace))
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            })
             .unwrap_or_else(|| format!("{crate_name}/src/lib.rs"));
         for file_path in &info.rs_files {
             let Ok(src) = fs::read_to_string(file_path) else {
                 continue;
             };
             let rel = file_path
-                .strip_prefix(workspace)
+                .strip_prefix(&ws_canon)
+                .or_else(|_| file_path.strip_prefix(workspace))
                 .unwrap_or(file_path)
                 .display()
                 .to_string();
@@ -557,9 +663,12 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 rel_file: &rel,
                 rdeps,
                 skip_sans_io,
+                current_fn: None,
                 isolated_fns: 0,
                 unsafe_blocks: 0,
                 panic_sites: 0,
+                unsafe_sites: BTreeSet::new(),
+                panic_locations: BTreeSet::new(),
                 velocity_hotspots: Vec::new(),
                 io_hits: BTreeMap::new(),
             };
@@ -575,6 +684,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             isolated_fns += visitor.isolated_fns;
             unsafe_blocks += visitor.unsafe_blocks;
             panic_sites += visitor.panic_sites;
+            unsafe_sites.extend(visitor.unsafe_sites);
+            panic_locations.extend(visitor.panic_locations);
             velocity_hotspots.extend(visitor.velocity_hotspots);
             for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
                 sans_io_hotspots.push(SansIoHotspot {
@@ -613,165 +724,90 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     Ok(AnalyzeReport {
         workspace_crates: state.crates.len(),
         isolated_fns,
-        dep_count,
-        proc_macro_deps,
+        dep_count: dep_audit.dep_count,
+        proc_macro_deps: dep_audit.proc_macro_deps,
         unsafe_blocks,
         panic_sites,
         velocity_hotspots,
         sans_io_hotspots,
         build_config_gaps,
+        dep_names: dep_audit.dep_names,
+        proc_macro_names: dep_audit.proc_macro_names,
+        unsafe_sites,
+        panic_locations,
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RatchetBaseline {
-    pub velocity_hotspots: usize,
-    pub max_velocity_score: usize,
-    pub sans_io_hotspots: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsafe_blocks: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub panic_sites: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dep_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proc_macro_deps: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_config_gaps: Option<usize>,
-}
+pub const RATCHET_HEADER: &str =
+    "# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)\n";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RatchetResult {
     pub ok: bool,
     pub tightened: bool,
-    pub baseline: RatchetBaseline,
-    pub current: RatchetBaseline,
+    pub baseline_count: usize,
+    pub current_count: usize,
     pub regressions: Vec<String>,
+    pub fixed: Vec<String>,
 }
 
-impl RatchetBaseline {
-    pub fn from_report(r: &AnalyzeReport) -> Self {
-        Self {
-            velocity_hotspots: r.velocity_hotspots.len(),
-            max_velocity_score: r
-                .velocity_hotspots
-                .iter()
-                .map(|h| h.score)
-                .max()
-                .unwrap_or(0),
-            sans_io_hotspots: r.sans_io_hotspots.len(),
-            unsafe_blocks: Some(r.unsafe_blocks),
-            panic_sites: Some(r.panic_sites),
-            dep_count: Some(r.dep_count),
-            proc_macro_deps: Some(r.proc_macro_deps),
-            build_config_gaps: Some(r.build_config_gaps.len()),
-        }
+pub fn format_ratchet_txt(keys: &BTreeSet<String>) -> String {
+    let mut out = String::from(RATCHET_HEADER);
+    for k in keys {
+        out.push_str(k);
+        out.push('\n');
     }
+    out
 }
 
-fn check_opt_metric(
-    name: &str,
-    base: Option<usize>,
-    curr: Option<usize>,
-    regressions: &mut Vec<String>,
-    improved: &mut bool,
-) {
-    if let (Some(b), Some(c)) = (base, curr) {
-        if c > b {
-            regressions.push(format!("{name} regressed: {b} -> {c}"));
-        } else if c < b {
-            *improved = true;
-        }
-    }
+pub fn parse_ratchet_txt(raw: &str) -> BTreeSet<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
-pub fn evaluate_ratchet(baseline: &RatchetBaseline, current: &RatchetBaseline) -> RatchetResult {
-    let mut regressions = Vec::new();
-    let mut improved = false;
-
-    if current.velocity_hotspots > baseline.velocity_hotspots {
-        regressions.push(format!(
-            "velocity_hotspots regressed: {} -> {}",
-            baseline.velocity_hotspots, current.velocity_hotspots
-        ));
-    } else if current.velocity_hotspots < baseline.velocity_hotspots {
-        improved = true;
-    }
-
-    if current.max_velocity_score > baseline.max_velocity_score {
-        regressions.push(format!(
-            "max_velocity_score regressed: {} -> {}",
-            baseline.max_velocity_score, current.max_velocity_score
-        ));
-    } else if current.max_velocity_score < baseline.max_velocity_score {
-        improved = true;
-    }
-
-    if current.sans_io_hotspots > baseline.sans_io_hotspots {
-        regressions.push(format!(
-            "sans_io_hotspots regressed: {} -> {}",
-            baseline.sans_io_hotspots, current.sans_io_hotspots
-        ));
-    } else if current.sans_io_hotspots < baseline.sans_io_hotspots {
-        improved = true;
-    }
-
-    check_opt_metric(
-        "unsafe_blocks",
-        baseline.unsafe_blocks,
-        current.unsafe_blocks,
-        &mut regressions,
-        &mut improved,
-    );
-    check_opt_metric(
-        "panic_sites",
-        baseline.panic_sites,
-        current.panic_sites,
-        &mut regressions,
-        &mut improved,
-    );
-    check_opt_metric(
-        "dep_count",
-        baseline.dep_count,
-        current.dep_count,
-        &mut regressions,
-        &mut improved,
-    );
-    check_opt_metric(
-        "proc_macro_deps",
-        baseline.proc_macro_deps,
-        current.proc_macro_deps,
-        &mut regressions,
-        &mut improved,
-    );
-    check_opt_metric(
-        "build_config_gaps",
-        baseline.build_config_gaps,
-        current.build_config_gaps,
-        &mut regressions,
-        &mut improved,
-    );
-
+pub fn evaluate_ratchet(
+    allowed: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+) -> RatchetResult {
+    let regressions: Vec<String> = current.difference(allowed).cloned().collect();
+    let fixed: Vec<String> = allowed.difference(current).cloned().collect();
     let ok = regressions.is_empty();
-    let tightened = ok && improved;
+    let tightened = ok && !fixed.is_empty();
     RatchetResult {
         ok,
         tightened,
-        baseline: baseline.clone(),
-        current: current.clone(),
+        baseline_count: allowed.len(),
+        current_count: current.len(),
         regressions,
+        fixed,
     }
 }
 
-pub fn run_ratchet(workspace: &Path, update: bool) -> Result<RatchetResult, String> {
+pub fn run_ratchet(
+    workspace: &Path,
+    update: bool,
+    check_only: bool,
+) -> Result<RatchetResult, String> {
     let report = run_analyze(workspace)?;
-    let current = RatchetBaseline::from_report(&report);
-    let path = workspace.join(".carnage").join("ratchet.json");
-    let read_only = std::env::var_os("CI").is_some()
+    let current = report.ratchet_keys();
+    let path = workspace.join(".carnage").join("ratchet.txt");
+    let legacy_path = workspace.join(".carnage").join("ratchet.json");
+    let read_only = check_only
+        || std::env::var_os("CI").is_some()
         || std::env::var_os("CARNAGE_RATCHET_READONLY").is_some();
 
-    if update || !path.exists() {
+    if (update && !check_only) || !path.exists() {
         if read_only && !path.exists() {
+            if legacy_path.exists() {
+                return Err(format!(
+                    "ratchet baseline missing in read-only mode: {} (found legacy {}; run `carnage ratchet --init` to migrate)",
+                    path.display(),
+                    legacy_path.display()
+                ));
+            }
             return Err(format!(
                 "ratchet baseline missing in read-only mode: {}",
                 path.display()
@@ -780,24 +816,24 @@ pub fn run_ratchet(workspace: &Path, update: bool) -> Result<RatchetResult, Stri
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create .carnage: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
-        fs::write(&path, format!("{json}\n")).map_err(|e| format!("write ratchet: {e}"))?;
+        fs::write(&path, format_ratchet_txt(&current))
+            .map_err(|e| format!("write ratchet: {e}"))?;
         return Ok(RatchetResult {
             ok: true,
             tightened: false,
-            baseline: current.clone(),
-            current,
+            baseline_count: current.len(),
+            current_count: current.len(),
             regressions: Vec::new(),
+            fixed: Vec::new(),
         });
     }
 
     let raw = fs::read_to_string(&path).map_err(|e| format!("read ratchet: {e}"))?;
-    let baseline: RatchetBaseline =
-        serde_json::from_str(&raw).map_err(|e| format!("parse ratchet: {e}"))?;
-    let res = evaluate_ratchet(&baseline, &current);
+    let allowed = parse_ratchet_txt(&raw);
+    let res = evaluate_ratchet(&allowed, &current);
     if res.tightened && !read_only {
-        let json = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())?;
-        fs::write(&path, format!("{json}\n")).map_err(|e| format!("tighten ratchet: {e}"))?;
+        fs::write(&path, format_ratchet_txt(&current))
+            .map_err(|e| format!("tighten ratchet: {e}"))?;
     }
     Ok(res)
 }
@@ -846,9 +882,12 @@ mod tests {
             rel_file: "src/lib.rs",
             rdeps: 2,
             skip_sans_io: false,
+            current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
             panic_sites: 0,
+            unsafe_sites: BTreeSet::new(),
+            panic_locations: BTreeSet::new(),
             velocity_hotspots: Vec::new(),
             io_hits: BTreeMap::new(),
         };
@@ -858,49 +897,266 @@ mod tests {
         assert_eq!(visitor.io_hits.len(), 1, "must catch std::fs::File and ignore DOC string + cfg(test)");
         assert!(visitor.io_hits.contains_key("std::fs"));
         assert_eq!(visitor.unsafe_blocks, 1);
+        assert!(visitor.unsafe_sites.contains("src/lib.rs::read_cfg"));
         assert_eq!(visitor.panic_sites, 0, "cfg(test) unwrap must not be counted");
+        assert!(visitor.panic_locations.is_empty());
     }
 
     #[test]
-    fn ratchet_blocks_regressions_and_tightens_on_improvement() {
-        let base = RatchetBaseline {
-            velocity_hotspots: 5,
-            max_velocity_score: 40,
-            sans_io_hotspots: 3,
-            unsafe_blocks: Some(2),
-            panic_sites: Some(4),
-            dep_count: Some(10),
-            proc_macro_deps: Some(1),
-            build_config_gaps: Some(2),
+    fn ratchet_format_is_deterministic_sorted_and_line_number_free() {
+        let report = AnalyzeReport {
+            workspace_crates: 1,
+            isolated_fns: 0,
+            dep_count: 2,
+            proc_macro_deps: 1,
+            unsafe_blocks: 1,
+            panic_sites: 1,
+            velocity_hotspots: vec![
+                VelocityHotspot {
+                    crate_name: "demo".into(),
+                    file: "src/view/sre.rs".into(),
+                    start_line: 42,
+                    end_line: 99,
+                    fn_name: "emit_sre_popover".into(),
+                    blast_radius: "pub-interface".into(),
+                    reason: "generic".into(),
+                    rdeps: 2,
+                    body_lines: 20,
+                    score: 60,
+                    verify_cmd: String::new(),
+                    suggestion: String::new(),
+                },
+                VelocityHotspot {
+                    crate_name: "demo".into(),
+                    file: "src/lib.rs".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    fn_name: "<pub-fanout:40-items>".into(),
+                    blast_radius: "pub-fanout".into(),
+                    reason: "fat".into(),
+                    rdeps: 4,
+                    body_lines: 40,
+                    score: 160,
+                    verify_cmd: String::new(),
+                    suggestion: String::new(),
+                },
+            ],
+            sans_io_hotspots: vec![SansIoHotspot {
+                crate_name: "demo".into(),
+                file: "src/dcp.rs".into(),
+                start_line: 17,
+                end_line: 17,
+                pattern: "std::env".into(),
+                count: 3,
+                suggestion: String::new(),
+            }],
+            build_config_gaps: vec![BuildConfigGap {
+                build_system: "cargo".into(),
+                check: "fast_linker".into(),
+                file: ".cargo/config.toml".into(),
+                suggestion: String::new(),
+            }],
+            dep_names: BTreeSet::from(["syn".to_string(), "anyhow".to_string()]),
+            proc_macro_names: BTreeSet::from(["serde_derive".to_string()]),
+            unsafe_sites: BTreeSet::from(["src/ffi.rs::call_c".to_string()]),
+            panic_locations: BTreeSet::from(["src/parse.rs::parse_hdr".to_string()]),
         };
-        let same = evaluate_ratchet(&base, &base);
+
+        let keys = report.ratchet_keys();
+        let txt = format_ratchet_txt(&keys);
+        assert!(txt.ends_with('\n'));
+
+        let entries: Vec<&str> = txt
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let mut sorted = entries.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(entries, sorted, "entries must be strictly sorted and deduplicated");
+
+        for line in &entries {
+            assert!(
+                !line.contains(',')
+                    && !line.contains('[')
+                    && !line.contains(']')
+                    && !line.contains('{')
+                    && !line.contains('}')
+                    && !line.contains('<')
+                    && !line.contains('>'),
+                "line must have zero commas or brackets: {line}"
+            );
+            assert!(
+                !line.contains(":42") && !line.contains(":17") && !line.contains("40-items"),
+                "line must have zero line numbers or mutable counts: {line}"
+            );
+        }
+
+        assert!(entries.contains(&"velocity src/view/sre.rs::emit_sre_popover"));
+        assert!(entries.contains(&"velocity src/lib.rs::pub_fanout"));
+        assert!(entries.contains(&"sans_io src/dcp.rs::std::env"));
+        assert!(entries.contains(&"build_config cargo::fast_linker"));
+        assert!(entries.contains(&"dep anyhow"));
+        assert!(entries.contains(&"proc_macro serde_derive"));
+        assert!(entries.contains(&"unsafe src/ffi.rs::call_c"));
+        assert!(entries.contains(&"panic src/parse.rs::parse_hdr"));
+
+        assert_eq!(format_ratchet_txt(&parse_ratchet_txt(&txt)), txt);
+    }
+
+    #[test]
+    fn ratchet_catches_counter_swap_regression() {
+        let allowed = BTreeSet::from([
+            "sans_io src/b.rs::std::fs".to_string(),
+            "velocity src/a.rs::foo".to_string(),
+        ]);
+        let same = evaluate_ratchet(&allowed, &allowed);
         assert!(same.ok && !same.tightened);
+        assert_eq!(same.baseline_count, 2);
+        assert_eq!(same.current_count, 2);
 
-        let worse = RatchetBaseline {
-            velocity_hotspots: 6,
-            max_velocity_score: 40,
-            sans_io_hotspots: 4,
-            unsafe_blocks: Some(3),
-            panic_sites: Some(4),
-            dep_count: Some(11),
-            proc_macro_deps: Some(1),
-            build_config_gaps: Some(2),
-        };
-        let reg = evaluate_ratchet(&base, &worse);
-        assert!(!reg.ok && reg.regressions.len() == 4);
+        // Fix 1 old hotspot AND sneak in 1 new hotspot: total count stays 2,
+        // but the set-based ratchet MUST reject the new hotspot.
+        let swapped = BTreeSet::from([
+            "sans_io src/b.rs::std::fs".to_string(),
+            "velocity src/c.rs::bar".to_string(),
+        ]);
+        let reg = evaluate_ratchet(&allowed, &swapped);
+        assert!(!reg.ok, "counter-swap must fail ratchet");
+        assert!(!reg.tightened);
+        assert_eq!(reg.baseline_count, 2);
+        assert_eq!(reg.current_count, 2);
+        assert_eq!(reg.regressions, vec!["velocity src/c.rs::bar"]);
+        assert_eq!(reg.fixed, vec!["velocity src/a.rs::foo"]);
 
-        let better = RatchetBaseline {
-            velocity_hotspots: 4,
-            max_velocity_score: 30,
-            sans_io_hotspots: 3,
-            unsafe_blocks: Some(1),
-            panic_sites: Some(4),
-            dep_count: Some(10),
-            proc_macro_deps: Some(1),
-            build_config_gaps: Some(1),
-        };
-        let imp = evaluate_ratchet(&base, &better);
+        // Pure improvement tightens.
+        let better = BTreeSet::from(["sans_io src/b.rs::std::fs".to_string()]);
+        let imp = evaluate_ratchet(&allowed, &better);
         assert!(imp.ok && imp.tightened);
+        assert_eq!(imp.fixed, vec!["velocity src/a.rs::foo"]);
+    }
+
+    #[test]
+    fn ratchet_tightens_only_fixed_line_and_check_is_read_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_ratchet_tighten_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub fn hot_a<T: Copy>(x: T) -> T {\n    let a = x;\n    let b = a;\n    let c = b;\n    c\n}\n\n\
+             pub fn hot_b<T: Copy>(x: T) -> T {\n    let a = x;\n    let b = a;\n    let c = b;\n    c\n}\n",
+        )
+        .unwrap();
+
+        let init_res = run_ratchet(&tmp, true, false).unwrap();
+        assert!(init_res.ok && !init_res.tightened);
+        let ratchet_path = tmp.join(".carnage/ratchet.txt");
+        let before_txt = fs::read_to_string(&ratchet_path).unwrap();
+        assert!(before_txt.contains("velocity src/lib.rs::hot_a\n"));
+        assert!(before_txt.contains("velocity src/lib.rs::hot_b\n"));
+
+        // Fix hot_a by making it concrete; keep hot_b generic.
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub fn hot_a(x: usize) -> usize {\n    let a = x;\n    let b = a;\n    let c = b;\n    c\n}\n\n\
+             pub fn hot_b<T: Copy>(x: T) -> T {\n    let a = x;\n    let b = a;\n    let c = b;\n    c\n}\n",
+        )
+        .unwrap();
+
+        // --check mode must report fixed/tightened without modifying the file.
+        let check_res = run_ratchet(&tmp, false, true).unwrap();
+        assert!(check_res.ok && check_res.tightened);
+        assert_eq!(check_res.fixed, vec!["velocity src/lib.rs::hot_a"]);
+        assert_eq!(
+            fs::read_to_string(&ratchet_path).unwrap(),
+            before_txt,
+            "--check must not modify .carnage/ratchet.txt"
+        );
+
+        // Default mode tightens by deleting only the fixed line.
+        let tighten_res = run_ratchet(&tmp, false, false).unwrap();
+        assert!(tighten_res.ok && tighten_res.tightened);
+        let after_txt = fs::read_to_string(&ratchet_path).unwrap();
+        let expected_txt = before_txt.replace("velocity src/lib.rs::hot_a\n", "");
+        assert_eq!(after_txt, expected_txt);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ratchet_txt_three_way_git_merge_has_zero_conflicts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_ratchet_merge_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".carnage")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&tmp)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let base_keys = BTreeSet::from([
+            "build_config cargo::fast_linker".to_string(),
+            "dep anyhow".to_string(),
+            "panic src/parse.rs::hdr".to_string(),
+            "sans_io src/a.rs::std::fs".to_string(),
+            "unsafe src/ffi.rs::raw".to_string(),
+            "velocity src/z.rs::heavy".to_string(),
+        ]);
+        let ratchet_path = tmp.join(".carnage/ratchet.txt");
+        fs::write(&ratchet_path, format_ratchet_txt(&base_keys)).unwrap();
+
+        git(&["init", "-b", "main"]);
+        git(&["add", ".carnage/ratchet.txt"]);
+        git(&["commit", "-m", "base"]);
+
+        // Branch A fixes sans_io src/a.rs::std::fs
+        git(&["checkout", "-b", "fix-a"]);
+        let mut branch_a = base_keys.clone();
+        branch_a.remove("sans_io src/a.rs::std::fs");
+        fs::write(&ratchet_path, format_ratchet_txt(&branch_a)).unwrap();
+        git(&["commit", "-am", "fix sans_io"]);
+
+        // Branch B fixes velocity src/z.rs::heavy
+        git(&["checkout", "main"]);
+        git(&["checkout", "-b", "fix-b"]);
+        let mut branch_b = base_keys.clone();
+        branch_b.remove("velocity src/z.rs::heavy");
+        fs::write(&ratchet_path, format_ratchet_txt(&branch_b)).unwrap();
+        git(&["commit", "-am", "fix velocity"]);
+
+        // 3-way merge of fix-a into fix-b must succeed with zero conflicts.
+        git(&["merge", "--no-edit", "fix-a"]);
+        let merged = fs::read_to_string(&ratchet_path).unwrap();
+        assert!(!merged.contains("<<<<<<<"), "merge must have zero conflict markers");
+
+        let merged_keys = parse_ratchet_txt(&merged);
+        let mut expected = base_keys;
+        expected.remove("sans_io src/a.rs::std::fs");
+        expected.remove("velocity src/z.rs::heavy");
+        assert_eq!(merged_keys, expected);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

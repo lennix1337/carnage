@@ -2,7 +2,7 @@
 /fixtures/bench-ws/target
 /crates/carnage-driver/target
 /.carnage/*
-!/.carnage/ratchet.json
+!/.carnage/ratchet.txt
 /fixtures/bench-ws/.carnage
 *.profraw
 *.profdata
