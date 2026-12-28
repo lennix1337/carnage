@@ -46,6 +46,13 @@ impl<'ast> Visit<'ast> for CalleeCollector {
         syn::visit::visit_expr_method_call(self, node);
     }
 
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(seg) = node.path.segments.last() {
+            self.callees.insert(seg.ident.to_string());
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         collect_idents_from_tokens(node.tokens.clone(), &mut self.callees);
         syn::visit::visit_macro(self, node);
