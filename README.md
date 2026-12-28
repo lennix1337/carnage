@@ -13,7 +13,7 @@
 **Never recompile the world for a change the world cannot see:**
 - **Edit a function body or test:** Only that crate checks or rebuilds. Downstream crates stay cached.
 - **Edit a `pub` signature nobody imports:** Only that crate checks or rebuilds. Downstream crates stay cached.
-- **Edit a `pub` signature callers use:** Downstream callers rebuild normally, so broken code never slips through.
+- **Edit a `pub` signature callers use:** Only downstream crates that import that symbol rebuild. Unrelated dependents stay cached, and broken code never slips through.
 
 **How it works (1-minute reads):** 
 - [Primer: How Rust Compiles, Links, and Relocates](docs/techniques/how-rust-compiles-and-links.md)
