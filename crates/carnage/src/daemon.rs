@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -25,11 +27,19 @@ pub enum DaemonRequest {
     Test {
         #[serde(default)]
         test_args: Vec<String>,
+        #[serde(default)]
+        stream: bool,
+        #[serde(default)]
+        color: bool,
     },
     TestScoped {
         package: String,
         #[serde(default)]
         test_args: Vec<String>,
+        #[serde(default)]
+        stream: bool,
+        #[serde(default)]
+        color: bool,
     },
     Status,
     Shutdown,
@@ -99,6 +109,7 @@ pub fn current_binary_id() -> String {
 pub enum DaemonResponse {
     Check(CheckReport),
     Test(TestReport),
+    StreamChunk { is_stderr: bool, data: String },
     Status(DaemonStatus),
     Ack(String),
     Error(String),
@@ -110,6 +121,17 @@ pub fn socket_path(workspace_dir: &Path) -> PathBuf {
 }
 
 pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    send_request_streaming(workspace_dir, req, |_, _| {})
+}
+
+pub fn send_request_streaming<F>(
+    workspace_dir: &Path,
+    req: &DaemonRequest,
+    mut on_chunk: F,
+) -> Result<DaemonResponse, String>
+where
+    F: FnMut(bool, &str),
+{
     let sock = socket_path(workspace_dir);
     let mut stream =
         UnixStream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
@@ -122,10 +144,182 @@ pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonR
 
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("read resp: {e}"))?;
-    serde_json::from_str(&resp_line).map_err(|e| format!("decode resp: {e}"))
+    loop {
+        resp_line.clear();
+        let n = reader
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("read resp: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF from daemon before final response".into());
+        }
+        let resp: DaemonResponse =
+            serde_json::from_str(&resp_line).map_err(|e| format!("decode resp: {e}"))?;
+        match resp {
+            DaemonResponse::StreamChunk { is_stderr, data } => {
+                on_chunk(is_stderr, &data);
+            }
+            final_resp => return Ok(final_resp),
+        }
+    }
+}
+
+/// Format Cargo/libtest-like output for fast-path test modes (`daemon-hot-patch` and
+/// `daemon-no-change`). Returns `None` for Cargo-backed modes that stream their own output.
+pub fn format_fast_path_test_output(report: &TestReport, color: bool) -> Option<String> {
+    let ok_word = if color { "\x1b[32mok\x1b[0m" } else { "ok" };
+    let fail_word = if color {
+        "\x1b[31mFAILED\x1b[0m"
+    } else {
+        "FAILED"
+    };
+    match report.mode.as_str() {
+        "daemon-hot-patch" => {
+            let mut out = String::new();
+            for name in &report.tests_run {
+                let status = if report.tests_failed.iter().any(|f| f == name) {
+                    fail_word
+                } else {
+                    ok_word
+                };
+                let _ = writeln!(out, "test {name} ... {status}");
+            }
+            if !report.tests_run.is_empty() {
+                out.push('\n');
+            }
+            let result_word = if report.ok { ok_word } else { fail_word };
+            let secs = report.run_ms / 1000.0;
+            let _ = writeln!(
+                out,
+                "test result: {result_word}. {} passed; {} failed; 0 ignored; 0 measured; {} filtered out; finished in {secs:.2}s",
+                report.tests_passed.len(),
+                report.tests_failed.len(),
+                report.tests_skipped.len(),
+            );
+            Some(out)
+        }
+        "daemon-no-change" => {
+            let cached = report.tests_skipped.len();
+            Some(format!(
+                "test result: {ok_word}. 0 run ({cached} cached); 0 failed; 0 ignored; finished in 0.00s\n"
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamOptions<'a> {
+    sink: Option<&'a Mutex<UnixStream>>,
+    color: bool,
+}
+
+fn write_stream_chunk(sink: &Mutex<UnixStream>, is_stderr: bool, data: &str) {
+    if data.is_empty() {
+        return;
+    }
+    let chunk = DaemonResponse::StreamChunk {
+        is_stderr,
+        data: data.to_string(),
+    };
+    if let Ok(encoded) = serde_json::to_string(&chunk)
+        && let Ok(mut sock) = sink.lock()
+    {
+        let _ = writeln!(sock, "{encoded}");
+        let _ = sock.flush();
+    }
+}
+
+fn has_color_arg(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--color" || a.starts_with("--color="))
+}
+
+fn run_command_capturing(
+    cmd: &mut Command,
+    sink: Option<&Mutex<UnixStream>>,
+    context: &str,
+) -> Result<(ExitStatus, String, String), String> {
+    let Some(sink) = sink else {
+        let out = cmd.output().map_err(|e| format!("{context}: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        return Ok((out.status, stdout, stderr));
+    };
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{context}: {e}"))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{context}: missing piped stdout"))?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{context}: missing piped stderr"))?;
+
+    let (stdout, stderr) = std::thread::scope(|s| {
+        let t_out = s.spawn(move || {
+            let mut reader = BufReader::new(child_stdout);
+            let mut acc = String::new();
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        acc.push_str(&line);
+                        write_stream_chunk(sink, false, &line);
+                    }
+                }
+            }
+            acc
+        });
+
+        let t_err = s.spawn(move || {
+            let mut reader = BufReader::new(child_stderr);
+            let mut acc = String::new();
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        acc.push_str(&line);
+                        write_stream_chunk(sink, true, &line);
+                    }
+                }
+            }
+            acc
+        });
+
+        (
+            t_out.join().unwrap_or_default(),
+            t_err.join().unwrap_or_default(),
+        )
+    });
+
+    let status = child.wait().map_err(|e| format!("{context}: {e}"))?;
+    Ok((status, stdout, stderr))
+}
+
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,13 +361,19 @@ fn read_stamp(p: &Path) -> Option<FileStamp> {
     })
 }
 
-/// Parse standard Rust `libtest` stdout lines (`test <name> ... ok` / `FAILED`).
+/// Parse standard Rust `libtest` stdout lines (`test <name> ... ok` / `FAILED`),
+/// tolerating ANSI color escape codes emitted under `--color always`.
 pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut run = Vec::new();
     let mut passed = Vec::new();
     let mut failed = Vec::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
+        let clean = if line.as_bytes().contains(&0x1b) {
+            strip_ansi_codes(line)
+        } else {
+            line.to_string()
+        };
+        let trimmed = clean.trim();
         if let Some(rest) = trimmed.strip_prefix("test ")
             && let Some((name, status)) = rest.rsplit_once(" ... ") {
                 let name = name.trim().to_string();
@@ -1052,7 +1252,7 @@ impl ResidentWorker {
         })
     }
 
-    fn handle_test(&mut self, scope: TestScope) -> Result<TestReport, String> {
+    fn handle_test(&mut self, scope: TestScope, stream_opts: StreamOptions<'_>) -> Result<TestReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
         let filter = TestFilter::parse(&scope.test_args);
@@ -1067,7 +1267,16 @@ impl ResidentWorker {
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
-            return self.full_cargo_test(&scope, reason, &[], true, true, total_t0, gate_ms);
+            return self.full_cargo_test(
+                &scope,
+                reason,
+                &[],
+                true,
+                true,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
         }
 
         if !changed_tests.is_empty() && !changed_fn_details.is_empty() {
@@ -1079,6 +1288,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             );
         }
 
@@ -1101,6 +1311,7 @@ impl ResidentWorker {
                     false,
                     total_t0,
                     gate_ms,
+                    stream_opts,
                 )?;
                 if rep.ok {
                     self.wait_hot_runner();
@@ -1115,6 +1326,7 @@ impl ResidentWorker {
                 changed_tests,
                 total_t0,
                 gate_ms,
+                stream_opts,
             );
         }
 
@@ -1129,6 +1341,7 @@ impl ResidentWorker {
                         false,
                         total_t0,
                         gate_ms,
+                        stream_opts,
                     )?;
                     if rep.ok {
                         self.wait_hot_runner();
@@ -1183,6 +1396,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             );
         }
 
@@ -1200,6 +1414,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             )?;
             if rep.ok {
                 self.wait_hot_runner();
@@ -1356,6 +1571,7 @@ impl ResidentWorker {
                         false,
                         total_t0,
                         gate_ms,
+                        stream_opts,
                     );
                 }
 
@@ -1457,6 +1673,7 @@ impl ResidentWorker {
                 total_t0,
                 gate_ms,
                 rustc_ms,
+                stream_opts,
             )? {
                 return Ok(report);
             }
@@ -1472,6 +1689,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             );
         }
 
@@ -1492,6 +1710,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             )?;
             if !local_res.ok {
                 return Ok(local_res);
@@ -1505,6 +1724,7 @@ impl ResidentWorker {
             false,
             total_t0,
             gate_ms,
+            stream_opts,
         )
     }
 
@@ -1620,6 +1840,7 @@ impl ResidentWorker {
         total_t0: Instant,
         gate_ms: f64,
         rustc_ms: f64,
+        stream_opts: StreamOptions<'_>,
     ) -> Result<Option<TestReport>, String> {
         if self.has_mixed_bin_edit(updated_fps) {
             return Ok(None);
@@ -1771,20 +1992,23 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            if stream_opts.color {
+                cmd.arg("--color=always");
+            }
             cmd.arg("--").arg("--exact");
+            if stream_opts.color && !has_color_arg(&filter.passthrough_flags) {
+                cmd.args(["--color", "always"]);
+            }
             for flag in &filter.passthrough_flags {
                 cmd.arg(flag);
             }
             for p in libtest_paths {
                 cmd.arg(p);
             }
-            let out = cmd
-                .current_dir(&self.root)
-                .output()
-                .map_err(|e| format!("cargo test (callgraph-scoped): {e}"))?;
-            let ok = out.status.success();
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+            cmd.current_dir(&self.root);
+            let (status, stdout, stderr_raw) =
+                run_command_capturing(&mut cmd, stream_opts.sink, "cargo test (callgraph-scoped)")?;
+            let ok = status.success();
             let (run, passed, failed) = parse_libtest_output(&stdout);
 
             // Case 3: Fail closed on compile/link failure (no tests executed) or if `libtest`
@@ -1798,7 +2022,7 @@ impl ResidentWorker {
 
             if !ok {
                 all_ok = false;
-                exit_code = out.status.code().unwrap_or(101);
+                exit_code = status.code().unwrap_or(101);
             }
             for p in &passed {
                 session_passed.push(p.clone());
@@ -1883,6 +2107,7 @@ impl ResidentWorker {
         changed_tests: Vec<(String, Option<String>, String, String)>,
         total_t0: Instant,
         gate_ms: f64,
+        stream_opts: StreamOptions<'_>,
     ) -> Result<TestReport, String> {
         // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
         // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
@@ -1895,6 +2120,7 @@ impl ResidentWorker {
                 false,
                 total_t0,
                 gate_ms,
+                stream_opts,
             );
         }
 
@@ -1948,20 +2174,23 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            if stream_opts.color {
+                cmd.arg("--color=always");
+            }
             cmd.arg("--").arg("--exact");
+            if stream_opts.color && !has_color_arg(&filter.passthrough_flags) {
+                cmd.args(["--color", "always"]);
+            }
             for flag in &filter.passthrough_flags {
                 cmd.arg(flag);
             }
             for p in libtest_paths {
                 cmd.arg(p);
             }
-            let out = cmd
-                .current_dir(&self.root)
-                .output()
-                .map_err(|e| format!("cargo test (test-only): {e}"))?;
-            let ok = out.status.success();
-            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-            let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+            cmd.current_dir(&self.root);
+            let (status, stdout, stderr_raw) =
+                run_command_capturing(&mut cmd, stream_opts.sink, "cargo test (test-only)")?;
+            let ok = status.success();
             let (run, passed, failed) = parse_libtest_output(&stdout);
 
             // Fail closed if `libtest` exited 0 while executing fewer tests than edited
@@ -1975,12 +2204,13 @@ impl ResidentWorker {
                     false,
                     total_t0,
                     gate_ms,
+                    stream_opts,
                 );
             }
 
             if !ok {
                 all_ok = false;
-                exit_code = out.status.code().unwrap_or(101);
+                exit_code = status.code().unwrap_or(101);
             }
             for p in &passed {
                 session_passed.push(p.clone());
@@ -2068,6 +2298,7 @@ impl ResidentWorker {
         was_fallback: bool,
         total_t0: Instant,
         gate_ms: f64,
+        stream_opts: StreamOptions<'_>,
     ) -> Result<TestReport, String> {
         let rustc_t0 = Instant::now();
         let mut cmd = Command::new("cargo");
@@ -2085,23 +2316,27 @@ impl ResidentWorker {
         for flag in crate::check::cargo_lock_offline_flags(&self.root) {
             cmd.arg(flag);
         }
-        if !scope.test_args.is_empty() {
+        if stream_opts.color {
+            cmd.arg("--color=always");
+        }
+        let add_libtest_color = stream_opts.color && !has_color_arg(&scope.test_args);
+        if !scope.test_args.is_empty() || add_libtest_color {
             cmd.arg("--");
+            if add_libtest_color {
+                cmd.args(["--color", "always"]);
+            }
             cmd.args(&scope.test_args);
         }
-        let out = cmd
-            .current_dir(&self.root)
-            .output()
-            .map_err(|e| format!("cargo test: {e}"))?;
+        cmd.current_dir(&self.root);
+        let (status, stdout, stderr_raw) =
+            run_command_capturing(&mut cmd, stream_opts.sink, "cargo test")?;
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
-        let ok = out.status.success();
+        let ok = status.success();
         let exit_code = if ok {
             0
         } else {
-            out.status.code().unwrap_or(101)
+            status.code().unwrap_or(101)
         };
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
         let (tests_run, tests_passed, tests_failed) = parse_libtest_output(&stdout);
         let combined = if stdout.is_empty() {
             stderr_raw
@@ -2263,20 +2498,40 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
             }
         };
 
+        let sock_writer = stream.try_clone().map_err(|e| format!("clone sock: {e}"))?;
+        let sink_mutex = Mutex::new(sock_writer);
+
         let mut should_shutdown = false;
         let resp = match req {
             DaemonRequest::Check | DaemonRequest::CheckScoped { .. } => match worker.handle_check() {
                 Ok(r) => DaemonResponse::Check(r),
                 Err(e) => DaemonResponse::Error(e),
             },
-            DaemonRequest::Test { test_args } => {
-                match worker.handle_test(TestScope::new(None, test_args)) {
+            DaemonRequest::Test {
+                test_args,
+                stream: do_stream,
+                color,
+            } => {
+                let opts = StreamOptions {
+                    sink: do_stream.then_some(&sink_mutex),
+                    color,
+                };
+                match worker.handle_test(TestScope::new(None, test_args), opts) {
                     Ok(r) => DaemonResponse::Test(r),
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
-            DaemonRequest::TestScoped { package, test_args } => {
-                match worker.handle_test(TestScope::new(Some(package), test_args)) {
+            DaemonRequest::TestScoped {
+                package,
+                test_args,
+                stream: do_stream,
+                color,
+            } => {
+                let opts = StreamOptions {
+                    sink: do_stream.then_some(&sink_mutex),
+                    color,
+                };
+                match worker.handle_test(TestScope::new(Some(package), test_args), opts) {
                     Ok(r) => DaemonResponse::Test(r),
                     Err(e) => DaemonResponse::Error(e),
                 }
@@ -2334,7 +2589,8 @@ impl TestDaemonHarness {
     }
 
     pub(crate) fn test(&mut self) -> Result<TestReport, String> {
-        self.0.handle_test(TestScope::workspace())
+        self.0
+            .handle_test(TestScope::workspace(), StreamOptions::default())
     }
 
     pub(crate) fn test_scoped(
@@ -2342,10 +2598,13 @@ impl TestDaemonHarness {
         package: Option<&str>,
         test_args: &[&str],
     ) -> Result<TestReport, String> {
-        self.0.handle_test(TestScope::new(
-            package.map(str::to_string),
-            test_args.iter().map(|s| (*s).to_string()).collect(),
-        ))
+        self.0.handle_test(
+            TestScope::new(
+                package.map(str::to_string),
+                test_args.iter().map(|s| (*s).to_string()).collect(),
+            ),
+            StreamOptions::default(),
+        )
     }
 }
 
@@ -2512,21 +2771,256 @@ mod tests {
     #[test]
     fn daemon_request_test_deserializes_with_default_test_args() {
         let req: DaemonRequest = serde_json::from_str(r#"{"Test":{}}"#).unwrap();
-        assert!(matches!(req, DaemonRequest::Test { test_args } if test_args.is_empty()));
+        assert!(matches!(
+            req,
+            DaemonRequest::Test {
+                test_args,
+                stream: false,
+                color: false,
+            } if test_args.is_empty()
+        ));
 
         let scoped: DaemonRequest =
             serde_json::from_str(r#"{"TestScoped":{"package":"spacetime"}}"#).unwrap();
-        assert!(
-            matches!(scoped, DaemonRequest::TestScoped { package, test_args } if package == "spacetime" && test_args.is_empty())
-        );
+        assert!(matches!(
+            scoped,
+            DaemonRequest::TestScoped {
+                package,
+                test_args,
+                stream: false,
+                color: false,
+            } if package == "spacetime" && test_args.is_empty()
+        ));
 
         let with_args: DaemonRequest = serde_json::from_str(
-            r#"{"TestScoped":{"package":"spacetime","test_args":["--skip","gpu::"]}}"#,
+            r#"{"TestScoped":{"package":"spacetime","test_args":["--skip","gpu::"],"stream":true,"color":true}}"#,
         )
         .unwrap();
-        assert!(
-            matches!(with_args, DaemonRequest::TestScoped { package, test_args } if package == "spacetime" && test_args == vec!["--skip", "gpu::"])
+        assert!(matches!(
+            with_args,
+            DaemonRequest::TestScoped {
+                package,
+                test_args,
+                stream: true,
+                color: true,
+            } if package == "spacetime" && test_args == vec!["--skip", "gpu::"]
+        ));
+    }
+
+    #[test]
+    fn stream_chunk_serde_roundtrip() {
+        let out_chunk = DaemonResponse::StreamChunk {
+            is_stderr: false,
+            data: "test a::b ... \x1b[32mok\x1b[0m\n".into(),
+        };
+        let encoded = serde_json::to_string(&out_chunk).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::StreamChunk {
+                is_stderr: false,
+                data,
+            } if data == "test a::b ... \x1b[32mok\x1b[0m\n"
+        ));
+
+        let err_chunk = DaemonResponse::StreamChunk {
+            is_stderr: true,
+            data: "   Compiling app v0.1.0\n".into(),
+        };
+        let encoded_err = serde_json::to_string(&err_chunk).unwrap();
+        let decoded_err: DaemonResponse = serde_json::from_str(&encoded_err).unwrap();
+        assert!(matches!(
+            decoded_err,
+            DaemonResponse::StreamChunk {
+                is_stderr: true,
+                data,
+            } if data == "   Compiling app v0.1.0\n"
+        ));
+    }
+
+    #[test]
+    fn send_request_streaming_receives_chunks_then_final_response() {
+        let uniq = format!(
+            "carnage_stream_sock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(&ws).unwrap();
+        let sock = socket_path(&ws);
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let req: DaemonRequest = serde_json::from_str(&req_line).unwrap();
+            assert!(matches!(
+                req,
+                DaemonRequest::Test {
+                    stream: true,
+                    color: true,
+                    ..
+                }
+            ));
+
+            let chunks = [
+                DaemonResponse::StreamChunk {
+                    is_stderr: true,
+                    data: "   Compiling demo v0.1.0\n".into(),
+                },
+                DaemonResponse::StreamChunk {
+                    is_stderr: false,
+                    data: "test demo::ok ... ok\n".into(),
+                },
+                DaemonResponse::Ack("done".into()),
+            ];
+            for msg in &chunks {
+                writeln!(conn, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+                conn.flush().unwrap();
+            }
+        });
+
+        let mut received: Vec<(bool, String)> = Vec::new();
+        let final_resp = send_request_streaming(
+            &ws,
+            &DaemonRequest::Test {
+                test_args: Vec::new(),
+                stream: true,
+                color: true,
+            },
+            |is_stderr, data| {
+                received.push((is_stderr, data.to_string()));
+            },
+        )
+        .unwrap();
+
+        server.join().unwrap();
+        assert_eq!(
+            received,
+            vec![
+                (true, "   Compiling demo v0.1.0\n".to_string()),
+                (false, "test demo::ok ... ok\n".to_string()),
+            ]
+        );
+        assert!(matches!(final_resp, DaemonResponse::Ack(msg) if msg == "done"));
+
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn parse_libtest_output_strips_ansi_colors() {
+        let stdout = "\
+running 2 tests
+test sub::tests::alpha ... \x1b[32mok\x1b[0m
+test sub::tests::beta ... \x1b[31mFAILED\x1b[0m
+";
+        let (run, passed, failed) = parse_libtest_output(stdout);
+        assert_eq!(run, vec!["sub::tests::alpha", "sub::tests::beta"]);
+        assert_eq!(passed, vec!["sub::tests::alpha"]);
+        assert_eq!(failed, vec!["sub::tests::beta"]);
+    }
+
+    #[test]
+    fn format_fast_path_output_no_change_and_hot_patch() {
+        let no_change = TestReport {
+            mode: "daemon-no-change".into(),
+            elapsed_ms: 1.2,
+            gate_ms: 1.0,
+            rustc_ms: 0.0,
+            cranelift_ms: 0.0,
+            patch_ms: 0.0,
+            run_ms: 0.0,
+            cache_hits: 0,
+            cache_misses: 0,
+            edited_crates: Vec::new(),
+            changed_fns: Vec::new(),
+            tests_run: Vec::new(),
+            tests_passed: Vec::new(),
+            tests_failed: Vec::new(),
+            tests_skipped: vec!["a::t1".into(), "a::t2".into(), "a::t3".into()],
+            fallback_reason: None,
+            ok: true,
+            exit_code: 0,
+            stderr: String::new(),
+        };
+        assert_eq!(
+            format_fast_path_test_output(&no_change, false).as_deref(),
+            Some("test result: ok. 0 run (3 cached); 0 failed; 0 ignored; finished in 0.00s\n")
+        );
+        assert_eq!(
+            format_fast_path_test_output(&no_change, true).as_deref(),
+            Some("test result: \x1b[32mok\x1b[0m. 0 run (3 cached); 0 failed; 0 ignored; finished in 0.00s\n")
+        );
+
+        let hot_patch_ok = TestReport {
+            mode: "daemon-hot-patch".into(),
+            elapsed_ms: 48.0,
+            gate_ms: 2.0,
+            rustc_ms: 35.0,
+            cranelift_ms: 0.5,
+            patch_ms: 0.01,
+            run_ms: 10.0,
+            cache_hits: 1,
+            cache_misses: 0,
+            edited_crates: vec!["a".into()],
+            changed_fns: vec!["a::f".into()],
+            tests_run: vec!["a::tests::t1".into(), "a::tests::t2".into()],
+            tests_passed: vec!["a::tests::t1".into(), "a::tests::t2".into()],
+            tests_failed: Vec::new(),
+            tests_skipped: vec!["a::tests::t3".into(), "a::tests::t4".into()],
+            fallback_reason: None,
+            ok: true,
+            exit_code: 0,
+            stderr: String::new(),
+        };
+        assert_eq!(
+            format_fast_path_test_output(&hot_patch_ok, false).as_deref(),
+            Some(
+                "test a::tests::t1 ... ok\n\
+                 test a::tests::t2 ... ok\n\
+                 \n\
+                 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n"
+            )
+        );
+        assert_eq!(
+            format_fast_path_test_output(&hot_patch_ok, true).as_deref(),
+            Some(
+                "test a::tests::t1 ... \x1b[32mok\x1b[0m\n\
+                 test a::tests::t2 ... \x1b[32mok\x1b[0m\n\
+                 \n\
+                 test result: \x1b[32mok\x1b[0m. 2 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n"
+            )
+        );
+
+        let hot_patch_fail = TestReport {
+            tests_passed: vec!["a::tests::t1".into()],
+            tests_failed: vec!["a::tests::t2".into()],
+            ok: false,
+            exit_code: 101,
+            ..hot_patch_ok
+        };
+        assert_eq!(
+            format_fast_path_test_output(&hot_patch_fail, true).as_deref(),
+            Some(
+                "test a::tests::t1 ... \x1b[32mok\x1b[0m\n\
+                 test a::tests::t2 ... \x1b[31mFAILED\x1b[0m\n\
+                 \n\
+                 test result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n"
+            )
+        );
+
+        let cargo_mode = TestReport {
+            mode: "fallback-full-test".into(),
+            ..no_change
+        };
+        assert!(format_fast_path_test_output(&cargo_mode, false).is_none());
     }
 
     #[test]

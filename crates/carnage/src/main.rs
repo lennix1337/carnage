@@ -1,4 +1,5 @@
 use std::env;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -390,56 +391,89 @@ fn main() -> ExitCode {
                 eprintln!("carnage test error: {e}");
                 return ExitCode::from(1);
             }
+            let is_tty = std::io::stdout().is_terminal();
+            let stream = !json_out;
+            let color = !json_out && is_tty;
             let req = match env::var("CARNAGE_PACKAGE") {
                 Ok(pkg) if !pkg.is_empty() => DaemonRequest::TestScoped {
                     package: pkg,
                     test_args,
+                    stream,
+                    color,
                 },
-                _ => DaemonRequest::Test { test_args },
+                _ => DaemonRequest::Test {
+                    test_args,
+                    stream,
+                    color,
+                },
             };
-            match daemon::send_request(&ws_dir, &req) {
-            Ok(DaemonResponse::Test(report)) => {
-                if json_out {
-                    println!("{}", serde_json::to_string(&report).unwrap());
-                } else {
-                    println!(
-                        "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
-                        report.mode,
-                        report.elapsed_ms,
-                        report.gate_ms,
-                        report.rustc_ms,
-                        report.cranelift_ms,
-                        report.patch_ms,
-                        report.run_ms,
-                        report.ok,
-                        report.tests_run.len(),
-                        report.tests_passed.len(),
-                        report.tests_failed.len(),
-                        report.tests_skipped.len(),
-                    );
-                    if !report.tests_failed.is_empty() {
-                        eprintln!("FAILED tests: {:?}", report.tests_failed);
+            let mut streamed_any = false;
+            let resp = if stream {
+                daemon::send_request_streaming(&ws_dir, &req, |is_stderr, data| {
+                    streamed_any = true;
+                    if is_stderr {
+                        let mut err = std::io::stderr().lock();
+                        let _ = err.write_all(data.as_bytes());
+                        let _ = err.flush();
+                    } else {
+                        let mut out = std::io::stdout().lock();
+                        let _ = out.write_all(data.as_bytes());
+                        let _ = out.flush();
                     }
-                    if !report.ok && !report.stderr.is_empty() {
-                        eprint!("{}", report.stderr);
+                })
+            } else {
+                daemon::send_request(&ws_dir, &req)
+            };
+            match resp {
+                Ok(DaemonResponse::Test(report)) => {
+                    if json_out {
+                        println!("{}", serde_json::to_string(&report).unwrap());
+                    } else {
+                        if let Some(fast_out) =
+                            daemon::format_fast_path_test_output(&report, color)
+                        {
+                            print!("{fast_out}");
+                        }
+                        println!(
+                            "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
+                            report.mode,
+                            report.elapsed_ms,
+                            report.gate_ms,
+                            report.rustc_ms,
+                            report.cranelift_ms,
+                            report.patch_ms,
+                            report.run_ms,
+                            report.ok,
+                            report.tests_run.len(),
+                            report.tests_passed.len(),
+                            report.tests_failed.len(),
+                            report.tests_skipped.len(),
+                        );
+                        if !report.ok && !streamed_any {
+                            if !report.tests_failed.is_empty() {
+                                eprintln!("FAILED tests: {:?}", report.tests_failed);
+                            }
+                            if !report.stderr.is_empty() {
+                                eprint!("{}", report.stderr);
+                            }
+                        }
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(report.exit_code.clamp(1, 255) as u8)
                     }
                 }
-                if report.ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(report.exit_code.clamp(1, 255) as u8)
+                Ok(DaemonResponse::Error(e)) => {
+                    eprintln!("carnage test error: {e}");
+                    ExitCode::from(1)
                 }
+                Err(e) => {
+                    eprintln!("carnage test requires running daemon (`carnage daemon -w <dir>`): {e}");
+                    ExitCode::from(1)
+                }
+                _ => ExitCode::from(1),
             }
-            Ok(DaemonResponse::Error(e)) => {
-                eprintln!("carnage test error: {e}");
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                eprintln!("carnage test requires running daemon (`carnage daemon -w <dir>`): {e}");
-                ExitCode::from(1)
-            }
-            _ => ExitCode::from(1),
-        }
         }
         "run" => {
             let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
