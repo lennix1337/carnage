@@ -6,11 +6,9 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  <strong>Rust velocity for AI agents (and humans): 8x–53x faster warm checks, 4x–27x faster warm tests, and hardware-floor release performance.</strong><br>
+  <strong>Rust velocity for AI agents (and humans)</strong><br> 8x–53x faster warm checks, 4x–27x faster warm tests, and hardware-floor release performance.<br>
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
-
-**Never recompile the world for a change the world cannot see.** See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
 **How it works (1-minute reads):** 
 1. [AST Isolation Gate](docs/techniques/ast-isolation-gate.md)
@@ -19,15 +17,7 @@
 4. [`pub` Pruning](docs/techniques/pub-symbol-pruning.md)
 5. [Velocity Ratchet](docs/techniques/velocity-ratchet.md)
 
-## Production Impact (In-Worktree + `git-mq` RBE)
-
-- **In-Worktree (`bazel.rs`, 17 crates, 281 files, 30-core Mac Studio, `cargo` -> `carnage`):**
-  - `check`: **2.8 s -> 60 ms** (**46x faster**)
-  - `test -p label`: **35.6 s -> 2.0 s** (**18x faster**, 4 tests vs 941 rdep tests)
-- **`git-mq` & Bazel RBE (`starlift`, 2.33M LOC, 80-core RBE cluster):**
-  - **38% of PRs** touch no `pub` signatures.
-  - Per body-only batch: **521 -> 6 remote compiles** (**98.8% less compute**), **120.3 s -> 28.7 s** wall (**4.2x faster**), 922 Linux + 377 Windows tests pass, **0 `E0460`**.
-  - Across all PRs: **~37% less RBE compute** and **1.4x–4.2x potential merge-queue throughput** depending on PR mix (0 false greens).
+See [why Rust doesn't do this by default & how `carnage` stays sound](docs/why-not-by-default.md).
 
 ## Real OSS Workspaces
 
