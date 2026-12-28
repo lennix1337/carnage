@@ -330,6 +330,7 @@ pub enum TestBaselineState {
 pub struct ScopeBaseline {
     pub state: TestBaselineState,
     pub failed_tests: BTreeSet<String>,
+    pub known_tests: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +361,13 @@ impl TestSession {
         self.baselines
             .get(scope)
             .map(|b| b.failed_tests.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn known_tests_for(&self, scope: &TestScope) -> BTreeSet<String> {
+        self.baselines
+            .get(scope)
+            .map(|b| b.known_tests.clone())
             .unwrap_or_default()
     }
 
@@ -445,6 +453,7 @@ impl TestSession {
         scope: &TestScope,
         ok: bool,
         is_full_for_scope: bool,
+        tests_run: &[String],
         failed: &[String],
         affected_crates: &BTreeSet<String>,
     ) {
@@ -454,6 +463,11 @@ impl TestSession {
             if is_full_for_scope || entry.state == TestBaselineState::Verified {
                 entry.state = TestBaselineState::Verified;
                 entry.failed_tests.clear();
+                if is_full_for_scope {
+                    entry.known_tests = tests_run.iter().cloned().collect();
+                } else {
+                    entry.known_tests.extend(tests_run.iter().cloned());
+                }
             }
         } else {
             entry.state = TestBaselineState::Failed;
@@ -1544,26 +1558,22 @@ impl ResidentWorker {
         }
 
         let open_failed = self.test_session.failed_tests_for(scope);
+        let baseline_known_tests = self.test_session.known_tests_for(scope);
 
-        // Case 2: Every impacted test in this scope was excluded by the user's filter (e.g. `--skip`),
-        // and there are no open failed tests for this scope. If `plan.impacted_tests` had zero tests
-        // in scope even before filtering, fail closed (0 false greens for macro/trait callers).
-        if scoped_tests_to_run.is_empty() {
-            if !open_failed.is_empty() || !had_impacted_in_scope {
-                return Ok(None);
-            }
+        let finish_zero_run = |worker: &mut Self| -> TestReport {
             for (p, _, fp) in updated_fps {
                 if let Some(st) = read_stamp(p) {
-                    self.stamps.insert(p.clone(), st);
+                    worker.stamps.insert(p.clone(), st);
                 }
-                self.state.fingerprints.insert(p.clone(), fp.clone());
+                worker.state.fingerprints.insert(p.clone(), fp.clone());
             }
-            let _ = self.state.save();
-            self.edits_handled += 1;
-            let affected = self.affected_crates(edited_crates);
-            self.test_session
+            let _ = worker.state.save();
+            worker.edits_handled += 1;
+            let affected = worker.affected_crates(edited_crates);
+            worker
+                .test_session
                 .record_hot_patch_test(scope, true, &[], &[], &affected);
-            let tests_skipped: Vec<String> = self
+            let tests_skipped: Vec<String> = worker
                 .callgraph
                 .tests
                 .iter()
@@ -1575,7 +1585,7 @@ impl ResidentWorker {
                 })
                 .map(|t| t.qualified.clone())
                 .collect();
-            return Ok(Some(TestReport {
+            TestReport {
                 mode: "daemon-callgraph-scoped".into(),
                 elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
                 gate_ms,
@@ -1583,8 +1593,8 @@ impl ResidentWorker {
                 cranelift_ms: 0.0,
                 patch_ms: 0.0,
                 run_ms: 0.0,
-                cache_hits: self.clif.hits,
-                cache_misses: self.clif.misses,
+                cache_hits: worker.clif.hits,
+                cache_misses: worker.clif.misses,
                 edited_crates: edited_crates.to_vec(),
                 changed_fns: changed_fn_names.to_vec(),
                 tests_run: Vec::new(),
@@ -1595,17 +1605,49 @@ impl ResidentWorker {
                 ok: true,
                 exit_code: 0,
                 stderr: String::new(),
-            }));
+            }
+        };
+
+        // Case 2: Every impacted test in this scope was excluded by the user's filter (e.g. `--skip`),
+        // and there are no open failed tests for this scope. If `plan.impacted_tests` had zero tests
+        // in scope even before filtering, fail closed (0 false greens for macro/trait callers).
+        if scoped_tests_to_run.is_empty() {
+            if !open_failed.is_empty() || !had_impacted_in_scope {
+                return Ok(None);
+            }
+            return Ok(Some(finish_zero_run(self)));
         }
 
         // Case 1: Resolve every entry in `scoped_tests_to_run` to `(crate_name, libtest_path)`.
-        let Some((by_crate, resolved_quals)) =
+        let Some((mut by_crate, mut resolved_quals)) =
             self.resolve_scoped_tests(scope, scoped_tests_to_run)
         else {
             return Ok(None);
         };
+
+        // Exclude `#[cfg]`-disabled or `--skip`'d tests not present in the verified baseline's
+        // compiled test set (while keeping any open failed tests) so `run.len() < libtest_paths.len()`
+        // does not false-trigger a `full_cargo_test` double-run.
+        if !baseline_known_tests.is_empty() {
+            for (cname, libtest_paths) in &mut by_crate {
+                libtest_paths.retain(|p| {
+                    let keep = baseline_known_tests.contains(p)
+                        || open_failed.contains(p)
+                        || open_failed.contains(&format!("{cname}::{p}"));
+                    if !keep {
+                        resolved_quals.remove(&format!("{cname}::{p}"));
+                    }
+                    keep
+                });
+            }
+            by_crate.retain(|_, paths| !paths.is_empty());
+        }
+
         if by_crate.is_empty() {
-            return Ok(None);
+            if !open_failed.is_empty() || !had_impacted_in_scope {
+                return Ok(None);
+            }
+            return Ok(Some(finish_zero_run(self)));
         }
 
         // Order edited crates first for fail-fast feedback before downstream crates.
@@ -2001,8 +2043,14 @@ impl ResidentWorker {
             BTreeSet::new()
         };
         let is_full_for_scope = scope.package.is_some() || scoped_crates.is_empty();
-        self.test_session
-            .record_full_test(scope, ok, is_full_for_scope, &tests_failed, &affected);
+        self.test_session.record_full_test(
+            scope,
+            ok,
+            is_full_for_scope,
+            &tests_run,
+            &tests_failed,
+            &affected,
+        );
         Ok(TestReport {
             mode: if scoped_crates.is_empty() {
                 "fallback-full-test".into()
@@ -2246,7 +2294,7 @@ mod tests {
         let scope_b = scope(Some("B"), &[]);
         let scope_ws = scope(None, &[]);
 
-        session.record_full_test(&scope_a, true, true, &[], &set(&[]));
+        session.record_full_test(&scope_a, true, true, &[], &[], &set(&[]));
 
         assert_eq!(session.state_for(&scope_a), TestBaselineState::Verified);
         assert_eq!(
@@ -2277,16 +2325,16 @@ mod tests {
         let a_fast = scope(Some("A"), &["--skip", "slow"]);
 
         // Passing (A, --skip slow) does NOT verify (A, []).
-        session.record_full_test(&a_fast, true, true, &[], &set(&[]));
+        session.record_full_test(&a_fast, true, true, &[], &[], &set(&[]));
         assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
         assert_eq!(session.state_for(&a_all), TestBaselineState::Unverified);
 
         // Now verify (A, []) as well.
-        session.record_full_test(&a_all, true, true, &[], &set(&[]));
+        session.record_full_test(&a_all, true, true, &[], &[], &set(&[]));
         assert_eq!(session.state_for(&a_all), TestBaselineState::Verified);
 
         // Edit A and pass (A, --skip slow), absorbing A -> (A, []) MUST be demoted to Unverified!
-        session.record_full_test(&a_fast, true, true, &[], &set(&["A"]));
+        session.record_full_test(&a_fast, true, true, &[], &[], &set(&["A"]));
         assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
         assert_eq!(session.state_for(&a_all), TestBaselineState::Unverified);
         assert!(matches!(
@@ -2306,20 +2354,20 @@ mod tests {
         let scope_ws = scope(None, &[]);
 
         for s in [&scope_a, &scope_b, &scope_c, &scope_ws] {
-            session.record_full_test(s, true, true, &[], &set(&[]));
+            session.record_full_test(s, true, true, &[], &[], &set(&[]));
             assert_eq!(session.state_for(s), TestBaselineState::Verified);
         }
 
         // Case 1: `carnage test -p A` absorbs A (affected = {A, B}).
-        session.record_full_test(&scope_a, true, true, &[], &set(&["A", "B"]));
+        session.record_full_test(&scope_a, true, true, &[], &[], &set(&["A", "B"]));
         assert_eq!(session.state_for(&scope_a), TestBaselineState::Verified);
         assert_eq!(session.state_for(&scope_b), TestBaselineState::Unverified);
         assert_eq!(session.state_for(&scope_ws), TestBaselineState::Unverified);
         assert_eq!(session.state_for(&scope_c), TestBaselineState::Verified);
 
         // Re-verify B and workspace, then run `carnage check` absorbing A (affected = {A, B}).
-        session.record_full_test(&scope_b, true, true, &[], &set(&[]));
-        session.record_full_test(&scope_ws, true, true, &[], &set(&[]));
+        session.record_full_test(&scope_b, true, true, &[], &[], &set(&[]));
+        session.record_full_test(&scope_ws, true, true, &[], &[], &set(&[]));
         session.demote_affected(&set(&["A", "B"]), None);
         assert_eq!(session.state_for(&scope_a), TestBaselineState::Unverified);
         assert_eq!(session.state_for(&scope_b), TestBaselineState::Unverified);
@@ -2336,12 +2384,19 @@ mod tests {
         let a_fast = scope(Some("A"), &["--skip", "slow"]);
 
         // (A, []) fails on slow_test.
-        session.record_full_test(&a_all, false, true, &["A::tests::slow_test".into()], &set(&[]));
+        session.record_full_test(
+            &a_all,
+            false,
+            true,
+            &[],
+            &["A::tests::slow_test".into()],
+            &set(&[]),
+        );
         assert_eq!(session.state_for(&a_all), TestBaselineState::Failed);
         assert!(session.failed_tests_for(&a_all).contains("A::tests::slow_test"));
 
         // (A, --skip slow) passes (even absorbing edits to A) -> (A, []) MUST stay Failed!
-        session.record_full_test(&a_fast, true, true, &[], &set(&["A"]));
+        session.record_full_test(&a_fast, true, true, &[], &[], &set(&["A"]));
         assert_eq!(session.state_for(&a_fast), TestBaselineState::Verified);
         assert_eq!(session.state_for(&a_all), TestBaselineState::Failed);
         assert!(session.failed_tests_for(&a_all).contains("A::tests::slow_test"));
@@ -2648,6 +2703,122 @@ mod tests {
         );
         assert_eq!(r_unfiltered.mode, "fallback-full-test");
         assert_eq!(r_unfiltered.tests_failed, vec!["sub::tests::gpu_render_works"]);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_path_b_skips_cfg_disabled_phantom_tests_without_double_run() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_e2e_path_b_cfg_phantom_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("phantom_app/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"phantom_app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("phantom_app/Cargo.toml"),
+            "[package]\nname = \"phantom_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        fs::write(
+            ws.join("phantom_app/src/lib.rs"),
+            r#"pub mod sub;
+
+pub fn unrelated_val() -> i64 { 7 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unrelated_ok() { assert_eq!(unrelated_val(), 7); }
+}
+"#,
+        )
+        .unwrap();
+
+        let sub_rs = ws.join("phantom_app/src/sub.rs");
+        let sub_src = r#"pub struct Calc {
+    pub x: i64,
+}
+
+impl Calc {
+    pub fn compute(&self) -> i64 {
+        self.x + 1
+    }
+
+    pub fn phantom_only(&self) -> i64 {
+        self.x * 3
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_test() {
+        let c = Calc { x: 41 };
+        assert_eq!(c.compute(), 42);
+    }
+
+    #[allow(unexpected_cfgs)]
+    #[cfg(never_enabled)]
+    #[test]
+    fn phantom_test() {
+        let c = Calc { x: 41 };
+        assert_eq!(c.compute(), 42);
+    }
+
+    #[allow(unexpected_cfgs)]
+    #[cfg(never_enabled)]
+    #[test]
+    fn phantom_only_test() {
+        let c = Calc { x: 14 };
+        assert_eq!(c.phantom_only(), 42);
+    }
+}
+"#;
+        fs::write(&sub_rs, sub_src).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+        // 1. Establish Verified baseline: only the 2 compiled tests (`unrelated_ok`, `real_test`) run.
+        let base = daemon.test_scoped(Some("phantom_app"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.mode, "fallback-full-test");
+        assert_eq!(base.tests_run.len(), 2);
+
+        // 2. Edit `Calc::compute()`, which is called by both compiled `real_test` and
+        //    `#[cfg(never_enabled)] phantom_test`. Path B must filter out `phantom_test`
+        //    using `baseline_known_tests` and succeed in `daemon-callgraph-scoped` without
+        //    falling back to `full_cargo_test`.
+        let sub_edit = sub_src.replace("self.x + 1", "self.x + (2 - 1)");
+        fs::write(&sub_rs, &sub_edit).unwrap();
+        let r = daemon.test_scoped(Some("phantom_app"), &[]).unwrap();
+        assert!(r.ok, "scoped run failed: {}", r.stderr);
+        assert_eq!(r.mode, "daemon-callgraph-scoped");
+        assert!(r.fallback_reason.is_none());
+        assert_eq!(r.tests_run, vec!["sub::tests::real_test"]);
+        assert_eq!(r.tests_passed, vec!["sub::tests::real_test"]);
+        assert!(r.tests_failed.is_empty());
+
+        // 3. Edit `Calc::phantom_only()`, which is called ONLY by `#[cfg(never_enabled)] phantom_only_test`.
+        //    Filtering removes all tests from `by_crate`; with no open failures and an impacted test
+        //    in scope, Path B returns a 0-run `daemon-callgraph-scoped` pass.
+        let sub_edit2 = sub_edit.replace("self.x * 3", "self.x * (6 / 2)");
+        fs::write(&sub_rs, &sub_edit2).unwrap();
+        let r2 = daemon.test_scoped(Some("phantom_app"), &[]).unwrap();
+        assert!(r2.ok, "phantom-only scoped run failed: {}", r2.stderr);
+        assert_eq!(r2.mode, "daemon-callgraph-scoped");
+        assert!(r2.fallback_reason.is_none());
+        assert!(r2.tests_run.is_empty());
 
         let _ = fs::remove_dir_all(&ws);
     }

@@ -209,12 +209,12 @@ fn nemesis_test_session_prevents_false_green_across_all_transitions() {
     ));
 
     // 2. Partial scoped test pass cannot promote Unverified workspace -> Verified.
-    session.record_full_test(&ws, true, false, &[], &empty);
+    session.record_full_test(&ws, true, false, &[], &[], &empty);
     assert_eq!(session.state_for(&ws), TestBaselineState::Unverified);
     assert!(!session.can_hot_patch(&ws));
 
     // 3. Full workspace pass establishes Verified baseline.
-    session.record_full_test(&ws, true, true, &[], &empty);
+    session.record_full_test(&ws, true, true, &[], &[], &empty);
     assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
     assert!(session.can_hot_patch(&ws));
     assert_eq!(session.no_change_action(&ws), NoChangeTestAction::ReuseGreen);
@@ -252,13 +252,13 @@ fn nemesis_test_session_prevents_false_green_across_all_transitions() {
     ));
 
     // 6. Compile failure (failed list empty) forbids hot-patch until full workspace passes.
-    session.record_full_test(&ws, false, true, &[], &empty);
+    session.record_full_test(&ws, false, true, &[], &[], &empty);
     assert_eq!(session.state_for(&ws), TestBaselineState::Failed);
     assert!(!session.can_hot_patch(&ws));
     assert!(!session.can_test_only(&ws));
 
     // 7. Absorbing a check edit demotes Verified workspace -> Unverified, blocking both TestOnly and hot-patch.
-    session.record_full_test(&ws, true, true, &[], &empty);
+    session.record_full_test(&ws, true, true, &[], &[], &empty);
     assert!(session.can_test_only(&ws));
     assert!(session.can_hot_patch(&ws));
     let affected: BTreeSet<String> = ["core".to_string()].into_iter().collect();
