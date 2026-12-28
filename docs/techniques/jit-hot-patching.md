@@ -56,4 +56,4 @@ SLOTS[0].store(new_ptr, Ordering::Release);           // 1 atomic write swaps al
 - Adds ~1–2 ns per call in dev (0 ns in `--release`), and functions that mutate crate-level `static` globals need shared dylib linkage or fallback.
 
 ## What Would Replace This Upstream
-Built-in dev hot-patching in `cargo test` / `cargo run` (Cranelift JIT or `dlopen` trampoline) plus per-`#[test]` body caching (`executed=1 cached=N`). See [upstream-wishlist.md](../upstream-wishlist.md).
+Native dev hot-patching inside `cargo test` / `cargo run` (removing the need for `carnage`'s shadow harness and AST trampoline rewriting) plus per-`#[test]` body caching (`executed=1 cached=N`). See [upstream-wishlist.md](../upstream-wishlist.md).
