@@ -1,31 +1,12 @@
+# Local merge-queue gate for `carnage` (enforces soundness, clippy, ratchet, and O(1) perf/RSS budgets).
+
 [queue]
-remote = "origin"
-target_branch = "auto"
-queue_sync = "local"            # "local" (default, fast) or "remote" (sync refs/mq/* for multi-machine)
-ref_prefix = "refs/mq/queue/"
-failed_prefix = "refs/mq/failed/"
-batch_size = 4
-adaptive_batch = true
-strategy = "cherry-pick"
-bisect = "binary"
-push_policy = "approve"
-direct_push = "block"           # "block" (default), "block_during_drain", or "allow"
-auto_drain = true               # true: start a background drain automatically on submit
-poll_secs = 10
-owner_ttl_secs = 1800           # a submitter owns its quarantined item this long (extendable, never revived)
+target = "main"
 
-[[gates]]
-name = "verify"
-run = "cargo test"
-timeout_secs = 1800
-retry_exit_codes = [75]
-max_retries = 2
-
-[worktree]
-mode = "persistent"
-path = ""
-
-[hooks]
-pre_submit = ""
-post_land = ""
-on_fail = ""
+[gates]
+verify = [
+  "cargo test --workspace",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo run --bin carnage -- ratchet -w .",
+  "cargo run --release --bin stress -- --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0",
+]

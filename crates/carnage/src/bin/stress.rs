@@ -27,6 +27,8 @@ struct Config {
     files_per_crate: usize,
     fns_per_file: usize,
     edits: usize,
+    max_edit_ms: Option<f64>,
+    max_rss_mb: Option<f64>,
 }
 
 impl Config {
@@ -37,6 +39,8 @@ impl Config {
             files_per_crate: 5,
             fns_per_file: 20,
             edits: 10,
+            max_edit_ms: None,
+            max_rss_mb: None,
         };
         let mut i = 1;
         while i < args.len() {
@@ -65,6 +69,20 @@ impl Config {
                 "--edits" => {
                     if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                         cfg.edits = v;
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--max-edit-ms" => {
+                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                        cfg.max_edit_ms = Some(v);
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--max-rss-mb" => {
+                    if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                        cfg.max_rss_mb = Some(v);
                         i += 2;
                         continue;
                     }
@@ -275,27 +293,47 @@ fn main() {
         used_pub_samples.push(dt);
     }
 
+    let body_p50 = percentile_ms(&mut body_samples, 0.50);
+    let body_p95 = percentile_ms(&mut body_samples, 0.95);
+    let test_p50 = percentile_ms(&mut test_samples, 0.50);
+    let test_p95 = percentile_ms(&mut test_samples, 0.95);
+    let unused_p50 = percentile_ms(&mut unused_pub_samples, 0.50);
+    let unused_p95 = percentile_ms(&mut unused_pub_samples, 0.95);
+    let used_p50 = percentile_ms(&mut used_pub_samples, 0.50);
+    let used_p95 = percentile_ms(&mut used_pub_samples, 0.95);
+    let rss = current_rss_mb();
+
     println!(
         "body-only  (gate+strip):  p50={:.2} ms | p95={:.2} ms | 100% bit-identical .rmeta",
-        percentile_ms(&mut body_samples, 0.50),
-        percentile_ms(&mut body_samples, 0.95)
+        body_p50, body_p95
     );
     println!(
         "test-only  (test-filter): p50={:.2} ms | p95={:.2} ms | 100% exact 1-test narrow",
-        percentile_ms(&mut test_samples, 0.50),
-        percentile_ms(&mut test_samples, 0.95)
+        test_p50, test_p95
     );
     println!(
         "unused-pub (pub-prune):   p50={:.2} ms | p95={:.2} ms | 100% bit-identical consumer header",
-        percentile_ms(&mut unused_pub_samples, 0.50),
-        percentile_ms(&mut unused_pub_samples, 0.95)
+        unused_p50, unused_p95
     );
     println!(
         "used-pub   (fail-closed): p50={:.2} ms | p95={:.2} ms | 100% invalidated (0 false greens)",
-        percentile_ms(&mut used_pub_samples, 0.50),
-        percentile_ms(&mut used_pub_samples, 0.95)
+        used_p50, used_p95
     );
-    println!("peak_rss: {:.1} MB", current_rss_mb());
+    println!("peak_rss: {:.1} MB", rss);
 
     let _ = fs::remove_dir_all(&root);
+
+    if let Some(limit) = cfg.max_edit_ms {
+        let worst = body_p50.max(test_p50).max(unused_p50).max(used_p50);
+        if worst > limit {
+            eprintln!("BUDGET BREACH: worst edit p50 ({worst:.2} ms) > --max-edit-ms ({limit:.2} ms)");
+            std::process::exit(1);
+        }
+    }
+    if let Some(limit) = cfg.max_rss_mb
+        && rss > limit
+    {
+        eprintln!("BUDGET BREACH: peak_rss ({rss:.1} MB) > --max-rss-mb ({limit:.1} MB)");
+        std::process::exit(1);
+    }
 }

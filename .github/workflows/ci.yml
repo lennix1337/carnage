@@ -29,6 +29,8 @@ jobs:
           cargo test -p carnage extract_consumer_used_symbols_fails_closed_on_glob_import -- --exact
       - name: Gate benchmark + fault-injection parity
         run: cargo run --release --bin bench -- check
+      - name: Gate O(1) scaling & RSS budget (100 crates / 10k fns)
+        run: cargo run --release --bin stress -- --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Dogfood carnage check
