@@ -34,9 +34,18 @@ pub fn add(a: i32, b: i32) -> i32 { loop {} }
 // #[cfg(test)] and unreferenced private fns are stripped -> bit-identical .rmeta SHA-256!
 ```
 
-3. **Linking without `E0460`:**
+3. **Where the early cutoff happens (Bazel / RBE action cache):**
+```text
+Edit libA.rs body
+  -> Action A1 (RustcMetadata): produces libA.rmeta (IDENTICAL SHA-256!)
+  -> Action B  (downstream crate B): input hash(libA.rmeta) UNCHANGED -> RBE CACHE HIT (SKIPPED!)
+  -> Action A2 (Rustc): produces new libA.rlib with your edited body
+  -> Final link: links cached libB.rlib + new libA.rlib -> binary runs your new code
+```
+
+4. **Why final link succeeds with 0 `E0460`:**
 ```bash
-# Action A (.rmeta) and Action B (.rlib) both get the exact same interface SVH:
+# Action A1 (.rmeta) and Action A2 (.rlib) both get the exact same interface SVH:
 CARNAGE_SVH_HEX=a1b2c3d4e5f60708 carnage-svh-driver ...
 ```
 
