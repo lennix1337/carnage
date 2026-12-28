@@ -15,6 +15,7 @@ fn print_usage() {
     eprintln!("  check    Fast concrete-body check (auto-uses daemon if running)");
     eprintln!("  test     Hot-patched, call-graph-scoped tests (auto-starts daemon)");
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
+    eprintln!("  compare        Benchmark cargo vs carnage side-by-side on this workspace");
     eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");
     eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --check)");
 }
@@ -592,6 +593,132 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        "compare" => {
+            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
+            let state = match workspace::WorkspaceState::discover(&ws_dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("carnage compare discover error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            // Warm up cargo + carnage once so both start from warm caches.
+            let mut warm_cargo = Command::new("cargo");
+            warm_cargo.arg("check").current_dir(&ws_dir);
+            if let Some(ref p) = pkg {
+                warm_cargo.arg("-p").arg(p);
+            }
+            let _ = warm_cargo.output();
+            let _ = ensure_daemon(&ws_dir);
+
+            // Scenario 1: No-change check
+            let t0 = std::time::Instant::now();
+            let mut c1 = Command::new("cargo");
+            c1.arg("check").current_dir(&ws_dir);
+            if let Some(ref p) = pkg {
+                c1.arg("-p").arg(p);
+            }
+            let _ = c1.output();
+            let cargo_nochange_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let req = match &pkg {
+                Some(p) => DaemonRequest::CheckScoped { package: p.clone() },
+                None => DaemonRequest::Check,
+            };
+            let t1 = std::time::Instant::now();
+            let _ = daemon::send_request(&ws_dir, &req);
+            let carnage_nochange_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            // Scenario 2: Find an eligible concrete fn body, inject `let _ = 0;`, measure both, restore.
+            let mut target_edit: Option<(PathBuf, String, String)> = None;
+            'find_fn: for (cname, cinfo) in &state.crates {
+                if let Some(ref p) = pkg
+                    && cname != p
+                {
+                    continue;
+                }
+                for fpath in &cinfo.rs_files {
+                    let Ok(orig) = std::fs::read_to_string(fpath) else {
+                        continue;
+                    };
+                    if let Some(pos) = orig.find("{\n") {
+                        let mut edited = String::with_capacity(orig.len() + 16);
+                        edited.push_str(&orig[..pos + 2]);
+                        edited.push_str("    let _ = 0;\n");
+                        edited.push_str(&orig[pos + 2..]);
+                        if let (Ok(fp1), Ok(fp2)) = (
+                            carnage::gate::fingerprint_source(&orig),
+                            carnage::gate::fingerprint_source(&edited),
+                        ) && matches!(
+                            carnage::gate::evaluate_gate(&fp1, &fp2),
+                            carnage::gate::GateDecision::BodyOnly { .. }
+                        ) {
+                            target_edit = Some((fpath.clone(), orig, edited));
+                            break 'find_fn;
+                        }
+                    }
+                }
+            }
+
+            let (cargo_body_ms, carnage_body_ms) = if let Some((fpath, orig, edited)) = target_edit
+            {
+                let _ = std::fs::write(&fpath, &edited);
+                let tb0 = std::time::Instant::now();
+                let _ = daemon::send_request(&ws_dir, &req);
+                let cr_ms = tb0.elapsed().as_secs_f64() * 1000.0;
+
+                // Re-write edited file so cargo sees a fresh mtime.
+                let _ = std::fs::write(&fpath, &edited);
+                let tb1 = std::time::Instant::now();
+                let mut c2 = Command::new("cargo");
+                c2.arg("check").current_dir(&ws_dir);
+                if let Some(ref p) = pkg {
+                    c2.arg("-p").arg(p);
+                }
+                let _ = c2.output();
+                let cg_ms = tb1.elapsed().as_secs_f64() * 1000.0;
+
+                // Always restore original file bytes.
+                let _ = std::fs::write(&fpath, &orig);
+                (Some(cg_ms), Some(cr_ms))
+            } else {
+                (None, None)
+            };
+
+            if json_out {
+                println!(
+                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}}}}",
+                    cargo_nochange_ms,
+                    carnage_nochange_ms,
+                    cargo_nochange_ms / carnage_nochange_ms.max(0.01),
+                    cargo_body_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                    carnage_body_ms
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "null".into()),
+                );
+            } else {
+                println!("=== carnage compare ({}) ===", ws_dir.display());
+                println!("| Scenario                  | cargo check | carnage check | Speedup |");
+                println!("|---------------------------|------------:|--------------:|--------:|");
+                println!(
+                    "| No-change check           | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                    cargo_nochange_ms,
+                    carnage_nochange_ms,
+                    cargo_nochange_ms / carnage_nochange_ms.max(0.01),
+                );
+                if let (Some(cg), Some(cr)) = (cargo_body_ms, carnage_body_ms) {
+                    println!(
+                        "| 1-line fn-body edit check | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
+                        cg,
+                        cr,
+                        cg / cr.max(0.01),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
         }
         "classify-diff" => {
             if !old_files.is_empty() || !new_files.is_empty() {
