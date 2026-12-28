@@ -61,6 +61,7 @@ dependencies = [
 name = "blood-examples"
 version = "0.1.0"
 dependencies = [
+ "carnage",
  "divan",
  "serde",
  "serde_json",

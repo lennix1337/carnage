@@ -27,8 +27,8 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let log_dir = ws_dir.join(".carnage");
-    let _ = std::fs::create_dir_all(&log_dir);
+    let log_dir = workspace::ensure_cache_dir(ws_dir)
+        .unwrap_or_else(|_| workspace::cache_dir(ws_dir));
     let log_path = log_dir.join("daemon.log");
     #[allow(clippy::disallowed_types)]
     let stderr_stdio = std::fs::File::create(&log_path)

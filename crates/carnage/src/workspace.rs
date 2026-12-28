@@ -88,13 +88,88 @@ struct CargoTarget {
     src_path: PathBuf,
 }
 
+const CACHEDIR_TAG_CONTENT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by carnage.\n";
+
+fn resolve_cache_base_dir(
+    carnage_cache_dir: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(v) = carnage_cache_dir
+        && !v.is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    if let Some(v) = xdg_cache_home
+        && !v.is_empty()
+    {
+        return PathBuf::from(v).join("carnage");
+    }
+    if let Some(v) = home
+        && !v.is_empty()
+    {
+        return PathBuf::from(v).join(".cache").join("carnage");
+    }
+    temp_dir.join("carnage")
+}
+
+/// Base directory for all ephemeral carnage caches (`$CARNAGE_CACHE_DIR`,
+/// `$XDG_CACHE_HOME/carnage`, `$HOME/.cache/carnage`, or `<temp_dir>/carnage`).
+pub fn cache_base_dir() -> PathBuf {
+    let carnage_cache_dir = std::env::var("CARNAGE_CACHE_DIR").ok();
+    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_cache_base_dir(
+        carnage_cache_dir.as_deref(),
+        xdg_cache_home.as_deref(),
+        home.as_deref(),
+        std::env::temp_dir(),
+    )
+}
+
+/// First 16 hex chars of `blake3(canonical_ws_root)` — shared by `cache_dir`
+/// and `daemon::socket_path` so both always agree.
+pub fn workspace_hash(ws_root: &Path) -> String {
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let hash = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+    hash.as_str()[..16].to_string()
+}
+
+/// Out-of-repo per-workspace cache directory (`<cache_base_dir>/<ws-hash>`).
+pub fn cache_dir(ws_root: &Path) -> PathBuf {
+    cache_base_dir().join(workspace_hash(ws_root))
+}
+
+fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, String> {
+    let dir = base.join(workspace_hash(ws_root));
+    fs::create_dir_all(&dir).map_err(|e| format!("create cache dir {}: {e}", dir.display()))?;
+
+    let tag_path = base.join("CACHEDIR.TAG");
+    if !tag_path.exists() {
+        let _ = fs::write(&tag_path, CACHEDIR_TAG_CONTENT);
+    }
+    let no_index = base.join(".metadata_never_index");
+    if !no_index.exists() {
+        let _ = fs::write(&no_index, b"");
+    }
+
+    Ok(dir)
+}
+
+/// Ensure both the base cache directory (with `CACHEDIR.TAG` and
+/// `.metadata_never_index` markers) and the per-workspace subdir exist.
+pub fn ensure_cache_dir(ws_root: &Path) -> Result<PathBuf, String> {
+    ensure_cache_dir_in_base(&cache_base_dir(), ws_root)
+}
+
 impl WorkspaceState {
     pub fn state_path(root: &Path) -> PathBuf {
-        root.join(".carnage").join("state.json")
+        cache_dir(root).join("state.json")
     }
 
     pub fn capture_dir(root: &Path) -> PathBuf {
-        root.join(".carnage").join("rustc_args")
+        cache_dir(root).join("rustc_args")
     }
 
     pub fn load_cached(root: &Path) -> Option<Self> {
@@ -103,10 +178,15 @@ impl WorkspaceState {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = self.root.join(".carnage");
-        fs::create_dir_all(&dir).map_err(|e| format!("create .carnage dir: {e}"))?;
+        let dir = ensure_cache_dir(&self.root)?;
         let bytes = serde_json::to_vec(self).map_err(|e| format!("serialize state: {e}"))?;
-        fs::write(Self::state_path(&self.root), bytes).map_err(|e| format!("write state: {e}"))
+        let tmp_path = dir.join(format!("state.json.tmp.{}", std::process::id()));
+        let final_path = dir.join("state.json");
+        fs::write(&tmp_path, bytes).map_err(|e| format!("write temp state: {e}"))?;
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename state: {e}")
+        })
     }
 
     pub fn discover(workspace_dir: &Path) -> Result<Self, String> {
@@ -213,7 +293,7 @@ impl WorkspaceState {
                 }
         }
 
-        // Load any captured rustc invocations from `.carnage/rustc_args/`
+        // Load any captured rustc invocations from `<cache_dir>/rustc_args/`
         let mut rustc_invocations = BTreeMap::new();
         let cap_dir = Self::capture_dir(&meta.workspace_root);
         if let Ok(entries) = fs::read_dir(&cap_dir) {
@@ -357,5 +437,125 @@ mod tests {
 
         let cap = state.captured_rustc_for(&cinfo).expect("should match via CARGO_PKG_NAME");
         assert_eq!(cap.env.get("CARGO_PKG_VERSION").map(String::as_str), Some("0.1.0"));
+    }
+
+    #[test]
+    fn resolve_cache_base_dir_precedence() {
+        let tmp = PathBuf::from("/tmp/fallback");
+        assert_eq!(
+            resolve_cache_base_dir(Some("/custom"), Some("/xdg"), Some("/home/u"), tmp.clone()),
+            PathBuf::from("/custom")
+        );
+        assert_eq!(
+            resolve_cache_base_dir(Some(""), Some("/xdg"), Some("/home/u"), tmp.clone()),
+            PathBuf::from("/xdg/carnage")
+        );
+        assert_eq!(
+            resolve_cache_base_dir(None, Some(""), Some("/home/u"), tmp.clone()),
+            PathBuf::from("/home/u/.cache/carnage")
+        );
+        assert_eq!(
+            resolve_cache_base_dir(None, None, Some(""), tmp.clone()),
+            PathBuf::from("/tmp/fallback/carnage")
+        );
+        assert_eq!(
+            resolve_cache_base_dir(None, None, None, tmp),
+            PathBuf::from("/tmp/fallback/carnage")
+        );
+    }
+
+    #[test]
+    fn ensure_cache_dir_creates_markers_and_matches_socket_hash() {
+        let uniq = format!(
+            "carnage-cache-marker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = std::env::temp_dir().join(&uniq).join("cache-base");
+        let ws = std::env::temp_dir().join(&uniq).join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let ws_cache = ensure_cache_dir_in_base(&base, &ws).unwrap();
+        assert!(ws_cache.is_dir());
+
+        let tag_path = base.join("CACHEDIR.TAG");
+        assert!(tag_path.is_file());
+        let tag_contents = fs::read_to_string(&tag_path).unwrap();
+        assert_eq!(tag_contents, CACHEDIR_TAG_CONTENT);
+
+        let no_index = base.join(".metadata_never_index");
+        assert!(no_index.is_file());
+        assert_eq!(fs::read(&no_index).unwrap(), b"");
+
+        // Verify socket_path and cache_dir agree on the exact same 16-hex workspace hash.
+        let hash = workspace_hash(&ws);
+        assert_eq!(hash.len(), 16);
+        assert_eq!(
+            ws_cache.file_name().and_then(|s| s.to_str()),
+            Some(hash.as_str())
+        );
+        let sock = crate::daemon::socket_path(&ws);
+        assert_eq!(
+            sock.file_name().and_then(|s| s.to_str()),
+            Some(format!("brs-{hash}.sock").as_str())
+        );
+
+        // Also exercise public ensure_cache_dir directly and verify markers in the real base dir.
+        let real_ws_cache = ensure_cache_dir(&ws).unwrap();
+        assert!(real_ws_cache.is_dir());
+        assert!(cache_base_dir().join("CACHEDIR.TAG").is_file());
+        assert!(cache_base_dir().join(".metadata_never_index").is_file());
+        assert!(!ws.join(".carnage").exists());
+
+        let _ = fs::remove_dir_all(&real_ws_cache);
+        let _ = fs::remove_dir_all(std::env::temp_dir().join(&uniq));
+    }
+
+    #[test]
+    fn workspace_state_save_is_atomic_and_leaves_no_tmp_files() {
+        let uniq = format!(
+            "carnage-atomic-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(&ws).unwrap();
+
+        let state = WorkspaceState {
+            root: ws.clone(),
+            target_dir: ws.join("target"),
+            crates: BTreeMap::new(),
+            file_to_crate: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            stamps: BTreeMap::new(),
+            rustc_invocations: BTreeMap::new(),
+        };
+
+        state.save().unwrap();
+        let dir = cache_dir(&ws);
+        assert!(dir.join("state.json").is_file());
+        assert!(!ws.join(".carnage").exists());
+
+        // Ensure no leftover `.tmp` files exist in the cache dir.
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // Round-trip load succeeds.
+        let loaded = WorkspaceState::load_cached(&ws).expect("should load saved state");
+        assert_eq!(loaded.root, ws);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ws);
     }
 }

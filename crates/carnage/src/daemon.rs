@@ -105,9 +105,7 @@ pub enum DaemonResponse {
 }
 
 pub fn socket_path(workspace_dir: &Path) -> PathBuf {
-    let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-    let hash = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
-    let short = &hash.as_str()[..16];
+    let short = crate::workspace::workspace_hash(workspace_dir);
     std::env::temp_dir().join(format!("brs-{short}.sock"))
 }
 
@@ -522,8 +520,8 @@ struct ResidentWorker {
 impl ResidentWorker {
     fn new(workspace_dir: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-        let scratch_dir = root.join(".carnage").join("scratch");
-        fs::create_dir_all(&scratch_dir).map_err(|e| format!("create .carnage: {e}"))?;
+        let scratch_dir = crate::workspace::ensure_cache_dir(&root)?.join("scratch");
+        fs::create_dir_all(&scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
 
         // Ensure baseline workspace is compiled once with RUSTC_WORKSPACE_WRAPPER capture
         let (ok, stderr) = run_cargo_check_with_capture(&root)?;
@@ -564,7 +562,7 @@ impl ResidentWorker {
         let Some(drv) = self.driver.as_mut() else {
             return;
         };
-        let scratch_dir = self.root.join(".carnage").join("scratch");
+        let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
         let _ = fs::create_dir_all(&scratch_dir);
         for (crate_name, cinfo) in &self.state.crates {
             let Some(cap) = self.state.captured_rustc_for(cinfo) else {
@@ -827,7 +825,7 @@ impl ResidentWorker {
                 {
                     // Single-crate signature edit with zero impacted downstream crates:
                     // bypass Cargo completely and run direct `rustc --emit=metadata` to scratch/.
-                    let scratch_dir = self.root.join(".carnage").join("scratch");
+                    let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
                     let _ = fs::create_dir_all(&scratch_dir);
                     let (ok, stderr) = run_direct_rustc_check(&self.state, cinfo, &scratch_dir)?;
                     (ok, stderr, "daemon-symbol-direct")
@@ -921,7 +919,7 @@ impl ResidentWorker {
         }
 
         let rustc_t0 = Instant::now();
-        let scratch_dir = self.root.join(".carnage").join("scratch");
+        let scratch_dir = crate::workspace::ensure_cache_dir(&self.root)?.join("scratch");
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
 
         let mut skipped_rdeps = Vec::new();
@@ -1160,7 +1158,7 @@ impl ResidentWorker {
 
         // Step 1: Real rustc --emit=metadata (or resident carnage-driver) type/borrow check on ONLY the edited crate(s).
         let rustc_t0 = Instant::now();
-        let scratch_dir = self.root.join(".carnage").join("scratch");
+        let scratch_dir = crate::workspace::ensure_cache_dir(&self.root)?.join("scratch");
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
         let changed_fn_names: Vec<String> =
             changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();
@@ -2820,6 +2818,97 @@ mod tests {
         assert!(r2.fallback_reason.is_none());
         assert!(r2.tests_run.is_empty());
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn check_and_test_write_zero_files_to_workspace_dot_carnage() {
+        let uniq = format!(
+            "carnage-no-repo-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        let crate_dir = ws.join("sample");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"sample\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = crate_dir.join("src/lib.rs");
+        let orig = r#"pub fn add_one(x: i32) -> i32 {
+    x + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works() {
+        assert_eq!(add_one(41), 42);
+    }
+}
+"#;
+        fs::write(&lib_rs, orig).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+
+        // 1. Baseline test run.
+        let t0 = daemon.test().unwrap();
+        assert!(t0.ok, "baseline test failed: {}", t0.stderr);
+        assert!(
+            !ws.join(".carnage").exists(),
+            "daemon test must not create ws/.carnage"
+        );
+
+        // 2. Concrete body edit -> daemon check + daemon test.
+        let edit1 = orig.replace("x + 1", "x + (2 - 1)");
+        fs::write(&lib_rs, &edit1).unwrap();
+        let c1 = daemon.check().unwrap();
+        assert!(c1.ok, "daemon check failed: {}", c1.stderr);
+        assert!(
+            !ws.join(".carnage").exists(),
+            "daemon check must not create ws/.carnage"
+        );
+
+        let edit2 = orig.replace("x + 1", "x + (3 - 2)");
+        fs::write(&lib_rs, &edit2).unwrap();
+        let t1 = daemon.test().unwrap();
+        assert!(t1.ok, "daemon scoped test failed: {}", t1.stderr);
+        assert!(
+            !ws.join(".carnage").exists(),
+            "daemon scoped test must not create ws/.carnage"
+        );
+
+        // 3. Direct `check::run_check` warm fast-path (writes state.json + scratch/ into cache_dir).
+        let state = WorkspaceState::discover(&ws).unwrap();
+        state.save().unwrap();
+        let edit3 = orig.replace("x + 1", "x + (4 - 3)");
+        fs::write(&lib_rs, &edit3).unwrap();
+        let c2 = crate::check::run_check(&ws).unwrap();
+        assert!(c2.ok, "run_check failed: {}", c2.stderr);
+        assert_eq!(c2.mode, "body-only");
+
+        // Zero files in ws/.carnage/; cache artifacts live strictly under cache_dir(&ws).
+        assert!(
+            !ws.join(".carnage").exists(),
+            "ws/.carnage must not exist after check and test"
+        );
+        let cache = crate::workspace::cache_dir(&ws);
+        assert!(cache.join("state.json").is_file());
+        assert!(cache.join("scratch").is_dir());
+
+        let _ = fs::remove_dir_all(&cache);
         let _ = fs::remove_dir_all(&ws);
     }
 }

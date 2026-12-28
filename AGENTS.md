@@ -43,5 +43,5 @@ When improving `carnage`, rerun `bench` and `oss_bench` and update `README.md` +
 4. Iterate with `carnage check` / `carnage test`; run `cargo test --workspace` before committing.
 
 ## Invariants
-- Fast-path `carnage check` writes only to `.carnage/scratch/` and never mutates `target/`.
+- Fast-path `carnage check` writes only to `~/.cache/carnage/<ws-hash>/scratch/` and never mutates `target/` or the workspace `.carnage/` directory.
 - Signature, visibility, generic, `#[inline]`, `const`, `async`, RPIT, macro, `static`/`const`, and syntax edits fail closed to `cargo` (`docs/soundness.md`).

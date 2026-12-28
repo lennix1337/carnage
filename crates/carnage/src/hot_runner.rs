@@ -483,9 +483,9 @@ impl Drop for HotRunner {
 }
 
 impl HotRunner {
-    /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `.carnage/hot_runner/`.
+    /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `<cache_dir>/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
-        let shadow_root = state.root.join(".carnage").join("hot_runner");
+        let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let crates_dir = shadow_root.join("crates");
         fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
 
@@ -770,7 +770,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
         let (fn_path, item_fn) = resolve_patch_fn_item(crate_name, &lib_src, src_dir, qual_fn)?;
 
-        let shadow_root = state.root.join(".carnage").join("hot_runner");
+        let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let dst_crate_dir = shadow_root.join("crates").join(crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
         fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;

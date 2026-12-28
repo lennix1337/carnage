@@ -7,7 +7,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
-use crate::workspace::{CapturedRustc, CrateInfo, WorkspaceState, read_file_stamp};
+use crate::workspace::{
+    CapturedRustc, CrateInfo, WorkspaceState, ensure_cache_dir, read_file_stamp,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckReport {
@@ -128,12 +130,13 @@ pub fn cargo_lock_offline_flags(root: &Path) -> Vec<&'static str> {
 }
 
 /// Run `cargo check --workspace` with `RUSTC_WORKSPACE_WRAPPER=carnage` so exact rustc args are captured.
-/// Uses an isolated `CARGO_TARGET_DIR` (`.carnage/capture-target`) so wrapped `check` never thrashes
+/// Uses an isolated `CARGO_TARGET_DIR` (`<cache_dir>/capture-target`) so wrapped `check` never thrashes
 /// the user's main `target/` fingerprints used by `cargo test` / `cargo build`.
 pub fn run_cargo_check_with_capture(root: &Path) -> Result<(bool, String), String> {
+    let cache = ensure_cache_dir(root)?;
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
-    let capture_target = root.join(".carnage").join("capture-target");
+    let capture_target = cache.join("capture-target");
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new("cargo");
     cmd.arg("check");
@@ -172,7 +175,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
 
     let Some(mut state) = WorkspaceState::load_cached(&root) else {
-        return cold_full_check(&root, "cold cache (no .carnage/state.json)", total_t0);
+        return cold_full_check(&root, "cold cache (no cached state.json)", total_t0);
     };
 
     let gate_t0 = Instant::now();
@@ -266,7 +269,7 @@ pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
     }
 
     let rustc_t0 = Instant::now();
-    let scratch_dir = state.root.join(".carnage").join("scratch");
+    let scratch_dir = ensure_cache_dir(&state.root)?.join("scratch");
     fs::create_dir_all(&scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
 
     let mut skipped_rdeps = Vec::new();
