@@ -171,6 +171,11 @@ fn resolve_in_items(
                         "function {qual_fn} is private inside submodule and not addressable from crate root"
                     ));
                 }
+                if f.sig.unsafety.is_some() {
+                    return Err(format!(
+                        "function {qual_fn} is unsafe and not patch-eligible"
+                    ));
+                }
                 check_fn_isolation_eligibility(f)
                     .map_err(|r| format!("function {qual_fn} is not patch-eligible: {r}"))?;
                 return Ok(f.clone());
@@ -1040,7 +1045,10 @@ fn transform_crate_lib(
 
     for item in &file.items {
         match item {
-            Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
+            Item::Fn(item_fn)
+                if item_fn.sig.unsafety.is_none()
+                    && check_fn_isolation_eligibility(item_fn).is_ok() =>
+            {
                 let fn_slot_spec = if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {
                     Some((
                         params,

@@ -79,6 +79,10 @@ dep windows_x86_64_gnu
 dep windows_x86_64_gnullvm
 dep windows_x86_64_msvc
 dep zmij
+monolith crates/carnage/src/analyze.rs
+monolith crates/carnage/src/daemon.rs
+monolith crates/carnage/src/header.rs
+monolith crates/carnage/src/hot_runner.rs
 panic crates/carnage/src/bin/stress.rs::generate_workspace
 panic crates/carnage/src/bin/stress.rs::main
 panic crates/carnage/src/bin/stress.rs::percentile_ms

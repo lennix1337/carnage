@@ -159,7 +159,7 @@ fn print_usage() {
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
     eprintln!("  compare        Benchmark cargo vs carnage side-by-side on this workspace");
     eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");
-    eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --check)");
+    eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update, --check)");
 }
 
 fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
@@ -238,6 +238,7 @@ fn main() -> ExitCode {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let mut force = false;
     let mut do_init = false;
+    let mut do_update = false;
     let mut check_only = false;
     let mut test_args: Vec<String> = Vec::new();
     let mut bin_name: Option<String> = None;
@@ -328,8 +329,12 @@ fn main() -> ExitCode {
                 verbose = true;
                 i += 1;
             }
-            "--force" | "--update" => {
+            "--force" => {
                 force = true;
+                i += 1;
+            }
+            "--update" => {
+                do_update = true;
                 i += 1;
             }
             "--init" => {
@@ -364,29 +369,51 @@ fn main() -> ExitCode {
                 eprintln!("carnage ratchet --init error: {e}");
                 return ExitCode::from(1);
             }
-            match analyze::run_ratchet(&ws_dir, do_init || force, check_only) {
+            match analyze::run_ratchet(&ws_dir, do_init || do_update || force, check_only) {
                 Ok(res) => {
                     if json_out {
                         println!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else if res.ok {
+                        let breakdown = analyze::format_category_breakdown(&res.category_counts);
                         if res.tightened {
                             if check_only {
-                                println!(
-                                    "carnage ratchet: OK ({} -> {}, {} fixed; --check read-only)",
-                                    res.baseline_count,
-                                    res.current_count,
-                                    res.fixed.len()
-                                );
-                            } else {
+                                if breakdown.is_empty() {
+                                    println!(
+                                        "carnage ratchet: OK ({} -> {}, {} fixed; --check read-only)",
+                                        res.baseline_count,
+                                        res.current_count,
+                                        res.fixed.len()
+                                    );
+                                } else {
+                                    println!(
+                                        "carnage ratchet: OK ({} -> {}, {} fixed; --check read-only: {breakdown})",
+                                        res.baseline_count,
+                                        res.current_count,
+                                        res.fixed.len()
+                                    );
+                                }
+                            } else if breakdown.is_empty() {
                                 println!(
                                     "carnage ratchet: TIGHTENED ({} -> {}, {} fixed)",
                                     res.baseline_count,
                                     res.current_count,
                                     res.fixed.len()
                                 );
+                            } else {
+                                println!(
+                                    "carnage ratchet: TIGHTENED ({} -> {}, {} fixed: {breakdown})",
+                                    res.baseline_count,
+                                    res.current_count,
+                                    res.fixed.len()
+                                );
                             }
-                        } else {
+                        } else if breakdown.is_empty() {
                             println!("carnage ratchet: OK ({} entries)", res.current_count);
+                        } else {
+                            println!(
+                                "carnage ratchet: OK ({} entries: {breakdown})",
+                                res.current_count
+                            );
                         }
                     } else {
                         eprintln!(

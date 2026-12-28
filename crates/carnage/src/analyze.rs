@@ -6,12 +6,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use quote::ToTokens;
 use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
     Attribute, Block, Expr, ExprMacro, ExprMethodCall, ExprPath, ImplItem, Item, ItemFn, ItemImpl,
-    ItemMod, ItemUse, Signature, UseTree, Visibility,
+    ItemMod, ItemUse, Signature, StmtMacro, UseTree, Visibility,
 };
 
 use crate::gate::check_sig_and_body_eligibility;
@@ -71,6 +72,12 @@ pub struct AnalyzeReport {
     pub unsafe_sites: BTreeSet<String>,
     #[serde(skip)]
     pub panic_locations: BTreeSet<String>,
+    #[serde(skip)]
+    pub monolith_files: BTreeSet<String>,
+    #[serde(skip)]
+    pub correctness_sites: BTreeSet<String>,
+    #[serde(skip)]
+    pub perf_sites: BTreeSet<String>,
 }
 
 impl AnalyzeReport {
@@ -105,6 +112,18 @@ impl AnalyzeReport {
         for loc in &self.panic_locations {
             let loc = loc.replace('\\', "/");
             keys.insert(format!("panic {loc}"));
+        }
+        for path in &self.monolith_files {
+            let path = path.replace('\\', "/");
+            keys.insert(format!("monolith {path}"));
+        }
+        for loc in &self.correctness_sites {
+            let loc = loc.replace('\\', "/");
+            keys.insert(format!("correctness {loc}"));
+        }
+        for loc in &self.perf_sites {
+            let loc = loc.replace('\\', "/");
+            keys.insert(format!("perf {loc}"));
         }
         keys
     }
@@ -321,6 +340,20 @@ fn collect_use_paths(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<Vec
     }
 }
 
+const MONOLITH_LINE_LIMIT: usize = 1500;
+const LARGE_INLINE_ALWAYS_STMTS: usize = 25;
+
+fn has_inline_always_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("inline") {
+            return false;
+        }
+        let tokens = attr.meta.to_token_stream().to_string();
+        let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "inline(always)"
+    })
+}
+
 struct AstAuditVisitor<'a> {
     crate_name: &'a str,
     rel_file: &'a str,
@@ -332,6 +365,8 @@ struct AstAuditVisitor<'a> {
     panic_sites: usize,
     unsafe_sites: BTreeSet<String>,
     panic_locations: BTreeSet<String>,
+    correctness_sites: BTreeSet<String>,
+    perf_sites: BTreeSet<String>,
     velocity_hotspots: Vec<VelocityHotspot>,
     /// pattern -> (count, first_start_line, first_end_line, suggestion)
     io_hits: BTreeMap<&'static str, (usize, usize, usize, &'static str)>,
@@ -353,6 +388,22 @@ impl<'a> AstAuditVisitor<'a> {
     fn record_panic(&mut self) {
         self.panic_sites += 1;
         self.panic_locations.insert(self.location_key());
+    }
+
+    fn record_dbg(&mut self) {
+        if let Some(fn_name) = &self.current_fn {
+            self.correctness_sites
+                .insert(format!("{}::{fn_name}::dbg", self.rel_file));
+        }
+    }
+
+    fn check_large_inline_always(&mut self, attrs: &[Attribute], sig: &Signature, block: &Block) {
+        if has_inline_always_attr(attrs) && block.stmts.len() > LARGE_INLINE_ALWAYS_STMTS {
+            self.perf_sites.insert(format!(
+                "{}::{}::large_inline_always",
+                self.rel_file, sig.ident
+            ));
+        }
     }
 
     fn record_io(&mut self, pat: &'static str, suggestion: &'static str, span: proc_macro2::Span) {
@@ -381,6 +432,7 @@ impl<'a> AstAuditVisitor<'a> {
         if sig.unsafety.is_some() {
             self.record_unsafe();
         }
+        self.check_large_inline_always(attrs, sig, block);
         match check_sig_and_body_eligibility(vis, attrs, sig, block) {
             Ok(()) => self.isolated_fns += 1,
             Err(reason) => {
@@ -472,8 +524,11 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                         &method.block,
                         method.span(),
                     );
-                } else if method.sig.unsafety.is_some() {
-                    self.record_unsafe();
+                } else {
+                    if method.sig.unsafety.is_some() {
+                        self.record_unsafe();
+                    }
+                    self.check_large_inline_always(&method.attrs, &method.sig, &method.block);
                 }
                 syn::visit::visit_block(self, &method.block);
                 self.current_fn = prev_fn;
@@ -541,9 +596,24 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         syn::visit::visit_expr_method_call(self, node);
     }
 
+    fn visit_stmt_macro(&mut self, node: &'ast StmtMacro) {
+        if node
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "dbg")
+        {
+            self.record_dbg();
+        }
+        syn::visit::visit_stmt_macro(self, node);
+    }
+
     fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
         if let Some(ident) = node.mac.path.segments.last().map(|s| s.ident.to_string()) {
-            if matches!(ident.as_str(), "panic" | "todo" | "unimplemented") {
+            if ident.as_str() == "dbg" {
+                self.record_dbg();
+            } else if matches!(ident.as_str(), "panic" | "todo" | "unimplemented") {
                 self.record_panic();
             } else if matches!(ident.as_str(), "include_str" | "include_bytes" | "include")
                 && node.mac.tokens.to_string().contains("\"../")
@@ -622,28 +692,21 @@ struct DependencyAudit {
     proc_macro_names: BTreeSet<String>,
 }
 
-fn query_dependencies(workspace: &Path) -> DependencyAudit {
-    let empty = DependencyAudit {
-        dep_count: 0,
-        proc_macro_deps: 0,
-        dep_names: BTreeSet::new(),
-        proc_macro_names: BTreeSet::new(),
-    };
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version", "1"])
-        .current_dir(workspace);
-    if workspace.join("Cargo.lock").exists() {
-        cmd.args(["--locked", "--offline"]);
-    }
-    let Ok(out) = cmd.output() else {
-        return empty;
-    };
+fn host_target_triple() -> Option<String> {
+    let out = Command::new("rustc").arg("-vV").output().ok()?;
     if !out.status.success() {
-        return empty;
+        return None;
     }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return empty;
-    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_cargo_metadata(stdout: &[u8]) -> Option<DependencyAudit> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
     let member_ids: BTreeSet<String> = val
         .get("workspace_members")
         .and_then(|v| v.as_array())
@@ -689,23 +752,185 @@ fn query_dependencies(workspace: &Path) -> DependencyAudit {
             }
         }
     }
-    DependencyAudit {
+    Some(DependencyAudit {
         dep_count,
         proc_macro_deps,
         dep_names,
         proc_macro_names,
+    })
+}
+
+fn run_cargo_metadata(workspace: &Path, extra_args: &[&str]) -> Option<DependencyAudit> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version", "1"])
+        .args(extra_args)
+        .current_dir(workspace);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
     }
+    parse_cargo_metadata(&out.stdout)
+}
+
+fn is_dep_table_header(header: &str) -> bool {
+    matches!(
+        header,
+        "[dependencies]"
+            | "[dev-dependencies]"
+            | "[build-dependencies]"
+            | "[workspace.dependencies]"
+    ) || (header.starts_with("[target.")
+        && (header.ends_with(".dependencies]")
+            || header.ends_with(".dev-dependencies]")
+            || header.ends_with(".build-dependencies]")))
+}
+
+fn parse_cargo_toml_dep_names(raw: &str, out: &mut BTreeSet<String>) {
+    let mut in_dep_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_dep_section = is_dep_table_header(trimmed);
+            for prefix in [
+                "[dependencies.",
+                "[dev-dependencies.",
+                "[build-dependencies.",
+                "[workspace.dependencies.",
+            ] {
+                if let Some(rest) = trimmed
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(']'))
+                {
+                    let name = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !name.is_empty() {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if in_dep_section
+            && let Some((k, _)) = trimmed.split_once('=')
+        {
+            let name = k.trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() {
+                out.insert(name.to_string());
+            }
+        }
+    }
+}
+
+fn parse_cargo_lock_dep_names(raw: &str, member_names: &BTreeSet<String>) -> (usize, BTreeSet<String>) {
+    let mut count = 0usize;
+    let mut names = BTreeSet::new();
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            in_pkg = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_pkg = false;
+            continue;
+        }
+        if in_pkg
+            && let Some(rest) = trimmed.strip_prefix("name = ")
+        {
+            let name = rest.trim().trim_matches('"');
+            if !name.is_empty() && !member_names.contains(name) {
+                count += 1;
+                names.insert(name.to_string());
+            }
+            in_pkg = false;
+        }
+    }
+    (count, names)
+}
+
+fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> DependencyAudit {
+    let member_names: BTreeSet<String> = state.crates.keys().cloned().collect();
+    let lock_path = workspace.join("Cargo.lock");
+    if let Ok(lock_raw) = fs::read_to_string(&lock_path) {
+        let (dep_count, dep_names) = parse_cargo_lock_dep_names(&lock_raw, &member_names);
+        if dep_count > 0 {
+            return DependencyAudit {
+                dep_count,
+                proc_macro_deps: 0,
+                dep_names,
+                proc_macro_names: BTreeSet::new(),
+            };
+        }
+    }
+
+    let mut dep_names = BTreeSet::new();
+    if let Ok(root_toml) = fs::read_to_string(workspace.join("Cargo.toml")) {
+        parse_cargo_toml_dep_names(&root_toml, &mut dep_names);
+    }
+    for info in state.crates.values() {
+        if let Ok(toml_raw) = fs::read_to_string(info.manifest_dir.join("Cargo.toml")) {
+            parse_cargo_toml_dep_names(&toml_raw, &mut dep_names);
+        }
+    }
+    dep_names.retain(|n| !member_names.contains(n));
+    let dep_count = dep_names.len();
+    DependencyAudit {
+        dep_count,
+        proc_macro_deps: 0,
+        dep_names,
+        proc_macro_names: BTreeSet::new(),
+    }
+}
+
+fn query_dependencies(workspace: &Path, state: &WorkspaceState) -> DependencyAudit {
+    let has_lock = workspace.join("Cargo.lock").exists();
+    if has_lock {
+        if let Some(audit) = run_cargo_metadata(workspace, &["--locked", "--offline"]) {
+            return audit;
+        }
+        if let Some(host) = host_target_triple() {
+            if let Some(audit) = run_cargo_metadata(
+                workspace,
+                &["--locked", "--offline", "--filter-platform", &host],
+            ) {
+                return audit;
+            }
+            if let Some(audit) =
+                run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host])
+            {
+                return audit;
+            }
+        }
+    } else {
+        if let Some(audit) = run_cargo_metadata(workspace, &["--offline"]) {
+            return audit;
+        }
+        if let Some(host) = host_target_triple()
+            && let Some(audit) =
+                run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host])
+        {
+            return audit;
+        }
+    }
+
+    parse_dependencies_fallback(workspace, state)
 }
 
 pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let state = WorkspaceState::discover(workspace)?;
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let dep_audit = query_dependencies(workspace);
+    let dep_audit = query_dependencies(workspace, &state);
     let mut isolated_fns = 0usize;
     let mut unsafe_blocks = 0usize;
     let mut panic_sites = 0usize;
     let mut unsafe_sites = BTreeSet::new();
     let mut panic_locations = BTreeSet::new();
+    let mut monolith_files = BTreeSet::new();
+    let mut correctness_sites = BTreeSet::new();
+    let mut perf_sites = BTreeSet::new();
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
 
@@ -744,6 +969,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             if is_test_file {
                 continue;
             }
+            if src.lines().count() > MONOLITH_LINE_LIMIT {
+                monolith_files.insert(rel.clone());
+            }
             let skip_sans_io = rel.contains("/bin/") || rel.ends_with("/main.rs");
             crate_pub_items += count_pub_items(&parsed.items);
 
@@ -758,6 +986,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 panic_sites: 0,
                 unsafe_sites: BTreeSet::new(),
                 panic_locations: BTreeSet::new(),
+                correctness_sites: BTreeSet::new(),
+                perf_sites: BTreeSet::new(),
                 velocity_hotspots: Vec::new(),
                 io_hits: BTreeMap::new(),
             };
@@ -775,6 +1005,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             panic_sites += visitor.panic_sites;
             unsafe_sites.extend(visitor.unsafe_sites);
             panic_locations.extend(visitor.panic_locations);
+            correctness_sites.extend(visitor.correctness_sites);
+            perf_sites.extend(visitor.perf_sites);
             velocity_hotspots.extend(visitor.velocity_hotspots);
             for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
                 sans_io_hotspots.push(SansIoHotspot {
@@ -824,6 +1056,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         proc_macro_names: dep_audit.proc_macro_names,
         unsafe_sites,
         panic_locations,
+        monolith_files,
+        correctness_sites,
+        perf_sites,
     })
 }
 
@@ -838,6 +1073,26 @@ pub struct RatchetResult {
     pub current_count: usize,
     pub regressions: Vec<String>,
     pub fixed: Vec<String>,
+    pub category_counts: BTreeMap<String, usize>,
+}
+
+pub fn count_ratchet_categories(keys: &BTreeSet<String>) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for k in keys {
+        if let Some(cat) = k.split_whitespace().next() {
+            *counts.entry(cat.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+pub fn format_category_breakdown(counts: &BTreeMap<String, usize>) -> String {
+    counts
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(cat, count)| format!("{count} {cat}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn format_ratchet_txt(keys: &BTreeSet<String>) -> String {
@@ -872,6 +1127,7 @@ pub fn evaluate_ratchet(
         current_count: current.len(),
         regressions,
         fixed,
+        category_counts: count_ratchet_categories(current),
     }
 }
 
@@ -914,6 +1170,7 @@ pub fn run_ratchet(
             current_count: current.len(),
             regressions: Vec::new(),
             fixed: Vec::new(),
+            category_counts: count_ratchet_categories(&current),
         });
     }
 
@@ -977,6 +1234,8 @@ mod tests {
             panic_sites: 0,
             unsafe_sites: BTreeSet::new(),
             panic_locations: BTreeSet::new(),
+            correctness_sites: BTreeSet::new(),
+            perf_sites: BTreeSet::new(),
             velocity_hotspots: Vec::new(),
             io_hits: BTreeMap::new(),
         };
@@ -1049,6 +1308,9 @@ mod tests {
             proc_macro_names: BTreeSet::from(["serde_derive".to_string()]),
             unsafe_sites: BTreeSet::from(["src/ffi.rs::call_c".to_string()]),
             panic_locations: BTreeSet::from(["src/parse.rs::parse_hdr".to_string()]),
+            monolith_files: BTreeSet::new(),
+            correctness_sites: BTreeSet::new(),
+            perf_sites: BTreeSet::new(),
         };
 
         let keys = report.ratchet_keys();
@@ -1298,5 +1560,199 @@ mod tests {
         assert!(
             check_pub_fanout_hotspot("leaf-crate", "crates/leaf/src/lib.rs", 50, 1).is_none()
         );
+    }
+
+    #[test]
+    fn dep_count_parses_target_deps_and_cargo_lock_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_dep_count_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        // Using synthetic non-existent crate names forces offline `cargo metadata` to fail
+        // so we test the static Cargo.toml (`[dependencies]` + `[target.'cfg(...)'.dependencies]`)
+        // and Cargo.lock fallback deterministically on any machine.
+        fs::write(
+            tmp.join("Cargo.toml"),
+            r#"[package]
+name = "demo_deps"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fake_bytemuck_dep = "99.0.0"
+fake_serde_dep = { version = "99.0.0", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+fake_metal_dep = "99.0.0"
+fake_objc_dep = "99.0.0"
+"#,
+        )
+        .unwrap();
+        fs::write(tmp.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+
+        let report_toml = run_analyze(&tmp).unwrap();
+        assert_eq!(report_toml.dep_count, 4);
+        assert!(report_toml.dep_names.contains("fake_bytemuck_dep"));
+        assert!(report_toml.dep_names.contains("fake_serde_dep"));
+        assert!(report_toml.dep_names.contains("fake_metal_dep"));
+        assert!(report_toml.dep_names.contains("fake_objc_dep"));
+
+        // With Cargo.lock, fallback counts non-member [[package]] entries.
+        fs::write(
+            tmp.join("Cargo.lock"),
+            r#"version = 3
+
+[[package]]
+name = "demo_deps"
+version = "0.1.0"
+
+[[package]]
+name = "fake_bytemuck_dep"
+version = "99.0.0"
+
+[[package]]
+name = "fake_serde_dep"
+version = "99.0.0"
+
+[[package]]
+name = "fake_metal_dep"
+version = "99.0.0"
+"#,
+        )
+        .unwrap();
+        let report_lock = run_analyze(&tmp).unwrap();
+        assert_eq!(report_lock.dep_count, 3);
+        assert!(report_lock.dep_names.contains("fake_bytemuck_dep"));
+        assert!(report_lock.dep_names.contains("fake_serde_dep"));
+        assert!(report_lock.dep_names.contains("fake_metal_dep"));
+        assert!(!report_lock.dep_names.contains("demo_deps"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ratchet_update_writes_only_ratchet_txt_and_reports_category_breakdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_ratchet_update_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"mini_upd\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+        fs::write(tmp.join("CARNAGE.md"), "custom carnage doc\n").unwrap();
+        fs::write(tmp.join("clippy.toml"), "# custom clippy\n").unwrap();
+
+        let res = run_ratchet(&tmp, true, false).unwrap();
+        assert!(res.ok);
+        assert!(tmp.join(".carnage/ratchet.txt").exists());
+        assert_eq!(
+            fs::read_to_string(tmp.join("CARNAGE.md")).unwrap(),
+            "custom carnage doc\n",
+            "ratchet update must not overwrite CARNAGE.md"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join("clippy.toml")).unwrap(),
+            "# custom clippy\n",
+            "ratchet update must not overwrite clippy.toml"
+        );
+        assert_eq!(res.category_counts.get("build_config"), Some(&3));
+        assert_eq!(
+            format_category_breakdown(&res.category_counts),
+            "3 build_config"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ratchet_new_rules_detect_monolith_dbg_and_large_inline_always() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_new_rules_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"rules_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        // Build a 26-statement #[inline(always)] fn + a small #[inline(always)] fn + dbg! in prod and test.
+        let mut big_body = String::new();
+        for idx in 0..26 {
+            big_body.push_str(&format!("    let v{idx} = {idx}usize;\n"));
+        }
+        big_body.push_str("    v25\n");
+
+        let mut big_file = format!(
+            r#"pub mod sub;
+
+#[inline(always)]
+pub fn huge_inlined() -> usize {{
+{big_body}}}
+
+#[inline(always)]
+pub fn tiny_inlined(x: usize) -> usize {{
+    x + 1
+}}
+
+#[inline]
+pub fn huge_regular_inline() -> usize {{
+{big_body}}}
+
+pub fn prod_dbg_stmt(x: usize) -> usize {{
+    dbg!(x);
+    x
+}}
+
+pub fn prod_dbg_expr(x: usize) -> usize {{
+    let y = dbg!(x);
+    y
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn test_dbg_ignored() {{
+        dbg!(123);
+    }}
+}}
+"#
+        );
+        // Pad lib.rs past 1500 lines to trigger `monolith`.
+        for _ in 0..1505 {
+            big_file.push_str("// pad\n");
+        }
+        fs::write(tmp.join("src/lib.rs"), &big_file).unwrap();
+        fs::write(tmp.join("src/sub.rs"), "pub fn small() -> usize { 1 }\n").unwrap();
+
+        let report = run_analyze(&tmp).unwrap();
+        let keys = report.ratchet_keys();
+
+        assert!(keys.contains("monolith src/lib.rs"));
+        assert!(!keys.contains("monolith src/sub.rs"));
+
+        assert!(keys.contains("correctness src/lib.rs::prod_dbg_stmt::dbg"));
+        assert!(keys.contains("correctness src/lib.rs::prod_dbg_expr::dbg"));
+        assert!(!keys.iter().any(|k| k.contains("test_dbg_ignored")));
+
+        assert!(keys.contains("perf src/lib.rs::huge_inlined::large_inline_always"));
+        assert!(!keys.contains("perf src/lib.rs::tiny_inlined::large_inline_always"));
+        assert!(!keys.contains("perf src/lib.rs::huge_regular_inline::large_inline_always"));
+
+        let counts = count_ratchet_categories(&keys);
+        assert_eq!(counts.get("monolith"), Some(&1));
+        assert_eq!(counts.get("correctness"), Some(&2));
+        assert_eq!(counts.get("perf"), Some(&1));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

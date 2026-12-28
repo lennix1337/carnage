@@ -169,7 +169,15 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
 fn has_export_or_inline_attr(attrs: &[Attribute]) -> bool {
     for attr in attrs {
         let path = attr.path();
-        if path.is_ident("doc") || path.is_ident("allow") {
+        if path.is_ident("doc")
+            || path.is_ident("allow")
+            || path.is_ident("expect")
+            || path.is_ident("warn")
+            || path.is_ident("cfg")
+            || path.is_ident("must_use")
+            || path.is_ident("cold")
+            || path.is_ident("deprecated")
+        {
             continue;
         }
         if path.is_ident("inline") {
@@ -181,7 +189,27 @@ fn has_export_or_inline_attr(attrs: &[Attribute]) -> bool {
             }
             return true;
         }
-        // Any other attribute (`#[no_mangle]`, `#[export_name]`, `#[cfg]`, `#[test]`, proc macros) -> fail closed.
+        // Any other attribute (`#[no_mangle]`, `#[export_name]`, `#[cfg_attr]`, `#[track_caller]`,
+        // `#[link_section]`, `#[target_feature]`, `#[test]`, proc macros) -> fail closed.
+        return true;
+    }
+    false
+}
+
+fn has_non_lifetime_generics(generics: &syn::Generics) -> bool {
+    if generics
+        .params
+        .iter()
+        .any(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
+    {
+        return true;
+    }
+    if let Some(wc) = &generics.where_clause
+        && wc
+            .predicates
+            .iter()
+            .any(|p| !matches!(p, syn::WherePredicate::Lifetime(_)))
+    {
         return true;
     }
     false
@@ -201,13 +229,10 @@ pub fn check_sig_and_body_eligibility(
     if sig.asyncness.is_some() {
         return Err("async fn");
     }
-    if sig.unsafety.is_some() {
-        return Err("unsafe fn");
-    }
     if sig.abi.is_some() {
         return Err("non-Rust ABI");
     }
-    if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
+    if has_non_lifetime_generics(&sig.generics) {
         return Err("generic fn");
     }
     if has_impl_trait_in_sig(sig) {
@@ -1171,6 +1196,83 @@ macro_rules! bump {
                 &fingerprint_source(tait_base).unwrap(),
                 &fingerprint_source(tait_edit).unwrap(),
             ),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn unsafe_cfg_allow_and_lifetime_only_generics_are_eligible_for_body_isolation() {
+        let parse_fn = |code: &str| -> ItemFn { syn::parse_str(code).unwrap() };
+
+        // Allowed: unsafe fn
+        let f_unsafe = parse_fn("pub unsafe fn raw_add(a: i64, b: i64) -> i64 { a + b }");
+        assert_eq!(check_fn_isolation_eligibility(&f_unsafe), Ok(()));
+
+        // Allowed: #[cfg(...)], #[allow(...)], #[expect(...)], #[warn(...)], #[must_use], #[cold], #[deprecated]
+        let f_cfg = parse_fn("#[cfg(target_os = \"macos\")] pub fn mac_only(x: i64) -> i64 { x + 1 }");
+        assert_eq!(check_fn_isolation_eligibility(&f_cfg), Ok(()));
+
+        let f_allow = parse_fn("#[allow(dead_code)] #[must_use] #[cold] fn helper(x: i64) -> i64 { x }");
+        assert_eq!(check_fn_isolation_eligibility(&f_allow), Ok(()));
+
+        // Allowed: lifetime-only generics (including lifetime where-bounds)
+        let f_lt = parse_fn("pub fn first<'a>(x: &'a str) -> &'a str { x }");
+        assert_eq!(check_fn_isolation_eligibility(&f_lt), Ok(()));
+
+        let f_lt_where = parse_fn("pub fn pick<'a, 'b>(x: &'a str, _y: &'b str) -> &'a str where 'b: 'a { x }");
+        assert_eq!(check_fn_isolation_eligibility(&f_lt_where), Ok(()));
+
+        // Still disallowed: #[inline], #[cfg_attr(...)], type/const generics, type where-bounds, const fn
+        let f_inline = parse_fn("#[inline] fn fast(x: i64) -> i64 { x }");
+        assert!(check_fn_isolation_eligibility(&f_inline).is_err());
+
+        let f_cfg_attr = parse_fn("#[cfg_attr(release, inline)] fn maybe_inline(x: i64) -> i64 { x }");
+        assert!(check_fn_isolation_eligibility(&f_cfg_attr).is_err());
+
+        let f_type_gen = parse_fn("fn generic<T>(x: T) -> T { x }");
+        assert!(check_fn_isolation_eligibility(&f_type_gen).is_err());
+
+        let f_const_gen = parse_fn("fn const_gen<const N: usize>() -> usize { N }");
+        assert!(check_fn_isolation_eligibility(&f_const_gen).is_err());
+
+        let f_where_type = parse_fn("fn where_ty<'a>(x: &'a str) -> &'a str where &'a str: Copy { x }");
+        assert!(check_fn_isolation_eligibility(&f_where_type).is_err());
+
+        let f_const = parse_fn("const fn c() -> u32 { 1 }");
+        assert!(check_fn_isolation_eligibility(&f_const).is_err());
+
+        // Body edits on unsafe / #[cfg] / lifetime-only fns are BodyOnly (iface_hash unchanged)
+        let src = r#"
+#[cfg(target_os = "macos")]
+pub unsafe fn raw_len<'a>(s: &'a str) -> usize {
+    s.len()
+}
+"#;
+        let fp_base = fingerprint_source(src).unwrap();
+        let fp_body = fingerprint_source(&src.replace("s.len()", "s.len() + 1")).unwrap();
+        assert_eq!(fp_base.interface_hash, fp_body.interface_hash);
+        assert_eq!(
+            evaluate_gate(&fp_base, &fp_body),
+            GateDecision::BodyOnly {
+                changed_fns: vec!["raw_len".into()]
+            }
+        );
+
+        // Changing #[cfg(...)] or `unsafe` MUST change interface_hash and trigger Fallback
+        let fp_cfg_changed = fingerprint_source(
+            &src.replace("target_os = \"macos\"", "target_os = \"linux\""),
+        )
+        .unwrap();
+        assert_ne!(fp_base.interface_hash, fp_cfg_changed.interface_hash);
+        assert!(matches!(
+            evaluate_gate(&fp_base, &fp_cfg_changed),
+            GateDecision::Fallback { .. }
+        ));
+
+        let fp_unsafe_removed = fingerprint_source(&src.replace("pub unsafe fn", "pub fn")).unwrap();
+        assert_ne!(fp_base.interface_hash, fp_unsafe_removed.interface_hash);
+        assert!(matches!(
+            evaluate_gate(&fp_base, &fp_unsafe_removed),
             GateDecision::Fallback { .. }
         ));
     }
