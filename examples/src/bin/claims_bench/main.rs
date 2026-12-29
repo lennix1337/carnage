@@ -239,6 +239,7 @@ fn git_sha(repo_root: &Path) -> String {
 
 
 mod cases_fast;
+mod cases_hw;
 mod cases_layout;
 mod cases_trust;
 
@@ -369,7 +370,7 @@ fn main() -> ExitCode {
     }
 
     let floor = probe_host_floor();
-    let specs: [(&str, ClaimFn); 20] = [
+    let specs: [(&str, ClaimFn); 28] = [
         ("01-rmeta-concrete-inner", |_| cases_fast::run_claim_01()),
         ("02-chunked-simd-no-panic", cases_fast::run_claim_02),
         ("03-apple-silicon-128b-padding", cases_fast::run_claim_03),
@@ -390,6 +391,14 @@ fn main() -> ExitCode {
         ("18-flat-vec-vs-jagged-vec-of-vec", |_| cases_layout::run_claim_18()),
         ("19-coarse-chunks-vs-arc-clone-churn", cases_layout::run_claim_19),
         ("20-compact-enum-and-zero-copy-view", |_| cases_layout::run_claim_20()),
+        ("21-sharded-reduction-vs-atomic-contention", cases_hw::run_claim_21),
+        ("22-row-major-vs-strided-2d-walk", |_| cases_hw::run_claim_22()),
+        ("23-presized-single-buf-vs-realloc-storm", |_| cases_hw::run_claim_23()),
+        ("24-inline-stack-buf-vs-tiny-heap-vec", |_| cases_hw::run_claim_24()),
+        ("25-swar-bytes-vs-utf8-chars-scan", |_| cases_hw::run_claim_25()),
+        ("26-fxhash-vs-siphash-internal-map", |_| cases_hw::run_claim_26()),
+        ("27-fp-ilp-8way-vs-serial-sum", |_| cases_hw::run_claim_27()),
+        ("28-bitmask-batched-channel-and-repr-c", |_| cases_hw::run_claim_28()),
     ];
 
     let mut results = Vec::new();
