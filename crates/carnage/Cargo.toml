@@ -48,7 +48,6 @@ allow_io = [
     "main",
     "seed",
     "seed::os",
-    "seed::verify",
     "workspace",
 ]
 allow_ffi = ["daemon", "hot_runner", "main", "seed::os"]

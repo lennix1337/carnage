@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::header::strip_concrete_bodies;
 use crate::seed::{
-    CloneMethod, RepoProfile, clone_and_verify_seed, clone_tree, detect_repo_profile,
-    parse_lock_packages, sanitize_seed_dir_verified,
+    CloneMethod, RepoProfile, clone_tree, detect_repo_profile, parse_lock_packages,
+    sanitize_seed_dir,
 };
 use crate::workspace::cache_base_dir;
 
@@ -810,7 +810,7 @@ fn run_live_seed_oracle(repo: &Path, repo_name: &str) -> SeedBacktestMetrics {
         cleanup_seed_worktrees(repo, &wt_cold, &wt_broken, &wt_seeded, &base);
         return out;
     }
-    match sanitize_seed_dir_verified(&seed_dir, &wt_cold, "debug", &pkgs) {
+    match sanitize_seed_dir(&seed_dir, "debug", &pkgs) {
         Ok((kept, stripped, bytes, _files)) => {
             out.immutable_kept = kept;
             out.mutable_stripped = stripped;
@@ -825,7 +825,7 @@ fn run_live_seed_oracle(repo: &Path, repo_name: &str) -> SeedBacktestMetrics {
 
     // 3. Adversarial soundness oracle: clone seed into wt_broken (older mtime broken code!)
     let broken_target = wt_broken.join("target");
-    if let Err(e) = clone_and_verify_seed(&seed_dir, &wt_broken, &broken_target, "debug", &pkgs) {
+    if let Err(e) = clone_tree(&seed_dir, &broken_target) {
         out.error = Some(format!("clone to broken wt failed: {e}"));
         cleanup_seed_worktrees(repo, &wt_cold, &wt_broken, &wt_seeded, &base);
         return out;
@@ -836,8 +836,8 @@ fn run_live_seed_oracle(repo: &Path, repo_name: &str) -> SeedBacktestMetrics {
     // 4. Clean new worktree impact measurement: clone seed into wt_seeded
     let seeded_target = wt_seeded.join("target");
     let c_t0 = Instant::now();
-    match clone_and_verify_seed(&seed_dir, &wt_seeded, &seeded_target, "debug", &pkgs) {
-        Ok((method, _, _)) => {
+    match clone_tree(&seed_dir, &seeded_target) {
+        Ok((method, _)) => {
             out.seed_clone_ms = c_t0.elapsed().as_secs_f64() * 1000.0;
             out.seed_method = method;
             if method.is_cow() {

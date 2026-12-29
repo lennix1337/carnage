@@ -54,11 +54,14 @@ version = "0.2.0"
 
 #[test]
 fn artifact_allowlist_matches_normalized_names_and_rejects_local() {
-    let mut imm = BTreeSet::new();
-    imm.insert("proc-macro2".to_string());
-    imm.insert("serde_json".to_string());
     let allow = normalized_allowlist(&LockPackageSets {
-        immutable: imm,
+        immutable: BTreeSet::from([
+            "proc-macro2".to_string(),
+            "serde_json".to_string(),
+            "libc".to_string(),
+            "libbz2-rs-sys".to_string(),
+            "Inflector".to_string(),
+        ]),
         mutable: BTreeSet::new(),
     });
     assert!(artifact_matches_allowlist(
@@ -71,6 +74,28 @@ fn artifact_allowlist_matches_normalized_names_and_rejects_local() {
     ));
     assert!(artifact_matches_allowlist(
         "libserde_json-abcdef0123456789.rmeta",
+        &allow
+    ));
+    // Regression tests for crates whose own name starts with `lib` or uses mixed case:
+    assert!(artifact_matches_allowlist("libc-0123456789abcdef", &allow));
+    assert!(artifact_matches_allowlist(
+        "liblibc-0123456789abcdef.rlib",
+        &allow
+    ));
+    assert!(artifact_matches_allowlist(
+        "libbz2-rs-sys-0123456789abcdef",
+        &allow
+    ));
+    assert!(artifact_matches_allowlist(
+        "liblibbz2_rs_sys-0123456789abcdef.rmeta",
+        &allow
+    ));
+    assert!(artifact_matches_allowlist(
+        "libinflector-0123456789abcdef.rlib",
+        &allow
+    ));
+    assert!(artifact_matches_allowlist(
+        "Inflector-0123456789abcdef",
         &allow
     ));
     assert!(!artifact_matches_allowlist(
@@ -101,14 +126,15 @@ fn clone_tree_never_shares_inodes_and_isolates_mutations() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let s_ino = fs::metadata(&src_file).unwrap().ino();
-        let d_ino = fs::metadata(&dst_file).unwrap().ino();
-        assert_ne!(s_ino, d_ino, "clone_tree must never create hardlinks");
+        assert_ne!(
+            fs::metadata(&src_file).unwrap().ino(),
+            fs::metadata(&dst_file).unwrap().ino(),
+            "clone_tree must never create hardlinks"
+        );
     }
 
     fs::write(&dst_file, b"mutated-worktree-bytes").unwrap();
     assert_eq!(fs::read(&src_file).unwrap(), b"original-immutable-bytes");
-
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -139,71 +165,15 @@ fn sanitize_seed_strips_workspace_and_incremental_keeps_registry() {
     assert!(!t.join("debug/incremental").exists());
     assert!(!t.join("debug/.cargo-lock").exists());
     assert!(!t.join("debug/my-app").exists());
-
     let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
-fn seed_nemesis_catches_older_broken_worktree_code() {
+fn seed_nemesis_catches_older_broken_worktree_and_vendored_path_dep() {
     let base = env::temp_dir().join(format!("carnage_seed_nem_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let wt1 = base.join("wt1");
-    let wt2 = base.join("wt2");
-    for (wt, src) in [
-        (&wt1, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"),
-        (&wt2, "pub fn add(a: i32, b: i32) -> i32 { \"BROKEN\" }\n"),
-    ] {
-        fs::create_dir_all(wt.join("src")).unwrap();
-        fs::write(
-            wt.join("Cargo.toml"),
-            "[package]\nname = \"nem\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        fs::write(wt.join("src/lib.rs"), src).unwrap();
-        fs::write(
-            wt.join("Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"nem\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-    }
-    set_mtime_secs(&wt2.join("src/lib.rs"), 1_700_000_000);
-
-    let st1 = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&wt1)
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .output()
-        .unwrap();
-    assert!(st1.status.success());
-
-    let pkgs = parse_lock_packages(&fs::read_to_string(wt1.join("Cargo.lock")).unwrap());
-    let seed_tmp = base.join("seed");
-    clone_tree(&wt1.join("target"), &seed_tmp).unwrap();
-    sanitize_seed_dir(&seed_tmp, "debug", &pkgs).unwrap();
-    clone_tree(&seed_tmp, &wt2.join("target")).unwrap();
-
-    let st2 = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&wt2)
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .output()
-        .unwrap();
-    assert!(
-        !st2.status.success(),
-        "SOUNDNESS FAILURE: seeded older broken worktree returned rc=0!"
-    );
-
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn verified_seed_vendored_path_dep_keeps_identical_and_catches_older_and_post_seed_breaks() {
-    let base = env::temp_dir().join(format!("carnage_seed_vend_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    let wt1 = base.join("wt1");
-    let wt_ok = base.join("wt_ok");
+    let wt_bad_app = base.join("wt_bad_app");
     let wt_bad_vend = base.join("wt_bad_vend");
 
     for (wt, app_src, vend_src) in [
@@ -213,8 +183,8 @@ fn verified_seed_vendored_path_dep_keeps_identical_and_catches_older_and_post_se
             "pub fn v() -> i32 { 41 }\n",
         ),
         (
-            &wt_ok,
-            "pub fn f() -> i32 { vend::v() + 2 }\n",
+            &wt_bad_app,
+            "pub fn f() -> i32 { \"OLDER_BROKEN_APP\" }\n",
             "pub fn v() -> i32 { 41 }\n",
         ),
         (
@@ -240,6 +210,7 @@ fn verified_seed_vendored_path_dep_keeps_identical_and_catches_older_and_post_se
         fs::write(wt.join("src/lib.rs"), app_src).unwrap();
         fs::write(wt.join("third_party/vend/src/lib.rs"), vend_src).unwrap();
     }
+    set_mtime_secs(&wt_bad_app.join("src/lib.rs"), 1_700_000_000);
     set_mtime_secs(&wt_bad_vend.join("third_party/vend/src/lib.rs"), 1_700_000_000);
 
     let st1 = Command::new("cargo")
@@ -250,63 +221,27 @@ fn verified_seed_vendored_path_dep_keeps_identical_and_catches_older_and_post_se
         .output()
         .unwrap();
     assert!(st1.status.success());
+
     let lock_str = fs::read_to_string(wt1.join("Cargo.lock")).unwrap();
-    fs::write(wt_ok.join("Cargo.lock"), &lock_str).unwrap();
+    fs::write(wt_bad_app.join("Cargo.lock"), &lock_str).unwrap();
     fs::write(wt_bad_vend.join("Cargo.lock"), &lock_str).unwrap();
     let pkgs = parse_lock_packages(&lock_str);
 
     let seed_dir = base.join("seed");
     clone_tree(&wt1.join("target"), &seed_dir).unwrap();
-    sanitize_seed_dir_verified(&seed_dir, &wt1, "debug", &pkgs).unwrap();
+    sanitize_seed_dir(&seed_dir, "debug", &pkgs).unwrap();
 
-    clone_and_verify_seed(&seed_dir, &wt_ok, &wt_ok.join("target"), "debug", &pkgs).unwrap();
-    let st_ok = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&wt_ok)
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .output()
-        .unwrap();
-    assert!(st_ok.status.success());
-    let ok_err = String::from_utf8_lossy(&st_ok.stderr);
-    assert!(
-        !ok_err.contains("Checking vend") && !ok_err.contains("Compiling vend"),
-        "identical vendored path dep should have been reused without rebuild:\n{ok_err}"
-    );
-
-    // Post-seed edit with deterministic future mtime MUST fail (rc != 0).
-    let vend_file = wt_ok.join("third_party/vend/src/lib.rs");
-    fs::write(&vend_file, "pub fn v() -> i32 { \"POST_SEED_BROKEN\" }\n").unwrap();
-    set_mtime_secs(&vend_file, 1_900_000_000);
-    let st_post = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&wt_ok)
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .output()
-        .unwrap();
-    assert!(!st_post.status.success(), "post-seed edit to vendored dep MUST fail!");
-
-    // Older-mtime broken vendored path dep MUST fail (rc != 0).
-    clone_and_verify_seed(
-        &seed_dir,
-        &wt_bad_vend,
-        &wt_bad_vend.join("target"),
-        "debug",
-        &pkgs,
-    )
-    .unwrap();
-    let st_bad = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&wt_bad_vend)
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .output()
-        .unwrap();
-    assert!(
-        !st_bad.status.success(),
-        "older-mtime broken vendored path dep MUST fail!"
-    );
+    for (label, wt) in [("older broken app", &wt_bad_app), ("older broken vend", &wt_bad_vend)] {
+        clone_tree(&seed_dir, &wt.join("target")).unwrap();
+        let st = Command::new("cargo")
+            .args(["check", "--offline"])
+            .current_dir(wt)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .output()
+            .unwrap();
+        assert!(!st.status.success(), "SOUNDNESS FAILURE: {label} returned rc=0!");
+    }
 
     let _ = fs::remove_dir_all(&base);
 }
