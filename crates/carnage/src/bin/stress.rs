@@ -193,10 +193,13 @@ fn current_rss_mb() -> f64 {
     {
         if let Ok(status) = fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                        return kb / 1024.0;
-                    }
+                if let Some(rest) = line.strip_prefix("VmHWM:")
+                    && let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                {
+                    return kb / 1024.0;
                 }
             }
         }

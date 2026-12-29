@@ -3,7 +3,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::OnceLock;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +134,7 @@ fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
 pub fn cached_macos_sdkroot() -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
+        use std::sync::OnceLock;
         static SDKROOT: OnceLock<Option<String>> = OnceLock::new();
         SDKROOT
             .get_or_init(|| {
