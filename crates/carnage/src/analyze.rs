@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use quote::ToTokens;
 use serde::Serialize;
@@ -17,12 +17,12 @@ use syn::{
 };
 
 use crate::gate::check_sig_and_body_eligibility;
-use crate::promises;
 use crate::rules_tiered::{
     HotFinding, TieredOptions, audit_tiered_file, parse_crate_meta, parse_workspace_tiers,
 };
 use crate::tcb::{self, UnsafeInventory};
 use crate::workspace::WorkspaceState;
+use crate::{promises, proven};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VelocityHotspot {
@@ -1066,41 +1066,115 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     }
 }
 
+// A host graph can omit foreign dependencies. Keep the lock and closure
+// checks intact when retrying without uncached foreign packages.
+fn offline_metadata(
+    has_lock: bool,
+    has_tcb: bool,
+    run: &mut dyn FnMut(&[&str], bool) -> Option<DependencyAudit>,
+) -> Option<DependencyAudit> {
+    let mut flags = vec!["--offline"];
+    if has_lock {
+        flags.insert(0, "--locked");
+    }
+    if let Some(audit) = run(&flags, has_tcb) {
+        return Some(audit);
+    }
+    let host = host_target_triple()?;
+    flags.extend(["--filter-platform", &host]);
+    run(&flags, has_tcb).or_else(|| {
+        if has_lock && !has_tcb {
+            run(&flags[1..], false)
+        } else {
+            None
+        }
+    })
+}
+
 fn query_dependencies(
     workspace: &Path,
     state: &WorkspaceState,
     has_tcb: bool,
 ) -> Result<DependencyAudit, String> {
     let has_lock = workspace.join("Cargo.lock").exists();
-    let flags: &[&str] = if has_lock {
-        &["--locked", "--offline"]
-    } else {
-        &["--offline"]
-    };
-    if let Some(audit) = run_cargo_metadata(workspace, flags, has_tcb) {
+    if let Some(audit) = offline_metadata(has_lock, has_tcb, &mut |args, strict| {
+        run_cargo_metadata(workspace, args, strict)
+    }) {
         return Ok(audit);
     }
-    // A host-only graph can silently omit target-specific native dependencies.
     if has_tcb {
         return Err("cargo metadata failed for workspace containing a TCB crate".into());
     }
-    if let Some(host) = host_target_triple() {
-        if has_lock
-            && let Some(audit) = run_cargo_metadata(
-                workspace,
-                &["--locked", "--offline", "--filter-platform", &host],
-                false,
-            )
-        {
-            return Ok(audit);
-        }
-        if let Some(audit) =
-            run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host], false)
-        {
-            return Ok(audit);
+    Ok(parse_dependencies_fallback(workspace, state))
+}
+
+fn audit_formal_workspace(workspace: &Path) -> std::io::Result<BTreeSet<String>> {
+    use std::io::{Error, ErrorKind};
+
+    fn optional_text(path: &Path) -> std::io::Result<Option<String>> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            Ok(_) => fs::read_to_string(path).map(Some),
         }
     }
-    Ok(parse_dependencies_fallback(workspace, state))
+
+    let formal = workspace.join("formal");
+    match fs::metadata(&formal) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Ok(BTreeSet::new()),
+        Ok(_) => {}
+    }
+    let tla_dir = formal.join("tla");
+    let mut tla = BTreeSet::new();
+    let mut cfg = BTreeSet::new();
+    let mut lean = Vec::new();
+    let mut pending = vec![formal.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Error::other(
+                    "expected a regular file or directory under formal",
+                ));
+            }
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("lean") => {
+                    let rel = path
+                        .strip_prefix(workspace)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .ok_or_else(|| Error::other("invalid Lean path"))?;
+                    lean.push((rel.to_owned(), fs::read_to_string(&path)?));
+                }
+                Some(ext @ ("tla" | "cfg")) if dir == tla_dir => {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| Error::other("invalid TLA file name"))?;
+                    let stems = if ext == "tla" { &mut tla } else { &mut cfg };
+                    stems.insert(stem.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    let verify = optional_text(&formal.join("verify.sh"))?;
+    let mq = optional_text(&workspace.join(".mq.toml"))?;
+    Ok(proven::audit_formal_artifacts(
+        &tla,
+        &cfg,
+        verify.as_deref(),
+        &lean,
+        mq.as_deref(),
+    ))
 }
 
 pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
@@ -1115,7 +1189,15 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         let names = state.crates.keys().cloned().collect::<Vec<_>>();
         workspace_keys = promises::audit_workspace_promises(&specs, &names);
     }
+    if ws_tiers.proven {
+        workspace_keys.extend(
+            audit_formal_workspace(workspace).map_err(|e| format!("read formal artifacts: {e}"))?,
+        );
+    }
     struct CrateCtx<'a> {
+        manifest_dir: &'a Path,
+        audit_deps: bool,
+        has_proven_test: AtomicBool,
         name: &'a str,
         rdeps: usize,
         meta: crate::rules_tiered::CrateMeta,
@@ -1127,7 +1209,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
 
     let mut crate_ctxs: Vec<CrateCtx<'_>> = Vec::with_capacity(state.crates.len());
     // Flatten all files across crates and sort largest-first (LPT) so huge crates never stall one core.
-    let mut work_items: Vec<(usize, u64, &Path)> = Vec::new();
+    let mut work_items: Vec<(usize, u64, &Path, bool)> = Vec::new();
     for (crate_name, info) in &state.crates {
         let cidx = crate_ctxs.len();
         let meta = fs::read_to_string(info.manifest_dir.join("Cargo.toml"))
@@ -1171,11 +1253,24 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 workspace_keys.insert(format!("monolith_crate {crate_name}"));
             }
         }
-        for file_path in &info.rs_files {
+        workspace_keys.extend(meta.config_conflicts(crate_name));
+        let integration = info
+            .integration_test_files
+            .iter()
+            .filter(|path| ws_tiers.proven && info.rs_files.binary_search(path).is_err());
+        for (file_path, integration_test) in info
+            .rs_files
+            .iter()
+            .map(|path| (path, false))
+            .chain(integration.map(|path| (path, true)))
+        {
             let bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
-            work_items.push((cidx, bytes, file_path.as_path()));
+            work_items.push((cidx, bytes, file_path.as_path(), integration_test));
         }
         crate_ctxs.push(CrateCtx {
+            manifest_dir: &info.manifest_dir,
+            audit_deps: meta.tcb || (ws_tiers.safe && !meta.allow_ffi.is_all()),
+            has_proven_test: AtomicBool::new(false),
             name: crate_name.as_str(),
             rdeps: info.rdeps.len(),
             meta,
@@ -1197,10 +1292,10 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     // Crate contexts preserve the workspace BTreeMap's name order.
     let tcb_crates: Vec<_> = crate_ctxs
         .iter()
-        .filter(|ctx| ctx.meta.tcb)
+        .filter(|ctx| ctx.meta.is_tcb_crate(ws_tiers.safe))
         .map(|ctx| ctx.name.to_owned())
         .collect();
-    let has_tcb = !tcb_crates.is_empty();
+    let has_tcb = crate_ctxs.iter().any(|ctx| ctx.audit_deps);
     let (dep_audit, per_worker) = std::thread::scope(|s| {
         let dep_handle = s.spawn(|| query_dependencies(workspace, &state, has_tcb));
         let mut handles = Vec::with_capacity(workers);
@@ -1229,7 +1324,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
 
                 loop {
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(cidx, _, file_path)) = work_ref.get(idx) else {
+                    let Some(&(cidx, _, file_path, integration_test)) = work_ref.get(idx) else {
                         break;
                     };
                     let ctx = &ctxs_ref[cidx];
@@ -1245,21 +1340,38 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     let parsed = syn::parse_file(&src)
                         .map_err(|e| format!("parse {}: {e}", file_path.display()))?;
 
-                    let is_test_src = is_test_source_path(&rel);
+                    if ws_tiers_ref.proven {
+                        let scan = proven::scan_proven_rust_file(&rel, &parsed);
+                        if scan.has_property_or_model_test {
+                            ctx.has_proven_test.store(true, Ordering::Relaxed);
+                        }
+                        tiered_safe_keys.extend(scan.ignored_proof_keys);
+                    }
+                    let crate_rel = file_path
+                        .strip_prefix(ctx.manifest_dir)
+                        .map_err(|e| format!("crate path {}: {e}", file_path.display()))?
+                        .to_string_lossy();
+                    let is_test_src = integration_test || is_test_source_path(&crate_rel);
+                    if ws_tiers_ref.proven && is_test_src {
+                        continue;
+                    }
+                    let is_bin = ctx.binary
+                        || crate_rel.contains("/bin/")
+                        || crate_rel.ends_with("/main.rs");
+                    let safe_tier = ws_tiers_ref.safe;
                     let (hot, safe) = audit_tiered_file(
                         ctx.name,
                         &rel,
                         &parsed,
                         TieredOptions {
-                            safe: ws_tiers_ref.safe,
-                            tcb: ctx.meta.tcb,
+                            safe: safe_tier,
+                            tcb: ctx.meta.is_tcb_crate(safe_tier),
+                            allow_io: !ctx.meta.file_requires_sans_io(safe_tier, &crate_rel),
                             test: is_test_src,
                             root: file_path == ctx.root,
                             hot: ctx.meta.file_is_hot(&rel),
                             bytes: src.len(),
-                            binary: ctx.binary
-                                || rel.contains("/bin/")
-                                || rel.ends_with("/main.rs"),
+                            binary: is_bin,
                         },
                     );
                     hot_findings.extend(hot);
@@ -1270,7 +1382,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     if ws_tiers_ref.promises {
                         tiered_safe_keys.extend(promises::audit_metric_labels_file(&rel, &parsed));
                     }
-                    if ctx.meta.tcb {
+                    if (!is_bin || ctx.meta.tcb)
+                        && ctx.meta.file_requires_tcb(safe_tier, &crate_rel)
+                    {
                         let (inventory, keys) = tcb::audit_tcb_file(&rel, &parsed);
                         inventories.insert(rel.clone(), inventory);
                         tiered_safe_keys.extend(keys);
@@ -1278,7 +1392,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     if src.lines().count() > MONOLITH_LINE_LIMIT {
                         monolith_files.insert(rel.clone());
                     }
-                    let skip_sans_io = rel.contains("/bin/") || rel.ends_with("/main.rs");
+                    let skip_sans_io = is_bin || (safe_tier && ctx.meta.file_allows_io(&crate_rel));
                     crate_pub_counts[cidx] += count_pub_items(&parsed.items);
 
                     let mut visitor = AstAuditVisitor {
@@ -1375,7 +1489,13 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut hot_findings = Vec::new();
     let mut tiered_safe_keys = workspace_keys;
     let mut tcb_unsafe_inventory = BTreeMap::new();
-    for ctx in crate_ctxs.iter().filter(|ctx| ctx.meta.tcb) {
+    for ctx in crate_ctxs.iter().filter(|ctx| ctx.audit_deps) {
+        if ws_tiers.proven && !ctx.has_proven_test.load(Ordering::Relaxed) {
+            tiered_safe_keys.insert(format!(
+                "proven {}::missing_property_or_model_test",
+                ctx.name
+            ));
+        }
         let deps = dep_audit
             .transitive_deps
             .get(ctx.name)
@@ -1689,6 +1809,201 @@ run = "echo ok""#,
     }
 
     #[test]
+    fn tcb_retries_host_metadata_without_relaxing_lock_or_closure() {
+        let host = host_target_triple().expect("rustc host");
+        for locked in [false, true] {
+            let mut expected = vec!["--offline"];
+            if locked {
+                expected.insert(0, "--locked");
+            }
+            let mut calls = 0;
+            let audit = offline_metadata(locked, true, &mut |args, strict| {
+                calls += 1;
+                assert!(strict);
+                if calls == 1 {
+                    assert_eq!(args, expected);
+                    expected.extend(["--filter-platform", &host]);
+                    return None;
+                }
+                assert_eq!(args, expected);
+                parse_cargo_metadata(
+                    br#"{"workspace_members":[],"packages":[],"resolve":{"nodes":[]}}"#,
+                    strict,
+                )
+            });
+            assert!(audit.is_some());
+            assert_eq!(calls, 2);
+            let mut failures = 0;
+            assert!(
+                offline_metadata(locked, true, &mut |_, strict| {
+                    assert!(strict);
+                    failures += 1;
+                    None
+                })
+                .is_none()
+            );
+            assert_eq!(failures, 2);
+        }
+    }
+
+    #[test]
+    fn explicit_binary_tcb_includes_shared_test_target() {
+        let ws = std::env::temp_dir().join(format!("carnage_binary_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = "[workspace]\n[workspace.metadata.carnage]\ntiers=['safe','proven']\n[package]\nname='app'\nversion='0.1.0'\n[package.metadata.carnage]\ntcb=true";
+        fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+        for target in ["", "\n[[test]]\nname='shared'\npath='src/main.rs'"] {
+            fs::write(ws.join("Cargo.toml"), format!("{manifest}{target}")).unwrap();
+            let report = run_analyze(&ws).unwrap();
+            assert!(
+                report.tcb_unsafe_inventory.contains_key("src/main.rs"),
+                "{target}"
+            );
+        }
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn legacy_io_respects_safe_grants_only() {
+        let ws = std::env::temp_dir().join(format!("carnage_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "use std::fs::File;").unwrap();
+        for (tiers, count) in [("[]", 1), ("['safe']", 0)] {
+            fs::write(ws.join("Cargo.toml"), format!("[workspace]\n[workspace.metadata.carnage]\ntiers={tiers}\n[package]\nname='app'\nversion='0.1.0'\n[package.metadata.carnage]\nallow_io=true")).unwrap();
+            assert_eq!(run_analyze(&ws).unwrap().sans_io_hotspots.len(), count);
+        }
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn safe_grants_only_exempt_the_named_module() {
+        let ws = std::env::temp_dir().join(format!("carnage_grants_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = r#"[workspace]
+[workspace.metadata.carnage]
+tiers = ["safe"]
+[package]
+name = "scoped"
+version = "0.1.0"
+[package.metadata.carnage]
+allow_io = ["engine"]
+allow_ffi = ["engine"]
+"#;
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        fs::write(ws.join("src/lib.rs"), "mod engine; mod core;").unwrap();
+        for name in ["engine", "core"] {
+            fs::write(
+                ws.join(format!("src/{name}.rs")),
+                "fn f() { println!(); unsafe {} }",
+            )
+            .unwrap();
+        }
+        let report = run_analyze(&ws).unwrap();
+        assert!(report.tcb_crates.is_empty());
+        assert_eq!(
+            report.tiered_safe_keys,
+            BTreeSet::from([
+                "sans_io_strict src/core.rs::f::println!".into(),
+                "tcb src/core.rs::unsafe_blocks#1".into(),
+            ])
+        );
+        fs::write(ws.join("Cargo.toml"), format!("{manifest}tcb = true")).unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_crates, ["scoped"]);
+        assert!(
+            report
+                .tiered_safe_keys
+                .contains("tcb scoped::conflicting_grants")
+        );
+        assert!(
+            report
+                .tiered_safe_keys
+                .contains("tcb src/lib.rs::missing_forbid_unsafe")
+        );
+        fs::write(
+            ws.join("Cargo.toml"),
+            format!("{manifest}[dependencies]\nmissing = {{ path = 'absent' }}"),
+        )
+        .unwrap();
+        assert!(run_analyze(&ws).is_err());
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn safe_audits_workspace_members_under_examples() {
+        let ws = std::env::temp_dir().join(format!("carnage_examples_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let member = ws.join("examples/subcrate");
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers=['examples/subcrate']\n[workspace.metadata.carnage]\ntiers=['safe']").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname='subcrate'\nversion='0.1.0'",
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), "fn f() { println!(); }").unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_crates, ["subcrate"]);
+        assert_eq!(
+            report.tiered_safe_keys,
+            BTreeSet::from([
+                "tcb examples/subcrate/src/lib.rs::missing_forbid_unsafe".into(),
+                "sans_io_strict examples/subcrate/src/lib.rs::f::println!".into(),
+            ])
+        );
+        assert!(is_test_source_path("examples/bench.rs"));
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn proven_checks_integration_witnesses_and_formal_artifacts() {
+        let ws = std::env::temp_dir().join(format!("carnage_proven_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        for dir in ["src", "tests", "formal/tla", "formal/lean/nested"] {
+            fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        fs::write(ws.join("Cargo.toml"), "[workspace]\n[workspace.metadata.carnage]\ntiers=['safe','proven']\n[package]\nname='model'\nversion='0.1.0'\n[package.metadata.carnage]\nallow_ffi=['engine']").unwrap();
+        fs::write(ws.join("src/lib.rs"), "").unwrap();
+        let witness = ws.join("tests/model.rs");
+        let verify = ws.join("formal/verify.sh");
+        let lean = ws.join("formal/lean/nested/Proof.lean");
+        let mq = ws.join(".mq.toml");
+        fs::write(&witness, "#[test] #[ignore] fn skipped() {}").unwrap();
+        fs::write(ws.join("formal/tla/Model.tla"), "").unwrap();
+        fs::write(&verify, "tlc formal/tla/Ghost.tla").unwrap();
+        fs::write(&lean, "theorem t : True := by sorry").unwrap();
+        fs::write(&mq, "[gates]").unwrap();
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from([
+                "proven model::missing_property_or_model_test".into(),
+                "proven tests/model.rs::skipped::ignored_proof".into(),
+                "proven formal/verify.sh::missing_tla_spec::Ghost".into(),
+                "proven formal/verify.sh::unrun_tla_spec::Model".into(),
+                "proven formal/tla/Model.tla::missing_cfg".into(),
+                "proven formal/lean/nested/Proof.lean::lean_sorry".into(),
+                "proven .mq.toml::missing_formal_gate".into(),
+            ])
+        );
+        fs::write(
+            &witness,
+            "#[quickcheck] fn prop(x: u8) -> bool { println!(); x.reverse_bits().reverse_bits() == x }",
+        )
+        .unwrap();
+        fs::write(ws.join("formal/tla/Model.cfg"), "").unwrap();
+        fs::write(&verify, "tlc formal/tla/Model.tla").unwrap();
+        fs::write(&lean, "theorem t : True := by trivial").unwrap();
+        fs::write(&mq, "[gates]\nformal = \"bash formal/verify.sh\"").unwrap();
+        assert!(run_analyze(&ws).unwrap().tiered_safe_keys.is_empty());
+        fs::write(&lean, [0xff]).unwrap();
+        assert!(run_analyze(&ws).unwrap_err().contains("formal artifacts"));
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
     fn workspace_rules_need_safe_and_production_files() {
         let ws = std::env::temp_dir().join(format!("carnage_safe_{}", std::process::id()));
         let _ = fs::remove_dir_all(&ws);
@@ -1696,7 +2011,7 @@ run = "echo ok""#,
         for name in ["corelib", "a", "b"] {
             let dir = ws.join(name);
             fs::create_dir_all(dir.join("src")).unwrap();
-            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(dir.join("src/lib.rs"), "#![forbid(unsafe_code)]").unwrap();
             let dep = if name == "corelib" {
                 ""
             } else {
@@ -1736,6 +2051,8 @@ run = "echo ok""#,
             "[package]\nname='b'\nversion='0.1.0'",
         )
         .unwrap();
+        // The dependency edit invalidates the previous locked metadata graph.
+        fs::remove_file(ws.join("Cargo.lock")).unwrap();
         assert!(run_analyze(&ws).unwrap().tiered_safe_keys.is_empty());
         fs::remove_dir_all(ws).unwrap();
     }

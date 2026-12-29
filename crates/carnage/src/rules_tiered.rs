@@ -23,14 +23,125 @@ pub struct WorkspaceTiers {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub enum CapabilityScope {
+    #[default]
+    None,
+    All,
+    Modules(Vec<String>),
+}
+
+impl CapabilityScope {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "true" => return Some(Self::All),
+            "false" => return Some(Self::None),
+            _ => {}
+        }
+        let mut rest = value.strip_prefix('[')?.strip_suffix(']')?;
+        let mut modules = Vec::new();
+        while !rest.trim().is_empty() {
+            let (entry, next) = crate::toml_fields::split_outside_quotes(rest, ',');
+            let module = crate::toml_fields::string_value(entry)?;
+            if module
+                .split("::")
+                .any(|segment| syn::parse_str::<syn::Ident>(segment).is_err())
+            {
+                return None;
+            }
+            modules.push(module);
+            rest = next.unwrap_or_default();
+        }
+        Some(if modules.is_empty() {
+            Self::None
+        } else {
+            Self::Modules(modules)
+        })
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn matches_file(&self, rel_file: &str) -> bool {
+        let modules = match self {
+            Self::None => return false,
+            Self::All => return true,
+            Self::Modules(modules) => modules,
+        };
+        let parts = rel_file.split(['/', '\\']);
+        if parts.clone().any(|part| matches!(part, "" | "." | "..")) {
+            return false;
+        }
+        // Anchor at the source root so a sibling's nested module cannot inherit a grant.
+        let mut source = parts.clone();
+        if !source.any(|part| part == "src") {
+            source = parts;
+        }
+        modules.iter().any(|module| {
+            let mut path = source.clone().peekable();
+            for segment in module.split("::") {
+                let Some(part) = path.next() else {
+                    return false;
+                };
+                if segment.is_empty() || segment.contains('.') {
+                    return false;
+                }
+                if path.peek().is_none() {
+                    if part.strip_suffix(".rs") != Some(segment) {
+                        return false;
+                    }
+                } else if part != segment {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CrateMeta {
     pub hot: bool,
     pub hot_modules: Vec<String>,
     pub tcb: bool,
     pub allowed_deps: Option<Vec<String>>,
+    pub allow_io: CapabilityScope,
+    pub allow_ffi: CapabilityScope,
+    pub invalid_grant: bool,
 }
 
 impl CrateMeta {
+    pub fn is_tcb_crate(&self, safe_tier: bool) -> bool {
+        self.tcb || (safe_tier && self.allow_ffi.is_none())
+    }
+
+    pub fn file_requires_tcb(&self, safe_tier: bool, rel_file: &str) -> bool {
+        self.tcb || (safe_tier && !self.allow_ffi.matches_file(rel_file))
+    }
+
+    pub fn file_allows_io(&self, rel_file: &str) -> bool {
+        !self.tcb && self.allow_io.matches_file(rel_file)
+    }
+
+    pub fn file_requires_sans_io(&self, safe_tier: bool, rel_file: &str) -> bool {
+        self.tcb || (safe_tier && !self.file_allows_io(rel_file))
+    }
+
+    pub fn config_conflicts(&self, crate_name: &str) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        if self.invalid_grant {
+            keys.insert(format!("tcb {crate_name}::invalid_grant"));
+        }
+        if self.tcb && (!self.allow_io.is_none() || !self.allow_ffi.is_none()) {
+            keys.insert(format!("tcb {crate_name}::conflicting_grants"));
+        }
+        keys
+    }
+
     /// Returns true if `rel_file` falls under `hot = true` or a scoped `hot = ["mod"]` entry.
     pub fn file_is_hot(&self, rel_file: &str) -> bool {
         if self.hot {
@@ -106,6 +217,15 @@ pub fn parse_crate_meta(cargo_toml: &str) -> CrateMeta {
     for (key, value) in crate::toml_fields::fields(cargo_toml, "package.metadata.carnage") {
         match key.as_str() {
             "tcb" => meta.tcb = value == "true",
+            "allow_io" | "allow_ffi" => {
+                let scope = CapabilityScope::parse(&value);
+                meta.invalid_grant |= scope.is_none();
+                if key == "allow_io" {
+                    meta.allow_io = scope.unwrap_or_default();
+                } else {
+                    meta.allow_ffi = scope.unwrap_or_default();
+                }
+            }
             "hot" if value == "true" => meta.hot = true,
             "hot" if value.starts_with('[') => {
                 meta.hot_modules = crate::toml_fields::strings(&value)
@@ -198,6 +318,7 @@ pub struct TieredOptions {
     pub test: bool,
     pub root: bool,
     pub binary: bool,
+    pub allow_io: bool,
     pub bytes: usize,
 }
 
@@ -331,6 +452,9 @@ impl<'a> TieredVisitor<'a> {
     }
 
     fn strict(&mut self, pattern: &str) {
+        if self.options.allow_io {
+            return;
+        }
         self.keys.insert(format!(
             "sans_io_strict {}::{}::{pattern}",
             self.rel_file,
@@ -851,6 +975,140 @@ pub fn format_dispatch_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capability_scopes_match_complete_module_paths() {
+        let none = CapabilityScope::default();
+        assert!(none.is_none() && !none.is_all());
+        assert!(!none.matches_file("engine.rs"));
+        let all = CapabilityScope::All;
+        assert!(all.is_all() && !all.is_none());
+        assert!(all.matches_file("src/lib.rs"));
+
+        let scope = CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()]);
+        assert!(!scope.is_none() && !scope.is_all());
+        for file in [
+            "engine.rs",
+            "src/engine.rs",
+            "crates/x/src/engine/mod.rs",
+            "engine/a/b.rs",
+        ] {
+            assert!(scope.matches_file(file), "{file}");
+        }
+        for file in [
+            "src/engines.rs",
+            "src/other/engine.rs",
+            "engine/../lib.rs",
+            "engine.rs.bak",
+        ] {
+            assert!(!scope.matches_file(file), "{file}");
+        }
+        let nested = CapabilityScope::Modules(vec!["engine::dir_watch".into()]);
+        for file in [
+            "engine/dir_watch.rs",
+            "x/src/engine/dir_watch/mod.rs",
+            r"src\engine\dir_watch\os.rs",
+        ] {
+            assert!(nested.matches_file(file), "{file}");
+        }
+        for file in [
+            "engine.rs",
+            "src/dir_watch.rs",
+            "src/engine/dir_watcher.rs",
+            "engine/other.rs",
+        ] {
+            assert!(!nested.matches_file(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn safe_tier_defaults_and_dotted_grants() {
+        let meta = parse_crate_meta("[package.metadata.carnage]\nallow_io = false\nallow_ffi = []");
+        assert_eq!(meta, CrateMeta::default());
+        for safe in [false, true] {
+            assert_eq!(meta.is_tcb_crate(safe), safe);
+            assert_eq!(meta.file_requires_tcb(safe, "lib.rs"), safe);
+            assert_eq!(meta.file_requires_sans_io(safe, "lib.rs"), safe);
+        }
+        let meta = parse_crate_meta(
+            "[package]\nmetadata.carnage.allow_io = true\nmetadata.carnage.allow_ffi = false",
+        );
+        assert!(meta.allow_io.is_all());
+        assert!(meta.is_tcb_crate(true));
+        assert!(!meta.file_requires_sans_io(true, "lib.rs"));
+        assert!(meta.config_conflicts("x").is_empty());
+    }
+
+    #[test]
+    fn mixed_grants_reject_every_module() {
+        for key in ["allow_io", "allow_ffi"] {
+            for value in [
+                "['native', false]",
+                "[0, 'native']",
+                "['native', ['nested']]",
+            ] {
+                let meta = parse_crate_meta(&format!("package.metadata.carnage.{key} = {value}"));
+                assert!(meta.allow_io.is_none() && meta.allow_ffi.is_none());
+                assert_eq!(
+                    meta.config_conflicts("app"),
+                    BTreeSet::from(["tcb app::invalid_grant".into()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_ffi_scopes_preserve_crate_checks() {
+        for value in ["'true'", "['']", "['engine::']", "['../native']", "['*']"] {
+            let meta = parse_crate_meta(&format!("package.metadata.carnage.allow_ffi = {value}"));
+            assert!(meta.is_tcb_crate(true), "{value}");
+        }
+    }
+
+    #[test]
+    fn module_grants_are_independent() {
+        let meta = parse_crate_meta(
+            r#"
+            [package.metadata.carnage]
+            allow_io = [
+                "engine", # adapter
+                'engine::dir_watch',
+            ]
+            allow_ffi = ["native"]
+        "#,
+        );
+        assert_eq!(
+            meta.allow_io,
+            CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()])
+        );
+        assert!(!meta.is_tcb_crate(true));
+        assert!(meta.file_requires_tcb(true, "src/engine.rs"));
+        assert!(!meta.file_requires_sans_io(true, "src/engine.rs"));
+        assert!(!meta.file_requires_tcb(true, "src/native.rs"));
+        assert!(meta.file_requires_sans_io(true, "src/native.rs"));
+        assert!(meta.config_conflicts("x").is_empty());
+    }
+
+    #[test]
+    fn explicit_tcb_overrides_either_grant() {
+        for grant in [
+            "allow_io = ['engine']",
+            "allow_ffi = true",
+            "allow_io = true\nallow_ffi = true",
+        ] {
+            let meta =
+                parse_crate_meta(&format!("[package.metadata.carnage]\ntcb = true\n{grant}"));
+            assert_eq!(
+                meta.config_conflicts("x"),
+                BTreeSet::from(["tcb x::conflicting_grants".into()])
+            );
+            for safe in [false, true] {
+                assert!(meta.is_tcb_crate(safe));
+                assert!(meta.file_requires_tcb(safe, "engine.rs"));
+                assert!(meta.file_requires_sans_io(safe, "engine.rs"));
+            }
+        }
+    }
 
     #[test]
     fn dotted_metadata_and_multiline_modules() {

@@ -13,6 +13,7 @@ pub mod init;
 mod nemesis_tests;
 pub mod profile;
 pub mod promises;
+pub mod proven;
 pub mod ratchet;
 pub use ratchet::*;
 pub mod rules_tiered;

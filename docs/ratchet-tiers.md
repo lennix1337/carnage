@@ -15,7 +15,7 @@ Every performance and soundness claim enforced here is backed by a falsifiable r
 ```toml
 # Root Cargo.toml
 [workspace.metadata.carnage]
-tiers = ["fast", "safe", "promises"]
+tiers = ["fast", "safe", "promises", "proven"]
 
 [workspace.metadata.carnage.promises.fast_check]
 crates = ["carnage"]
@@ -24,11 +24,13 @@ traffic = "edits_handled"
 errors = "false_green_count"
 saturation = "daemon_rss_mb"
 
-# Leaf hot or TCB crate Cargo.toml
+# Leaf crates default to strict TCB in `safe` tier (0 unsafe, 0 OS I/O).
+# Only opt out the thin I/O or FFI edge modules:
 [package.metadata.carnage]
-hot = ["analyze", "gate"] # or `hot = true` for pure leaf kernels
-tcb = true                # zero-unsafe, dep-locked core crate
-allowed_deps = ["syn", "quote", "proc-macro2"]
+hot = ["core"]
+allow_io = ["cli", "engine", "tui"]
+allow_ffi = ["engine::dir_watch"]
+allowed_deps = ["libc"] # Cargo package allowlist (native deps like libc/*-sys/*-ffi)
 ```
 
 ---
@@ -37,10 +39,10 @@ allowed_deps = ["syn", "quote", "proc-macro2"]
 
 | Tier | Opt-In | What `carnage` Enforces |
 |---|---|---|
-| **1. `fast`** | Default | `.rmeta` rebuild leaks, `pub_fanout`, monolith file caps (`> 1,500` lines), build config (`.cargo/config.toml`, `.bazelrc`, `.mq.toml` gates), and `hot`-scoped hardware checks (128B shared-atomic alignment, zero loop allocs, unlocked compute, strided clock polling, unbuffered I/O in loops, slice/chunk indexing). |
-| **2. `safe`** | `tiers = ["fast", "safe"]` or `tcb = true` | `#[allow]`/`#![allow]` escapes, `test_sleep`, `unbounded_channel`, `lock_unwrap`, `detached_spawn`, `file_budget` (`64 KiB`/`128 KiB`), `monolith_crate`, `dup_dep`, `build_script`, strict per-fn `sans_io`, plus StarLift-grade TCB hardening: 11 granular `unsafe` sub-metrics + `unsafe_ops_in_blocks`, `#![forbid(unsafe_code)]`, erased-error bans, dynamic `include!()` bans, and exact `cargo metadata` transitive dependency closure + native `*-sys`/`*-ffi` allowlists. |
+| **1. `fast`** | Default | `.rmeta` rebuild leaks, `pub_fanout`, monolith file caps (`> 1,500` lines), build config (`.cargo/config.toml`, `.bazelrc`, `.mq.toml` `[gates]` and `[[gates]]`), and `hot`-scoped hardware checks (128B shared-atomic alignment, zero loop allocs, unlocked compute, strided clock polling, unbuffered I/O in loops, slice/chunk indexing). |
+| **2. `safe`** | `tiers = ["fast", "safe"]` or `tcb = true` | **Blood-style Default-TCB:** every crate and module is zero-`unsafe` and sans-IO by default unless exempted via `allow_ffi` or `allow_io`. Enforces `#[allow]` escapes, `test_sleep`, `unbounded_channel`, `lock_unwrap`, `detached_spawn`, `file_budget`, `monolith_crate`, `dup_dep`, `build_script`, strict `sans_io`, 11 granular `unsafe` sub-metrics + `unsafe_ops_in_blocks`, `#![forbid(unsafe_code)]`, erased-error bans, dynamic `include!()` bans, and exact `cargo metadata` transitive dependency closure + native (`libc`, `mach2`, `winapi`, `*-sys`, `*-ffi`) allowlists. |
 | **3. `promises`** | `tiers = [..., "promises"]` | `[workspace.metadata.carnage.promises.<id>]` tree (`1..=7` root promises covering every workspace crate), all 4 Golden SRE signals (`latency`, `traffic`, `errors`, `saturation` — `STOP_INST` if missing), and high-cardinality metric label bans (`user`, `token`, `ip`, `session_id`, `email`, `path`, `format!()`). |
-| **4. `proven`** | CI composition via `--tcb-crates` | `carnage analyze -w . --tcb-crates` outputs sorted `tcb = true` crates so CI composes `cargo +nightly miri test`, `cargo kani`, and `cargo mutants` strictly on the small TCB without silent empty-harness passes. |
+| **4. `proven`** | `tiers = [..., "proven"]` | Pure sans-IO proof auditor: requires at least one non-empty, non-disabled property/model/formal witness (`proptest!`, `quickcheck!`, `bolero`, `stateright`, `loom`, `shuttle`, `#[kani::proof]`) per TCB crate, bans `#[ignore]` on proofs, audits `formal/tla/*.tla` + `.cfg` against `formal/verify.sh` (missing/unrun specs) and `formal/**/*.lean` (`sorry`/`admit`/`axiom`), requires a `.mq.toml` gate invoking `formal/verify.sh`, and exposes `carnage analyze --tcb-crates` for scoped Miri/Kani/mutants in CI. |
 
 ---
 

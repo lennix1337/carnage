@@ -54,7 +54,10 @@ pub fn audit_tcb_deps(
         if allowed_deps.is_some() {
             keys.insert(format!("tcb {name}::disallowed_dep::{dep}"));
         }
-        if dep.ends_with("-sys") || dep.ends_with("-ffi") {
+        if dep.ends_with("-sys")
+            || dep.ends_with("-ffi")
+            || matches!(dep.as_str(), "libc" | "mach2" | "winapi")
+        {
             keys.insert(format!("tcb {name}::native_dep::{dep}"));
         }
     }
@@ -594,6 +597,30 @@ mod tests {
                 "tcb lib.rs::c::erased_error".into(),
                 "tcb lib.rs::d::erased_error".into(),
                 "tcb lib.rs::dynamic_include".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn native_crate_names_require_exact_grants() {
+        let names = ["libc", "mach2", "winapi"];
+        let deps = names
+            .into_iter()
+            .chain(["libcxx", "mach20", "winapi-util"])
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            audit_tcb_deps("x", &deps, None),
+            names
+                .map(|name| format!("tcb x::native_dep::{name}"))
+                .into()
+        );
+        let allowed = names.map(String::from);
+        assert_eq!(
+            audit_tcb_deps("x", &allowed.iter().cloned().collect(), Some(&allowed[..2])),
+            BTreeSet::from([
+                "tcb x::disallowed_dep::winapi".into(),
+                "tcb x::native_dep::winapi".into(),
             ])
         );
     }
