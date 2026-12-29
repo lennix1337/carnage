@@ -321,15 +321,21 @@ pub(crate) fn run_claim_31() -> Result<ClaimResult, String> {
         })
         .collect();
 
-    let mut a = base.clone();
-    let t0 = Instant::now();
-    a.sort_unstable();
-    let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut a = vec![0u32; n];
+    let mut b = vec![0u32; n];
+    let mut before_ms = f64::MAX;
+    let mut after_ms = f64::MAX;
+    for _ in 0..5 {
+        a.copy_from_slice(&base);
+        let t0 = Instant::now();
+        a.sort_unstable();
+        before_ms = before_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
 
-    let mut b = base;
-    let t1 = Instant::now();
-    radix_sort_u32(black_box(&mut b));
-    let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        b.copy_from_slice(&base);
+        let t1 = Instant::now();
+        radix_sort_u32(black_box(&mut b));
+        after_ms = after_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
+    }
 
     if a != b {
         return Err("claim 31 radix sort parity failed".into());
@@ -580,6 +586,156 @@ pub(crate) fn run_claim_34() -> Result<ClaimResult, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Claim 35: Hoisted tile spans + reciprocal multiply vs runtime div in nested loops
+// ---------------------------------------------------------------------------
+// Mirrors spacetime's `vision::metrics::sharpness_grid` and `fast_tiff` downsample:
+// ARM64 `udiv` is non-pipelined scalar and blocks LLVM auto-vectorization.
+// Precomputing tile spans `[lo..hi)` and a fixed-point reciprocal `((1<<32)+d-1)/d`
+// outside the nested loop yields bit-exact results and unlocks NEON SIMD.
+#[inline(never)]
+fn tile_energy_and_norm_naive(
+    luma: &[u16],
+    w: usize,
+    h: usize,
+    tiles: usize,
+    denom: u32,
+    out: &mut [u16],
+) -> [u64; 64] {
+    let mut energy = [0u64; 64];
+    let half = denom / 2;
+    for y in 0..h {
+        let row = y * w;
+        let ty = (y * tiles) / h;
+        for x in 0..w {
+            let cur = luma[row + x];
+            let prev = if x > 0 { luma[row + x - 1] } else { cur };
+            let diff = u64::from(cur.abs_diff(prev));
+            let tx = (x * tiles) / w;
+            energy[ty * tiles + tx] += diff;
+            out[row + x] = ((u32::from(cur) + half) / denom) as u16;
+        }
+    }
+    energy
+}
+
+#[inline(never)]
+fn tile_energy_and_norm_hoisted(
+    luma: &[u16],
+    w: usize,
+    h: usize,
+    tiles: usize,
+    denom: u32,
+    out: &mut [u16],
+) -> [u64; 64] {
+    let mut energy = [0u64; 64];
+    let d = u64::from(denom.max(1));
+    let half = denom / 2;
+    let recip = (1u64 << 32).div_ceil(d);
+    let x_bounds: Vec<usize> = (0..=tiles).map(|t| (t * w).div_ceil(tiles)).collect();
+    for y in 0..h {
+        let row_in = &luma[y * w..(y + 1) * w];
+        let row_out = &mut out[y * w..(y + 1) * w];
+        let ty = (y * tiles) / h;
+        let tile_row = &mut energy[ty * tiles..(ty + 1) * tiles];
+        for tx in 0..tiles {
+            let lo = x_bounds[tx];
+            let hi = x_bounds[tx + 1];
+            if lo >= hi {
+                continue;
+            }
+            let mut acc = 0u64;
+            let start = if lo == 0 {
+                row_out[0] = (((u64::from(row_in[0]) + u64::from(half)) * recip) >> 32) as u16;
+                1
+            } else {
+                lo
+            };
+            let cur_s = &row_in[start..hi];
+            let prev_s = &row_in[start - 1..hi - 1];
+            let out_s = &mut row_out[start..hi];
+            let (cur_c, cur_t) = cur_s.as_chunks::<16>();
+            let (prev_c, prev_t) = prev_s.as_chunks::<16>();
+            let (out_c, out_t) = out_s.as_chunks_mut::<16>();
+            let mut lanes = [0u32; 16];
+            for ((cc, pc), oc) in cur_c.iter().zip(prev_c).zip(out_c) {
+                for j in 0..16 {
+                    lanes[j] += u32::from(cc[j].abs_diff(pc[j]));
+                    oc[j] = (((u64::from(cc[j]) + u64::from(half)) * recip) >> 32) as u16;
+                }
+            }
+            for &v in &lanes {
+                acc += u64::from(v);
+            }
+            for ((&c, &p), o) in cur_t.iter().zip(prev_t).zip(out_t) {
+                acc += u64::from(c.abs_diff(p));
+                *o = (((u64::from(c) + u64::from(half)) * recip) >> 32) as u16;
+            }
+            tile_row[tx] += acc;
+        }
+    }
+    energy
+}
+
+pub(crate) fn run_claim_35() -> Result<ClaimResult, String> {
+    let (w, h, tiles) = (1920usize, 1280usize, 8usize);
+    let denom = black_box(7u32);
+    let luma: Vec<u16> = (0..w * h)
+        .map(|i| ((i.wrapping_mul(251) ^ (i >> 3)) & 0x3FFF) as u16)
+        .collect();
+    let mut out_a = vec![0u16; w * h];
+    let mut out_b = vec![0u16; w * h];
+
+    let mut before_ms = f64::MAX;
+    let mut after_ms = f64::MAX;
+    let mut ea = [0u64; 64];
+    let mut eb = [0u64; 64];
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        ea = black_box(tile_energy_and_norm_naive(
+            black_box(&luma),
+            black_box(w),
+            black_box(h),
+            black_box(tiles),
+            denom,
+            black_box(&mut out_a),
+        ));
+        before_ms = before_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = Instant::now();
+        eb = black_box(tile_energy_and_norm_hoisted(
+            black_box(&luma),
+            black_box(w),
+            black_box(h),
+            black_box(tiles),
+            denom,
+            black_box(&mut out_b),
+        ));
+        after_ms = after_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    if ea != eb || out_a != out_b {
+        return Err("claim 35 hoisted div parity mismatch".into());
+    }
+    let speedup = before_ms / after_ms.max(0.01);
+    let passed = speedup >= 2.5;
+
+    Ok(ClaimResult {
+        id: "35-hoisted-div-and-reciprocal-multiply".into(),
+        tier: "fast".into(),
+        passed,
+        before_label: "nested /w + /denom".into(),
+        before_value: round2(before_ms),
+        after_label: "hoisted spans + recip".into(),
+        after_value: round2(after_ms),
+        unit: "ms".into(),
+        ratio: round2(speedup),
+        ratio_meaning: "faster".into(),
+        evidence: "1920x1280 8x8 tile energy + norm (spacetime): zero inner udiv; bit-exact parity"
+            .into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +795,18 @@ mod tests {
         }
         assert!(matches!(normalize_cow("clean"), Cow::Borrowed(_)));
         assert!(matches!(normalize_cow("Dirty"), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn test_35_hoisted_div_and_reciprocal_matches_naive() {
+        for (w, h, denom) in [(37usize, 29usize, 7u32), (64, 16, 3), (100, 17, 13)] {
+            let luma: Vec<u16> = (0..w * h).map(|i| ((i * 257) & 0x3FFF) as u16).collect();
+            let mut out_a = vec![0u16; w * h];
+            let mut out_b = vec![0u16; w * h];
+            let ea = tile_energy_and_norm_naive(&luma, w, h, 8, denom, &mut out_a);
+            let eb = tile_energy_and_norm_hoisted(&luma, w, h, 8, denom, &mut out_b);
+            assert_eq!(ea, eb, "tile energy mismatch for {w}x{h} denom={denom}");
+            assert_eq!(out_a, out_b, "norm mismatch for {w}x{h} denom={denom}");
+        }
     }
 }

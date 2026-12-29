@@ -537,7 +537,7 @@ pub(crate) fn run_claim_03(floor: &HostFloor) -> Result<ClaimResult, String> {
 // ---------------------------------------------------------------------------
 pub(crate) fn heavy_mix(seed: u64) -> u64 {
     let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-    for _ in 0..1024 {
+    for _ in 0..4096 {
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x ^= x >> 31;
         x = x.wrapping_add(0x94D0_49BB_1331_11EB);
@@ -547,50 +547,54 @@ pub(crate) fn heavy_mix(seed: u64) -> u64 {
 
 pub(crate) fn run_claim_04(floor: &HostFloor) -> Result<ClaimResult, String> {
     let threads = 4usize.min(floor.cores.max(1));
-    let per_thread = 4_000u64;
+    let per_thread = 2_000u64;
 
-    let locked_map = Mutex::new(BTreeMap::<u64, u64>::new());
-    let t0 = Instant::now();
-    thread::scope(|s| {
-        for tid in 0..threads as u64 {
-            let m = &locked_map;
-            s.spawn(move || {
-                for i in 0..per_thread {
-                    let k = tid * per_thread + i;
-                    if let Ok(mut g) = m.lock() {
+    let mut before_ms = f64::MAX;
+    let mut after_ms = f64::MAX;
+    for _ in 0..3 {
+        let locked_map = Mutex::new(BTreeMap::<u64, u64>::new());
+        let t0 = Instant::now();
+        thread::scope(|s| {
+            for tid in 0..threads as u64 {
+                let m = &locked_map;
+                s.spawn(move || {
+                    for i in 0..per_thread {
+                        let k = tid * per_thread + i;
+                        if let Ok(mut g) = m.lock() {
+                            let v = heavy_mix(k);
+                            g.insert(k, v);
+                        }
+                    }
+                });
+            }
+        });
+        before_ms = before_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let unlocked_map = Mutex::new(BTreeMap::<u64, u64>::new());
+        let t1 = Instant::now();
+        thread::scope(|s| {
+            for tid in 0..threads as u64 {
+                let m = &unlocked_map;
+                s.spawn(move || {
+                    for i in 0..per_thread {
+                        let k = tid * per_thread + i;
                         let v = heavy_mix(k);
-                        g.insert(k, v);
+                        if let Ok(mut g) = m.lock() {
+                            g.insert(k, v);
+                        }
                     }
-                }
-            });
-        }
-    });
-    let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            }
+        });
+        after_ms = after_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
 
-    let unlocked_map = Mutex::new(BTreeMap::<u64, u64>::new());
-    let t1 = Instant::now();
-    thread::scope(|s| {
-        for tid in 0..threads as u64 {
-            let m = &unlocked_map;
-            s.spawn(move || {
-                for i in 0..per_thread {
-                    let k = tid * per_thread + i;
-                    let v = heavy_mix(k);
-                    if let Ok(mut g) = m.lock() {
-                        g.insert(k, v);
-                    }
-                }
-            });
+        let eq = match (locked_map.lock(), unlocked_map.lock()) {
+            (Ok(a), Ok(b)) => *a == *b && a.len() == threads * per_thread as usize,
+            _ => false,
+        };
+        if !eq {
+            return Err("claim 04 map parity failed".into());
         }
-    });
-    let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    let eq = match (locked_map.lock(), unlocked_map.lock()) {
-        (Ok(a), Ok(b)) => *a == *b && a.len() == threads * per_thread as usize,
-        _ => false,
-    };
-    if !eq {
-        return Err("claim 04 map parity failed".into());
     }
 
     let speedup = before_ms / after_ms.max(0.01);

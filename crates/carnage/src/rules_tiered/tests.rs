@@ -944,6 +944,122 @@ fn hot_layout_vendor_simd_and_arc_clone_rules() {
 }
 
 #[test]
+fn spacetime_floor_rules_catch_atomic_array_push_le_chars_unwrap_and_nested_div() {
+    let file = syn::parse_file(
+        r#"
+        #[repr(align(128))]
+        struct AlignedAtomic(std::sync::atomic::AtomicUsize);
+        fn bad_atomic_arr() {
+            let _pending: [std::sync::atomic::AtomicUsize; 8] = todo!();
+        }
+        fn good_atomic_arr() {
+            let _pending: [AlignedAtomic; 8] = todo!();
+        }
+        fn bad_decode(b: &[u8]) -> Vec<u16> {
+            let mut v = Vec::new();
+            for c in b.chunks_exact(2) {
+                v.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+            v
+        }
+        fn bad_xml(s: &str) {
+            let mut i = 0;
+            while i < s.len() {
+                let ch = s[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        fn bad_nested_div(w: usize, h: usize) -> usize {
+            let mut acc = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    acc += (x * 8) / w + y;
+                }
+            }
+            acc
+        }
+        fn good_const_div(w: usize, h: usize) -> usize {
+            let mut acc = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    acc += (x / 8) + (y % 4);
+                }
+            }
+            acc
+        }
+    "#,
+    )
+    .unwrap();
+    let findings = audit_hot_file("k", "lib.rs", &file);
+    let pairs: BTreeSet<(&str, &str)> = findings
+        .iter()
+        .map(|f| (f.item.as_str(), f.rule.as_str()))
+        .collect();
+    assert!(pairs.contains(&("bad_atomic_arr", "unaligned_atomic_array")));
+    assert!(!pairs.contains(&("good_atomic_arr", "unaligned_atomic_array")));
+    assert!(pairs.contains(&("bad_decode", "push_from_le_bytes")));
+    assert!(pairs.contains(&("bad_xml", "chars_unwrap_in_loop")));
+    assert!(pairs.contains(&("bad_nested_div", "div_in_nested_loop")));
+    assert!(!pairs.contains(&("good_const_div", "div_in_nested_loop")));
+}
+
+#[test]
+fn per_rule_enable_and_disable_toggles_override_packs() {
+    let ws = parse_workspace_tiers(
+        r#"
+        [workspace.metadata.carnage]
+        packs = ["fast", "safe"]
+        enable = ["unaligned_atomic_array", "live::await_under_lock"]
+        disable = ["index_in_hot_loop", "core::long_fn"]
+        "#,
+    );
+    assert!(ws.enable.contains("unaligned_atomic_array"));
+    assert!(ws.enable.contains("live::await_under_lock"));
+    assert!(ws.disable.contains("index_in_hot_loop"));
+    assert!(ws.disable.contains("core::long_fn"));
+
+    let cr = parse_crate_meta(
+        r#"
+        [package.metadata.carnage]
+        enable = ["index_in_hot_loop"]
+        disable = ["vendor_simd"]
+        "#,
+    );
+    let toggles = EffectiveToggles::for_crate(&ws, &cr);
+    assert!(toggles.activates_hot());
+    assert!(toggles.activates_live());
+    // Crate re-enables a workspace-disabled rule, and disables another rule locally.
+    assert!(toggles.keep_hot_rule("index_in_hot_loop", true));
+    assert!(!toggles.keep_hot_rule("vendor_simd", true));
+    // Cherry-picked rule runs even when `hot = false`.
+    assert!(toggles.keep_hot_rule("unaligned_atomic_array", false));
+    assert!(!toggles.keep_hot_rule("jagged_vec", false));
+    // Workspace-disabled core rule is suppressed; cherry-picked live rule runs without `live` pack.
+    assert!(!toggles.keep_tiered_key("core src/lib.rs::big::long_fn", true, false, false, false));
+    assert!(toggles.keep_tiered_key(
+        "live src/lib.rs::f::await_under_lock",
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(!toggles.keep_tiered_key(
+        "live src/lib.rs::f::sleep_in_loop",
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(toggles.keep_tiered_key(
+        "tcb src/core.rs::missing_forbid_unsafe",
+        false,
+        true,
+        false,
+        false
+    ));
+}
+
+#[test]
 fn core_long_fn_enforces_tigerstyle_cap_only_in_pure_core() {
     let body = "let x = 1;\n".repeat(125);
     let src = format!("fn giant() {{\n{body}}}\nfn short() {{ let x = 1; }}\n");

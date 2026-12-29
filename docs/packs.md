@@ -9,13 +9,29 @@ packs = ["fast", "safe", "live", "verify"]
 
 | Pack | What to review |
 | --- | --- |
-| `fast` | Build costs and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`). |
+| `fast` | Build costs and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`, `unaligned_atomic_array`, `push_from_le_bytes`, `chars_unwrap_in_loop`, `div_in_nested_loop`). |
 | `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). |
 | `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. |
 | `verify` | Clocks, RNG, and unordered `HashMap`/`HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. |
 
 Run `carnage analyze -w .` for findings. Use `carnage analyze -w . --core-crates` to list whole core crates.
 Use `carnage ratchet -w . --check` to compare findings with the baseline.
+
+## Per-rule toggles
+
+Every rule belongs to a pack and can also be toggled individually in `[workspace.metadata.carnage]` or `[package.metadata.carnage]`.
+
+```toml
+[workspace.metadata.carnage]
+packs = ["fast", "safe"]
+enable = ["unaligned_atomic_array", "push_from_le_bytes", "live::await_under_lock"]
+disable = ["index_in_hot_loop", "core::long_fn"]
+```
+
+- `enable = [...]` turns on specific rules even when their pack or `hot = true` is off.
+- `disable = [...]` suppresses specific rules inside active packs.
+- Names accept either the short rule (`"div_in_nested_loop"`) or pack-qualified (`"hot::div_in_nested_loop"`, `"core::long_fn"`, `"mq::carnage_gate"`).
+- Crate-level `enable` overrides workspace-level `disable` for that crate.
 
 ## Blood core policy
 
@@ -56,6 +72,9 @@ It flags metric labels such as `user_id` and dynamically formatted label values.
 
 The `perf` rule skips loop formatting inside returns, `Err`, and error callbacks.
 It still checks the receiver of `map_err`, `with_context` and `ok_or_else`.
+
+For `.mq.toml` merge-queue configs, Carnage checks for `carnage ratchet --check` (`mq::carnage_ratchet`) and `carnage check`/`test` (`mq::carnage_gate`).
+Release-only final gates (`cargo build --release` / `cargo test --release` paired with `carnage ratchet --check`, with no dev `cargo check`/`test`) satisfy `mq::carnage_gate` automatically.
 
 ## Verification
 

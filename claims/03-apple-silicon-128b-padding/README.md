@@ -1,6 +1,7 @@
 # Claim 03: Apple Silicon Needs 128-Byte Padding to Eliminate Atomic False Sharing
 
 - **Tier:** `fast` (Apple Silicon Physics Floor)
+- **Rule:** `hot <file>::<item>::unpadded_shared_atomic` and `hot <file>::<fn>::unaligned_atomic_array`
 - **Origin:** Apple M-series 128-byte cache-line physics (`make-it-better` Layer 5)
 - **Status:** Tracked programmatically in `claims_bench` (`03-apple-silicon-128b-padding`)
 

@@ -87,3 +87,21 @@ Proved three new hardware claims on Apple M5 Ultra (`claims_bench` 20/20 `PROVEN
   - `verify` static witnesses: Added `#[no_panic]`, `verus!`/`vstd`, and `#[flux::sig]`/`flux_rs`.
 - **Cut (below 85% precision):**
   - Deleted `core::bool_state_bag`: Fired on orthogonal GPU descriptors and DTOs (`205` in `starlift`, `13` in `bazel.rs`, ~75% false positives).
+
+---
+
+## Iteration 5: Apple M5 Ultra Silicon Floor + `spacetime` Application (Claims 21–35)
+
+Measured the full Apple M5 Ultra memory hierarchy (`10S+20P` cores, 64-core Metal 4 GPU, `L1D 198–207 GB/s`, `L2 134 GB/s`, `1c-DRAM 82–89 GB/s`, `30c-CPU dynamic-steal 453–486 GB/s`, `Metal GPU Shared 1,033–1,063 GB/s`), pushed 9 existing claims up to the silicon floor in 100% safe Rust, proved Claim 35 (`35-hoisted-div-and-reciprocal-multiply`), and applied the floor claims directly to `spacetime` (`wt/floor-claims` `7815345`):
+
+- **Measured `spacetime` impact (exact parity verified):**
+  - `rake` 50 MP LZ4 encode/decode: **`20.87 ms -> 3.78–7.11 ms`** (`2.9x–5.5x`; `21.7x` on real 95.4 MiB Sony A1 II) and **`8.53 ms -> 2.13–3.09 ms`** (`2.8x–4.0x`).
+  - `vision::metrics` 4K CPU culling pass: **`32.04 ms -> 12.4–15.0 ms`** (`2.1x–2.6x` across `build_luma`, `exposure_stats`, `sharpness_grid`, `roi_blur_and_anisotropy`, `compute_dhash_oriented`).
+  - `fast_tiff` 12K→2K row downsample: `u16` **`15.54 ms -> 8.46 ms`** (`1.84x`), `u8` **`18.55 ms -> 8.61 ms`** (`2.15x`), bit-exact checksums.
+  - `arw` odd-aligned 50 MP strip decode: **`2.06 ms -> 1.64 ms`** (`122 GB/s` traffic).
+- **Upstreamed into `carnage` (`rules_tiered/floor_rules.rs` + `analyze.rs`):**
+  - `hot::unaligned_atomic_array`: Flags `[Atomic*; N]` (`N > 1`) sharing 128 B Apple Silicon L2 lines (caught `fast-jpeg/src/lib.rs::pending`).
+  - `hot::push_from_le_bytes`: Flags `v.push(u16|u32|u64::from_le_bytes(...))` in loops (caught `src/arw.rs::copy_u16le`).
+  - `hot::chars_unwrap_in_loop`: Flags `.chars().next().unwrap()` in loops (caught `src/xmp.rs::unescape_xml`).
+  - `hot::div_in_nested_loop`: Flags runtime variable `/` or `%` inside nested loops (caught `src/vision/metrics.rs::sharpness_grid` and `src/fast_tiff.rs`).
+  - `mq::carnage_gate` fix: Exempts release-only `.mq.toml` verification gates that already enforce `carnage ratchet --check` (turned `spacetime`'s `carnage ratchet --check` green: `798 -> 650`, `panic 73 -> 72`).

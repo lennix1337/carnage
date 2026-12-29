@@ -564,7 +564,7 @@ fn main() -> ExitCode {
     }
 
     let floor = probe_host_floor();
-    let specs: [(&str, ClaimFn); 34] = [
+    let specs: [(&str, ClaimFn); 35] = [
         ("01-rmeta-concrete-inner", |_| cases_fast::run_claim_01()),
         ("02-chunked-simd-no-panic", cases_fast::run_claim_02),
         ("03-apple-silicon-128b-padding", cases_fast::run_claim_03),
@@ -599,6 +599,7 @@ fn main() -> ExitCode {
         ("32-narrow-u16-vs-f64-bandwidth", cases_hw2::run_claim_32),
         ("33-swar-crlf-vs-windows-position", cases_hw2::run_claim_33),
         ("34-cow-str-vs-unconditional-clone", |_| cases_hw2::run_claim_34()),
+        ("35-hoisted-div-and-reciprocal-multiply", |_| cases_hw2::run_claim_35()),
     ];
 
     let mut results = Vec::new();
