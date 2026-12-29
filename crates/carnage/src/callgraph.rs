@@ -139,7 +139,7 @@ impl TestEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallGraph {
     /// callee bare name -> set of caller qualified names
     pub reverse_edges: BTreeMap<String, BTreeSet<String>>,

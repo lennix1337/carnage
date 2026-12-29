@@ -1429,6 +1429,89 @@ fn good_self_aliased_oneshot_local() {
 }
 
 #[test]
+fn live_catches_spawn_in_loop_only_on_execution() {
+    let src = r#"
+use std::process::Command;
+
+fn bad_chained_spawn(pids: &[u32]) {
+    for pid in pids {
+        let _ = Command::new("ps")
+            .arg("-o")
+            .arg(pid.to_string())
+            .spawn();
+    }
+}
+
+fn bad_local_output(items: &[&str]) {
+    for item in items {
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg(item);
+        let _ = cmd.output();
+    }
+}
+
+fn bad_while_status(mut n: usize) {
+    while n > 0 {
+        let _ = tokio::process::Command::new("true").status();
+        n -= 1;
+    }
+}
+
+fn good_builder_only_in_loop(items: &[&str]) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    for item in items {
+        let mut cmd = Command::new("echo");
+        cmd.arg(item);
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+fn good_unrelated_methods_in_loop(items: &[FakeResp]) {
+    for item in items {
+        let _ = item.status();
+        let _ = item.output();
+    }
+}
+
+fn good_spawn_outside_loop() {
+    let _ = Command::new("ps").output();
+}
+"#;
+    let keys = pack_keys(
+        src,
+        TieredOptions {
+            live: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_chained_spawn::spawn_in_loop"),
+        "chained Command::new().spawn() in loop must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_local_output::spawn_in_loop"),
+        "local Command::output() in loop must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_while_status::spawn_in_loop"),
+        "tokio Command::status() in while loop must be caught: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("good_builder_only_in_loop")),
+        "Command::new without execution must not trigger: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("good_unrelated_methods_in_loop")),
+        "unrelated .status()/.output() must not trigger: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("good_spawn_outside_loop")),
+        "Command execution outside loop must not trigger: {keys:?}"
+    );
+}
+
+#[test]
 fn unpadded_shared_atomic_requires_128_byte_cache_line_pad() {
     let src = r#"
 use std::sync::atomic::AtomicU64;

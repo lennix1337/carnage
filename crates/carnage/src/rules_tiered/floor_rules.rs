@@ -576,6 +576,7 @@ const SAFE_RULES: &[&str] = &[
 
 const LIVE_RULES: &[&str] = &[
     "sleep_in_loop",
+    "spawn_in_loop",
     "blocking_in_async",
     "work_under_lock",
     "await_under_lock",
@@ -584,6 +585,62 @@ const LIVE_RULES: &[&str] = &[
     "unbounded_channel",
     "mutex_around_mpsc_receiver",
 ];
+
+/// Returns `true` when `expr` originates from `Command::new(...)` (optionally chained with
+/// builder methods like `.arg(...)`, `.env(...)`, `.stdout(...)`) or a tracked local `Command`.
+pub(super) fn expr_is_process_command(expr: &Expr, command_vars: &[String]) -> bool {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::MethodCall(m) => cur = &m.receiver,
+            Expr::Reference(r) => cur = &r.expr,
+            Expr::Paren(p) => cur = &p.expr,
+            Expr::Group(g) => cur = &g.expr,
+            Expr::Call(call) => {
+                let Expr::Path(p) = call.func.as_ref() else {
+                    return false;
+                };
+                let tail = path_tail_short(&p.path);
+                return matches!(
+                    tail.as_str(),
+                    "Command::new"
+                        | "process::Command::new"
+                        | "std::process::Command::new"
+                        | "tokio::process::Command::new"
+                );
+            }
+            Expr::Path(p) => {
+                return p
+                    .path
+                    .get_ident()
+                    .is_some_and(|id| command_vars.iter().any(|v| id == v));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn path_tail_short(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+pub(super) fn type_is_process_command(ty: &Type) -> bool {
+    let mut cur = ty;
+    while let Type::Reference(r) = cur {
+        cur = &r.elem;
+    }
+    let Type::Path(tp) = cur else {
+        return false;
+    };
+    matches!(
+        path_tail_short(&tp.path).as_str(),
+        "Command" | "process::Command" | "std::process::Command" | "tokio::process::Command"
+    )
+}
 
 /// Returns `true` when `path` is a synchronous OS/thread blocking call that
 /// stalls an async executor worker thread.

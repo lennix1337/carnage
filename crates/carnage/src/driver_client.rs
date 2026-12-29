@@ -546,6 +546,10 @@ impl DriverClient {
         self.compilers.compatible.values().any(|ok| !ok)
     }
 
+    pub fn is_verified_ready(&self) -> bool {
+        !self.compilers.compatible.is_empty() && self.compilers.compatible.values().all(|&ok| ok)
+    }
+
     /// Check whether a captured `rustc` invocation is ABI-compatible with nightly `carnage-driver`.
     pub fn is_compatible(&mut self, cap: &CapturedRustc) -> bool {
         self.compilers.matches(&cap.rustc, version)

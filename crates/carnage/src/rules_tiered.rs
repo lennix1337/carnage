@@ -180,6 +180,7 @@ struct TieredVisitor<'a> {
     order_independent: bool,
     aliases: UseAliases,
     mpsc_rx_vars: Vec<String>,
+    command_vars: Vec<String>,
     findings: Vec<HotFinding>,
     seen: BTreeSet<(String, String)>,
 }
@@ -344,6 +345,7 @@ impl<'a> TieredVisitor<'a> {
         let outer_hash = std::mem::take(&mut self.hash_vars);
         let outer_sorted = std::mem::take(&mut self.sorted_locals);
         let outer_mpsc_rx = std::mem::take(&mut self.mpsc_rx_vars);
+        let outer_commands = std::mem::take(&mut self.command_vars);
         let outer_oi = std::mem::take(&mut self.order_independent);
         let cold = std::mem::take(&mut self.cold);
         let returning = std::mem::take(&mut self.returning);
@@ -365,6 +367,9 @@ impl<'a> TieredVisitor<'a> {
                     let id = name.ident.to_string();
                     if type_is_mpsc_receiver(&arg.ty, &self.aliases) {
                         self.mpsc_rx_vars.push(id.clone());
+                    }
+                    if floor_rules::type_is_process_command(&arg.ty) {
+                        self.command_vars.push(id.clone());
                     }
                     if is_small_int_type(&arg.ty) {
                         self.small_int_vars.push(id.clone());
@@ -388,6 +393,7 @@ impl<'a> TieredVisitor<'a> {
         self.hash_vars = outer_hash;
         self.sorted_locals = outer_sorted;
         self.mpsc_rx_vars = outer_mpsc_rx;
+        self.command_vars = outer_commands;
         self.order_independent = outer_oi;
         self.cold = cold;
         self.returning = returning;
@@ -754,6 +760,17 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 );
             }
         }
+        if self.live()
+            && self.loop_depth > 0
+            && node.args.is_empty()
+            && matches!(
+                node.method.to_string().as_str(),
+                "spawn" | "output" | "status"
+            )
+            && floor_rules::expr_is_process_command(&node.receiver, &self.command_vars)
+        {
+            self.report("live", "spawn_in_loop");
+        }
         if self.safe()
             && (node.method == "unwrap" || node.method == "expect")
             && let Expr::MethodCall(lock) = node.receiver.as_ref()
@@ -981,6 +998,15 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 } else if self.mpsc_rx_vars.iter().any(|v| v == id) {
                     // Shadowed by a non-receiver binding (e.g. `let rx = Arc::new(Mutex::new(rx));`).
                     self.mpsc_rx_vars.retain(|v| v != id);
+                }
+                let is_cmd = ann_ty.is_some_and(floor_rules::type_is_process_command)
+                    || local.init.as_ref().is_some_and(|init| {
+                        floor_rules::expr_is_process_command(&init.expr, &self.command_vars)
+                    });
+                if is_cmd {
+                    self.command_vars.push(id.clone());
+                } else if self.command_vars.iter().any(|v| v == id) {
+                    self.command_vars.retain(|v| v != id);
                 }
             }
         }
@@ -1307,6 +1333,7 @@ pub fn audit_tiered_file(
         order_independent: false,
         aliases,
         mpsc_rx_vars: Vec::new(),
+        command_vars: Vec::new(),
         buffers: Vec::new(),
         findings: Vec::new(),
         seen: BTreeSet::new(),

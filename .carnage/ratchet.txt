@@ -23,7 +23,6 @@ dep clap_builder
 dep clap_lex
 dep condtype
 dep constant_time_eq
-dep cpufeatures
 dep cranelift-bforest
 dep cranelift-bitset
 dep cranelift-codegen
@@ -47,7 +46,6 @@ dep hashbrown
 dep indexmap
 dep itoa
 dep libc
-dep linux-raw-sys
 dep log
 dep mach2
 dep memchr
@@ -71,16 +69,6 @@ dep target-lexicon
 dep terminal_size
 dep unicode-ident
 dep wasmtime-jit-icache-coherence
-dep windows-sys
-dep windows-targets
-dep windows_aarch64_gnullvm
-dep windows_aarch64_msvc
-dep windows_i686_gnu
-dep windows_i686_gnullvm
-dep windows_i686_msvc
-dep windows_x86_64_gnu
-dep windows_x86_64_gnullvm
-dep windows_x86_64_msvc
 dep zmij
 escape crates/carnage/src/daemon.rs::allow
 escape crates/carnage/src/daemon.rs::current_binary_id::allow
@@ -91,6 +79,8 @@ file_budget crates/carnage/src/daemon.rs::128KiB
 file_budget crates/carnage/src/header.rs::64KiB
 file_budget crates/carnage/src/hot_runner.rs::64KiB
 live crates/carnage/src/main.rs::ensure_daemon::prod_sleep_in_loop
+live crates/carnage/src/main.rs::main::spawn_in_loop
+live examples/src/bin/claims_bench/cases_fast.rs::run_claim_01::spawn_in_loop
 monolith crates/carnage/src/analyze.rs
 monolith crates/carnage/src/daemon.rs
 monolith crates/carnage/src/header.rs
@@ -117,13 +107,10 @@ perf crates/carnage/src/bin/stress.rs::main::alloc_in_loop
 perf crates/carnage/src/callgraph.rs::collect_exported_symbols::alloc_in_loop
 perf crates/carnage/src/callgraph.rs::collect_items::alloc_in_loop
 perf crates/carnage/src/check.rs::run_check_with_color::alloc_in_loop
-perf crates/carnage/src/check.rs::run_direct_rustc_check_with_color::alloc_in_loop
 perf crates/carnage/src/daemon.rs::handle_check::alloc_in_loop
 perf crates/carnage/src/daemon.rs::handle_test::alloc_in_loop
-perf crates/carnage/src/daemon.rs::run_test_only::alloc_in_loop
 perf crates/carnage/src/daemon.rs::scan_changes_for::alloc_in_loop
 perf crates/carnage/src/daemon.rs::serve::alloc_in_loop
-perf crates/carnage/src/daemon.rs::try_run_callgraph_scoped::alloc_in_loop
 perf crates/carnage/src/gate.rs::hash_items::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::build_and_load::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::resolve_in_items::alloc_in_loop

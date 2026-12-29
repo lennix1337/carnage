@@ -121,14 +121,58 @@ pub fn current_binary_id() -> String {
     format!("{}:{mtime}", meta.len())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonDriverHealth {
+    Ready,
+    Warning(String),
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonResponse {
     Check(CheckReport),
+    CheckWithHealth {
+        report: CheckReport,
+        #[serde(default)]
+        driver_health: DaemonDriverHealth,
+    },
     Test(TestReport),
+    TestWithHealth {
+        report: TestReport,
+        #[serde(default)]
+        driver_health: DaemonDriverHealth,
+    },
     StreamChunk { is_stderr: bool, data: String },
     Status(DaemonStatus),
     Ack(String),
     Error(String),
+}
+
+impl DaemonResponse {
+    pub fn into_check(self) -> Result<(CheckReport, DaemonDriverHealth), Option<String>> {
+        match self {
+            Self::Check(report) => Ok((report, DaemonDriverHealth::Unknown)),
+            Self::CheckWithHealth {
+                report,
+                driver_health,
+            } => Ok((report, driver_health)),
+            Self::Error(err) => Err(Some(err)),
+            _ => Err(None),
+        }
+    }
+
+    pub fn into_test(self) -> Result<(TestReport, DaemonDriverHealth), Option<String>> {
+        match self {
+            Self::Test(report) => Ok((report, DaemonDriverHealth::Unknown)),
+            Self::TestWithHealth {
+                report,
+                driver_health,
+            } => Ok((report, driver_health)),
+            Self::Error(err) => Err(Some(err)),
+            _ => Err(None),
+        }
+    }
 }
 
 pub fn socket_path(workspace_dir: &Path) -> PathBuf {
@@ -729,6 +773,9 @@ struct ResidentWorker {
     unresolved_path_crates: BTreeSet<String>,
     ambiguous_test_target_crates: BTreeSet<String>,
     unresolved_test_macro_crates: BTreeSet<String>,
+    /// True when edits or fallback refreshes require rebuilding `callgraph` and
+    /// `unresolved_test_macro_crates` before the next `handle_test`.
+    test_analysis_dirty: bool,
     /// Exported symbol hashes + reverse crate refs for Salsa-style early cutoff on signature edits.
     symbols: SymbolIndex,
     clif: CraneliftCache,
@@ -738,6 +785,8 @@ struct ResidentWorker {
     hot_runner_thread: Option<std::thread::JoinHandle<()>>,
     driver: Option<DriverClient>,
     driver_issue: Option<String>,
+    driver_bin_stamp: Option<(PathBuf, FileStamp)>,
+    driver_warning_cache: Option<String>,
     edits_handled: u64,
     /// Fail-closed per-scope test baseline and failure tracker.
     test_session: TestSession,
@@ -761,8 +810,8 @@ impl ResidentWorker {
         let stamps = collect_stamps(&state, &extras.file_to_crates);
         let cargo_config_hashes =
             crate::workspace::snapshot_cargo_configs(&root, &state.crates);
-        let callgraph = CallGraph::build(&state);
-        let unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&state);
+        let callgraph = CallGraph::default();
+        let unresolved_test_macro_crates = BTreeSet::new();
         let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
         let (driver, driver_issue) = match DriverClient::spawn(&root, &scratch_dir) {
@@ -784,6 +833,7 @@ impl ResidentWorker {
             unresolved_path_crates: extras.unresolved_path_crates,
             ambiguous_test_target_crates: extras.ambiguous_test_target_crates,
             unresolved_test_macro_crates,
+            test_analysis_dirty: true,
             symbols,
             clif,
             hot_runner: None,
@@ -792,11 +842,63 @@ impl ResidentWorker {
             hot_runner_thread: None,
             driver,
             driver_issue,
+            driver_bin_stamp: None,
+            driver_warning_cache: None,
             edits_handled: 0,
             test_session: TestSession::default(),
         };
-        worker.enrich_callgraph_from_driver();
+        worker.refresh_driver_health_cache();
         Ok(worker)
+    }
+
+    fn verify_driver_compilers(&mut self) {
+        let Some(drv) = self.driver.as_mut() else {
+            return;
+        };
+        for cinfo in self.state.crates.values() {
+            if let Some(cap) = self.state.captured_rustc_for(cinfo) {
+                let _ = drv.is_compatible(cap);
+            }
+        }
+    }
+
+    fn refresh_driver_health_cache(&mut self) {
+        self.verify_driver_compilers();
+        self.driver_bin_stamp = crate::driver_client::locate_driver_binary()
+            .and_then(|p| read_stamp(&p).map(|st| (p, st)));
+        if self
+            .driver
+            .as_ref()
+            .is_some_and(DriverClient::is_verified_ready)
+        {
+            self.driver_warning_cache = None;
+        } else {
+            self.driver_warning_cache = crate::driver_client::format_driver_warning(
+                &crate::driver_client::probe_driver_health(&self.root),
+            );
+        }
+    }
+
+    fn verified_driver_health(&self) -> DaemonDriverHealth {
+        if self.build_input_change().is_some() {
+            return DaemonDriverHealth::Unknown;
+        }
+        let current_stamp = crate::driver_client::locate_driver_binary()
+            .and_then(|p| read_stamp(&p).map(|st| (p, st)));
+        if current_stamp != self.driver_bin_stamp {
+            return DaemonDriverHealth::Unknown;
+        }
+        if self
+            .driver
+            .as_ref()
+            .is_some_and(DriverClient::is_verified_ready)
+        {
+            DaemonDriverHealth::Ready
+        } else if let Some(warning) = &self.driver_warning_cache {
+            DaemonDriverHealth::Warning(warning.clone())
+        } else {
+            DaemonDriverHealth::Unknown
+        }
     }
 
     /// Enrich `self.callgraph` with compiler-resolved edges from `carnage-driver` for every
@@ -961,9 +1063,9 @@ impl ResidentWorker {
         diff_build_inputs(&self.state.build_inputs, &curr)
     }
 
-    /// Refresh call graph, workspace extras, and macro audit after absorbing body-only or
-    /// test-only edits so newly added callees, includes, or macros are never missed on
-    /// subsequent edits (NEW P0 stale call graph fix).
+    /// Refresh workspace extras synchronously after absorbing body-only or test-only edits
+    /// so newly added includes or `#[path]` files are never missed, and mark call-graph and
+    /// test-macro analysis dirty so the next `handle_test` rebuilds them lazily before any read.
     fn refresh_analysis_after_edit(&mut self) {
         let extras = self.state.collect_extras();
         for p in extras.file_to_crates.keys() {
@@ -979,9 +1081,17 @@ impl ResidentWorker {
         self.dynamic_include_crates = extras.dynamic_include_crates;
         self.unresolved_path_crates = extras.unresolved_path_crates;
         self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        self.test_analysis_dirty = true;
+    }
+
+    fn ensure_test_analysis_fresh(&mut self) {
+        if !self.test_analysis_dirty {
+            return;
+        }
         self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&self.state);
         self.callgraph = CallGraph::build(&self.state);
         self.enrich_callgraph_from_driver();
+        self.test_analysis_dirty = false;
     }
 
     /// Fast synchronous refresh after a fallback check/test when no files were
@@ -1034,7 +1144,7 @@ impl ResidentWorker {
                 }
             }
         }
-        // Rebuild lightweight callgraph/extras/symbols; hot_runner rebuilds async.
+        // Rebuild extras/symbols synchronously; callgraph/test-macro refresh stays lazy until `handle_test`.
         let extras = self.state.collect_extras();
         self.file_to_crates = extras.file_to_crates;
         self.included_files = extras.included_files;
@@ -1042,10 +1152,8 @@ impl ResidentWorker {
         self.dynamic_include_crates = extras.dynamic_include_crates;
         self.unresolved_path_crates = extras.unresolved_path_crates;
         self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
-        self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&self.state);
-        self.callgraph = CallGraph::build(&self.state);
+        self.test_analysis_dirty = true;
         self.symbols = SymbolIndex::build(&self.state);
-        self.enrich_callgraph_from_driver();
         self.invalidate_hot_runner();
         self.start_hot_runner_build();
         Ok(changed_crates)
@@ -1064,18 +1172,17 @@ impl ResidentWorker {
         self.stamps = collect_stamps(&state, &extras.file_to_crates);
         self.cargo_config_hashes =
             crate::workspace::snapshot_cargo_configs(&self.root, &state.crates);
-        self.callgraph = CallGraph::build(&state);
         self.file_to_crates = extras.file_to_crates;
         self.included_files = extras.included_files;
         self.path_attr_files = extras.path_attr_files;
         self.dynamic_include_crates = extras.dynamic_include_crates;
         self.unresolved_path_crates = extras.unresolved_path_crates;
         self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
-        self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&state);
+        self.test_analysis_dirty = true;
         self.symbols = SymbolIndex::build(&state);
         self.invalidate_hot_runner();
         self.state = state;
-        self.enrich_callgraph_from_driver();
+        self.refresh_driver_health_cache();
         self.start_hot_runner_build();
         Ok(changed_crates)
     }
@@ -1608,6 +1715,9 @@ impl ResidentWorker {
                 stream_opts,
             );
         }
+
+        // Materialize callgraph and test-macro analysis before any test decision reads them.
+        self.ensure_test_analysis_fresh();
 
         // Soundness guard (P0 #4): unresolved custom macros in `#[cfg(test)]` / `proptest!`
         // strategy positions hide callees from static call-graph analysis -> fail closed on edits.
@@ -3317,7 +3427,10 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
         let resp = match req {
             DaemonRequest::Check { color } | DaemonRequest::CheckScoped { color, .. } => {
                 match worker.handle_check(color) {
-                    Ok(r) => DaemonResponse::Check(r),
+                    Ok(report) => DaemonResponse::CheckWithHealth {
+                        report,
+                        driver_health: worker.verified_driver_health(),
+                    },
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
@@ -3331,7 +3444,10 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                     color,
                 };
                 match worker.handle_test(TestScope::new(None, test_args), opts) {
-                    Ok(r) => DaemonResponse::Test(r),
+                    Ok(report) => DaemonResponse::TestWithHealth {
+                        report,
+                        driver_health: worker.verified_driver_health(),
+                    },
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
@@ -3346,7 +3462,10 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                     color,
                 };
                 match worker.handle_test(TestScope::new(Some(package), test_args), opts) {
-                    Ok(r) => DaemonResponse::Test(r),
+                    Ok(report) => DaemonResponse::TestWithHealth {
+                        report,
+                        driver_health: worker.verified_driver_health(),
+                    },
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
@@ -3399,6 +3518,7 @@ impl TestDaemonHarness {
             unresolved_path_crates: extras.unresolved_path_crates,
             ambiguous_test_target_crates: extras.ambiguous_test_target_crates,
             unresolved_test_macro_crates,
+            test_analysis_dirty: false,
             symbols,
             clif,
             hot_runner: None,
@@ -3407,6 +3527,8 @@ impl TestDaemonHarness {
             hot_runner_thread: None,
             driver: None,
             driver_issue: None,
+            driver_bin_stamp: None,
+            driver_warning_cache: None,
             edits_handled: 0,
             test_session: TestSession::default(),
         }))
