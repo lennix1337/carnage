@@ -5369,6 +5369,7 @@ mod tests {
 
     #[test]
     fn daemon_fails_closed_on_cargo_toml_build_rs_and_new_target_dirs() {
+        #[allow(clippy::disallowed_types)]
         let uniq = format!(
             "carnage-daemon-build-inputs-{}-{}",
             std::process::id(),

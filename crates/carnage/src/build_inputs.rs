@@ -153,12 +153,7 @@ fn first_map_diff<'a, K: Ord, V: PartialEq>(
             return Some(k);
         }
     }
-    for k in curr.keys() {
-        if !prev.contains_key(k) {
-            return Some(k);
-        }
-    }
-    None
+    curr.keys().find(|&k| !prev.contains_key(k))
 }
 
 #[cfg(test)]

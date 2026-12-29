@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use carnage::check::CheckReport;
 use carnage::workspace::cache_dir;
 
+#[allow(clippy::disallowed_types)]
 fn temp_ws(label: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
