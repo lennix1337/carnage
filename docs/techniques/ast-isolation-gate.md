@@ -1,19 +1,26 @@
 # AST Isolation Gate & Resident `carnage check`
 
-## The Words
-- **AST (Abstract Syntax Tree):** The parsed structure of a `.rs` file before type checking.
-- **Concrete function body:** A normal `fn` that is not generic, `#[inline]`, `const`, `async`, or `impl Trait`.
-- **Fail closed:** Fall back to full `cargo` whenever an edit might affect another crate.
+The AST Isolation Gate compares the parsed interface of an edited file against the last build. It routes edits inside a concrete function body to a resident `rustc` process.
 
-## The Mental Model
-Never recompile the world for a change the world cannot see. If you only edit inside a concrete function body, no downstream crate can observe the change.
+## Terms
 
-## How `carnage` Does It
-- Parses the edited `.rs` file with [`syn`](https://docs.rs/syn) (a Rust syntax parser) and compares its interface fingerprint against the last build.
-- If only concrete bodies changed, runs real [`rustc`](https://doc.rust-lang.org/rustc/) `typeck` + `mir_borrowck` in RAM via `carnage-driver` with zero `.rmeta` writes and never mutates `target/`.
-- If any signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changed, fails closed to [`cargo`](https://doc.rust-lang.org/cargo/).
+- **AST (Abstract Syntax Tree):** The parsed syntax tree of a `.rs` file before type-checking.
+- **Concrete function body:** The body of a non-generic `fn` that is not `#[inline]`, `const`, `async`, or `impl Trait`.
+- **Fail closed:** Defer to full `cargo` whenever an edit can affect a downstream crate.
 
-### Literally How It Works (Code Example)
+## Core Rule
+
+Do not recompile downstream crates for a change that no downstream crate can observe. When an edit stays inside a concrete function body, no downstream crate can observe the change.
+
+## How `carnage` Runs the Gate
+
+`carnage` validates the AST diff before invoking the compiler.
+
+- `carnage` parses the edited `.rs` file with [`syn`](https://docs.rs/syn) and compares its interface fingerprint against the previous build.
+- When only a concrete function body changes, `carnage-driver` runs real [`rustc`](https://doc.rust-lang.org/rustc/) `typeck` and `mir_borrowck` in RAM. This path writes zero `.rmeta` files and never mutates `target/`.
+- When a signature, generic, `#[inline]`, `const`, `async`, macro, or syntax error changes, `carnage` fails closed to [`cargo`](https://doc.rust-lang.org/cargo/).
+
+### Code Example
 
 Starting code:
 ```rust
@@ -22,42 +29,50 @@ pub fn validate_name(name: &str) -> bool {
 }
 ```
 
-**Edit A — Body-only edit (Fast path: 12–60 ms, skips downstream crates):**
+**Edit A: Concrete function body edit (fast path: 12–60 ms, skips downstream crates):**
 ```diff
  pub fn validate_name(name: &str) -> bool {
 -    !name.is_empty()
 +    !name.is_empty() && !name.contains("..")
  }
 ```
-The signature did not change, so no downstream crate can observe this edit.
+The signature stays unchanged, so no downstream crate can observe this edit.
 
-**Edit B — Signature edit (Fails closed: runs full `cargo check`):**
+**Edit B: Signature edit (fails closed to full `cargo check`):**
 ```diff
 -pub fn validate_name(name: &str) -> bool {
 +pub fn validate_name(name: &str) -> Result<(), &'static str> {
 ```
-The return type changed, so downstream callers might break. `carnage` falls back to `cargo`.
+The return type changes, so downstream callers can break. `carnage` fails closed to `cargo`.
 
-## How the Runtime Still Gets Your Change
-Skipping downstream recompilation only skips **re-checking** downstream crates, never running stale code:
-- **`carnage check`:** Checks types and borrows in RAM (`12–60 ms`) without touching `target/`.
-- **`carnage test`:** Compiles only the edited function and swaps its trampoline pointer in RAM so downstream callers run the new code immediately ([jit-hot-patching.md](jit-hot-patching.md)).
-- **`cargo build` / Bazel RBE:** Recompiles only your edited crate's `.rlib`; cached downstream `.rlib`s link against the new `.rlib` at final link time, so the binary runs your new code.
+## How the Runtime Executes the Change
+
+Skipping downstream checks omits redundant type-checking and never executes stale machine code.
+
+- **`carnage check`:** `carnage-driver` verifies types and borrows in RAM (`12–60 ms`) without modifying `target/`.
+- **`carnage test`:** `carnage` compiles only the edited function and updates its trampoline slot in RAM. Downstream callers execute the new code immediately ([jit-hot-patching.md](jit-hot-patching.md)).
+- **`cargo build` and Bazel RBE:** The build recompiles only the `.rlib` of the edited crate. At final link time, cached downstream `.rlib` archives link against the new `.rlib` so the binary executes the new code.
 
 ## Measured Impact
-- `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% cut)
-- Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% cut)
-- Soundness: **0 false greens** (always runs real `rustc` type and borrow checking).
 
-## What's the Catch?
-- Only concrete function bodies hit the fast path. Edits to signatures, generics, `#[inline]`, `const`, `async`, macros, or `impl Trait` fail closed to `cargo`.
-- Large monolithic crates (like `tokio`'s 503-file crate) still spend ~183 ms parsing signatures before `typeck` starts.
-- The 12–15 ms resident RAM driver requires nightly `rustc-dev` (stable falls back to ~45 ms one-shot `rustc`).
+- `ripgrep` (`globset`): **305.9 ms -> 12.3 ms** (**24.9x faster**, 96% reduction)
+- Internal Rust workspace (17 crates): **2,800 ms -> 60 ms** (**46x faster**, 98% reduction)
+- Soundness: **0 false greens** because `carnage-driver` always executes real `rustc` type-checking and borrow-checking.
 
-## What Would Replace This Upstream
-A persistent `rustc` daemon / query server that keeps `SessionGlobals`, AST/HIR, and `TyCtxt` resident in RAM across `cargo check` runs without writing `.rmeta` to disk. See [upstream-wishlist.md](../upstream-wishlist.md).
+## Constraints and Trade-offs
+
+Three limits bound the AST Isolation Gate.
+
+- Only edits inside a concrete function body take the fast path. Edits to signatures, generics, `#[inline]`, `const`, `async`, macros, or `impl Trait` fail closed to `cargo`.
+- Large monolithic crates (such as the 503-file `tokio` crate) still spend ~183 ms parsing signatures before `typeck` begins.
+- The 12–15 ms resident RAM driver requires nightly `rustc-dev`. Stable `rustc` defers to a ~45 ms one-shot `rustc` invocation.
+
+## Upstream Replacement
+
+A persistent `rustc` daemon or query server would replace this gate. That server would hold `SessionGlobals`, AST/HIR, and `TyCtxt` in RAM across `cargo check` runs without writing `.rmeta` to disk. See [upstream-wishlist.md](../upstream-wishlist.md).
 
 ## Interactions With Other Techniques
-- **[JIT Hot-Patching](jit-hot-patching.md):** Uses this exact gate to decide whether a body edit can hot-patch in RAM (`69 ms`) or must fall back to scoped `cargo test`.
-- **[Velocity Ratchet](velocity-ratchet.md):** Extracting `*_inner` helpers and splitting monoliths keeps more edits on this gate's fast path and cuts the ~183 ms parse floor.
-- **[`.rmeta` Early Cutoff](rmeta-early-cutoff.md):** Shares the same concrete-body isolation rules for CI and Bazel RBE.
+
+- **[JIT Hot-Patching](jit-hot-patching.md):** `carnage test` uses this gate to route concrete function body edits to RAM hot-patching (`69 ms`). All other edits fail closed to scoped `cargo test`.
+- **[Velocity Ratchet](velocity-ratchet.md):** Extracting `*_inner` helpers and splitting monolithic crates routes more edits to this gate and lowers the ~183 ms parse floor.
+- **[`.rmeta` Early Cutoff](rmeta-early-cutoff.md):** CI and Bazel RBE enforce the same concrete function body isolation rules.

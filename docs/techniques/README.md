@@ -1,24 +1,28 @@
 # `carnage` Techniques
 
-**Never recompile the world for a change the world cannot see.**
+Do not recompile downstream crates for a change that no downstream crate can observe.
 
-Each page below is a 1-minute guide to one mechanism inside `carnage`, how it stays sound (fail-closed to real `rustc`), and its measured impact on real Rust workspaces.
+Each page explains one mechanism inside `carnage`. Each page also documents how the mechanism fails closed to `rustc` and reports measured workspace results.
 
 ## Start Here
 
-- **[Primer: How Rust Compiles, Links, and Relocates Code](how-rust-compiles-and-links.md)** — 2-minute glossary covering `.rmeta`, `.rlib`, SVH, symbols, relocations, and why body edits cascade.
+- **[Primer: How Rust Compiles, Links, and Relocates Code](how-rust-compiles-and-links.md)**: Defines `.rmeta`, `.rlib`, `SVH`, symbols, relocations, and body-edit cascades.
 
 ## The 5 Core Techniques
 
-| # | Technique | What It Eliminates | Measured Impact (Apple M5 Ultra) |
-|---:|---|---|---|
-| 1 | **[AST Isolation Gate & Resident `carnage check`](ast-isolation-gate.md)** | Re-checking unchanged downstream crates and writing `.rmeta` on concrete body edits | `ripgrep` `305.9 ms → 12.3 ms` (**24.9×**) · `bazel.rs` `2,800 ms → 60–96 ms` (**30–46×**) |
-| 2 | **[Cranelift JIT & `dlopen` Hot-Patching (`carnage test`)](jit-hot-patching.md)** | Relinking test binaries (`5–30 s`) and running unaffected tests on 1-line body edits | `bench-ws` `1,321 ms → 48.0 ms` (**27.5×**) · `bazel.rs` `11.5 s → 69 ms` (**128×**) |
-| 3 | **[`.rmeta` Header Stripping & SVH Early Cutoff](rmeta-early-cutoff.md)** | Cascading CI / Bazel RBE rebuilds when concrete bodies change (with 0 `E0460` link errors) | `starlift` (`2.33M` LOC RBE): `521 → 6` remote compiles (**-98.8%**), `120.3 s → 28.7 s` (**4.2×**, `1,003 PR/hr`) |
-| 4 | **[Per-Consumer `pub` Pruning & `pub`-Fanout](pub-symbol-pruning.md)** | Rebuilding every consumer of a fat shared crate when an unused `pub` signature changes | `starlift-win32-core` (`1,389` `pub` items, `28` rdeps): **98.7%** of symbols prunable per consumer |
-| 5 | **[Velocity Ratchet & Monolith Splitting (`carnage ratchet`)](velocity-ratchet.md)** | Silent drift back into monoliths, `.rmeta` leaks, panics, unsafe sprawl, and slow hot loops | `6.9–15.2 ms` warm `--check` (**23–41×**) · 4 packs (`fast`, `safe`, `live`, `verify`) + per-rule toggles |
+Each technique removes one specific class of redundant compilation or linking work.
 
-## How They Stack
+| # | Technique | Eliminated Work | Measured Impact (Apple M5 Ultra) |
+|---:|---|---|---|
+| 1 | **[AST Isolation Gate & Resident `carnage check`](ast-isolation-gate.md)** | Re-checking unchanged downstream crates and writing `.rmeta` after an edit to a concrete function body | `ripgrep` `305.9 ms → 12.3 ms` (**24.9×**) · `bazel.rs` `2,800 ms → 60–96 ms` (**30–46×**) |
+| 2 | **[Cranelift JIT & `dlopen` Hot-Patching (`carnage test`)](jit-hot-patching.md)** | Relinking test binaries (`5–30 s`) and running unaffected tests after a 1-line concrete function body edit | `bench-ws` `1,321 ms → 48.0 ms` (**27.5×**) · `bazel.rs` `11.5 s → 69 ms` (**128×**) |
+| 3 | **[`.rmeta` Header Stripping & `SVH` Early Cutoff](rmeta-early-cutoff.md)** | Cascading CI and Bazel RBE rebuilds when concrete function bodies change (with `0` `E0460` link errors) | `starlift` (`2.33M` LOC RBE): `521 → 6` remote compiles (**-98.8%**), `120.3 s → 28.7 s` (**4.2×**, `1,003 PR/hr`) |
+| 4 | **[Per-Consumer `pub` Pruning & `pub`-Fanout](pub-symbol-pruning.md)** | Rebuilding every downstream crate of a shared crate when an unused `pub` signature changes | `starlift-win32-core` (`1,389` `pub` items, `28` rdeps): **98.7%** of symbols prunable per downstream crate |
+| 5 | **[Velocity Ratchet & Monolith Splitting (`carnage ratchet`)](velocity-ratchet.md)** | Regression into monolithic crates, `.rmeta` leaks, panics, unsafe sprawl, and slow hot loops | `6.9–15.2 ms` warm `--check` (**23–41×**) · 4 packs (`fast`, `safe`, `live`, `verify`) + per-rule toggles |
+
+## How the Techniques Stack
+
+The five techniques run at different stages of the local and CI build pipeline.
 
 ```text
 1-line edit
@@ -32,8 +36,8 @@ Each page below is a 1-minute guide to one mechanism inside `carnage`, how it st
 
 ## Related Docs
 
-- [Why Rust Doesn't Do This by Default & Soundness](../why-not-by-default.md)
-- [Carnage Packs & Per-Rule Toggles](../packs.md)
-- [Full Benchmarks & Evidence](../benchmarks.md)
-- [35 Falsifiable Engineering & Silicon-Floor Claims](../../claims/README.md)
-- [Upstream `rustc` / `cargo` Wishlist](../upstream-wishlist.md)
+- [Why Rust Does Not Do This by Default and Soundness](../why-not-by-default.md)
+- [Carnage Packs and Per-Rule Toggles](../packs.md)
+- [Full Benchmarks and Evidence](../benchmarks.md)
+- [35 Falsifiable Engineering and Silicon-Floor Claims](../../claims/README.md)
+- [Upstream `rustc` and `cargo` Wishlist](../upstream-wishlist.md)

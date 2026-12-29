@@ -1,22 +1,29 @@
-# `.rmeta` Header Stripping & SVH Early Cutoff
+# `.rmeta` Header Stripping & `SVH` Early Cutoff
 
-## The Words
-- **`.rmeta`:** The metadata file [`rustc`](https://doc.rust-lang.org/rustc/) emits so downstream crates can type-check against a library.
-- **SVH ([Strict Version Hash](https://rustc-dev-guide.rust-lang.org/backend/updating-calling-convention.html)):** A hash `rustc` embeds in `.rmeta` and `.rlib` to ensure they match at link time.
+`carnage_header` strips concrete function bodies before `rustc` emits `.rmeta` so downstream crates hit build cache on body-only edits.
+
+## Terms
+
+- **`.rmeta`:** The metadata file that [`rustc`](https://doc.rust-lang.org/rustc/) emits so downstream crates can type-check against a library.
+- **`SVH` ([Strict Version Hash](https://rustc-dev-guide.rust-lang.org/backend/updating-calling-convention.html)):** A hash that `rustc` embeds in `.rmeta` and `.rlib` to verify they match at link time.
 - **Early cutoff:** Stopping a rebuild chain as soon as an upstream output hash stays identical.
 
-## The Mental Model
-Give downstream crates a header that contains only signatures, not function bodies. When a body changes, the header stays bit-identical and downstream crates hit cache.
+## Core Rule
 
-## How `carnage` Does It
-- `carnage_header` strips concrete function bodies to `{ loop {} }`, removes `#[cfg(test)]` items, and drops unreferenced private helpers before emitting `.rmeta`.
-- `carnage-svh-driver` overrides `crate_hash` with a deterministic interface SVH so stripped `.rmeta` and full `.rlib` always match (**0 `E0460`** errors).
-- Disables cross-crate stub inlining (`InliningThreshold::Never`) so `{ loop {} }` stubs can never inline into downstream crates.
-- Auto-enables [Cranelift](https://cranelift.dev/) on `opt-level=0` (`fastbuild`) when present in sysroot, with a `< 1 ms` pre-check routing `asm!` / `core::arch::` crates straight to LLVM (`CARNAGE_NO_CRANELIFT=1` to opt out; 0% impact on `--release`).
+Give downstream crates a header that contains only signatures and omits concrete function bodies. When a concrete function body changes, the header stays bit-identical and downstream crates hit cache.
 
-### Literally How It Works (Code Example)
+## How `carnage` Strips Headers and Matches `SVH`
 
-1. **Your source file (`lib.rs`):**
+`carnage_header` and `carnage-svh-driver` separate interface metadata from machine-code generation.
+
+- `carnage_header` replaces each concrete function body with `{ loop {} }`, removes `#[cfg(test)]` items, and drops unreferenced private helpers before emitting `.rmeta`.
+- `carnage-svh-driver` overrides `crate_hash` with a deterministic interface `SVH`. The stripped `.rmeta` and full `.rlib` always match with **0 `E0460`** errors.
+- `carnage-svh-driver` disables cross-crate stub inlining (`InliningThreshold::Never`) so `{ loop {} }` stubs never inline into downstream crates.
+- `carnage` enables [Cranelift](https://cranelift.dev/) on `opt-level=0` (`fastbuild`) when the sysroot includes it. A `< 1 ms` pre-check routes `asm!` and `core::arch::` crates directly to LLVM. Set `CARNAGE_NO_CRANELIFT=1` to disable Cranelift. This setting has 0% impact on `--release`.
+
+### Code Example
+
+1. **Source file (`lib.rs`):**
 ```rust
 pub fn add(a: i32, b: i32) -> i32 {
     a.wrapping_add(b) // edit this line anytime
@@ -29,13 +36,13 @@ mod tests {
 }
 ```
 
-2. **What `carnage_header` feeds to `rustc --emit=metadata`:**
+2. **Header that `carnage_header` passes to `rustc --emit=metadata`:**
 ```rust
 pub fn add(a: i32, b: i32) -> i32 { loop {} }
 // #[cfg(test)] and unreferenced private fns are stripped -> bit-identical .rmeta SHA-256!
 ```
 
-3. **Where the early cutoff happens (Bazel vs Cargo):**
+3. **Where early cutoff occurs (Bazel vs Cargo):**
 
 **Bazel (automatic via SHA-256 content hashing):**
 ```text
@@ -46,7 +53,7 @@ Edit libA.rs body
   -> Final link: links cached libB.rlib + new libA.rlib -> binary runs your new code
 ```
 
-**Cargo (handled by `carnage daemon`, because Cargo tracks file timestamps):**
+**Cargo (`carnage daemon` manages cutoff because Cargo tracks file timestamps):**
 ```text
 Edit libA.rs body
   -> carnage check: AST Isolation Gate sees only a concrete body changed
@@ -54,26 +61,32 @@ Edit libA.rs body
   -> Downstream crate B: never invoked at all!
 ```
 
-4. **Why final link succeeds with 0 `E0460`:**
+4. **How the final link succeeds with 0 `E0460`:**
 ```bash
 # Action A1 (.rmeta) and Action A2 (.rlib) both get the exact same interface SVH:
 CARNAGE_SVH_HEX=a1b2c3d4e5f60708 carnage-svh-driver ...
 ```
 
 ## Measured Impact (`starlift`, 2.33M LOC, 80-core RBE)
+
 - Remote compiles per body-only batch: **521 -> 6** (**98.8% less compute**, **87x fewer**)
-- Batch wall time: **120.3 s -> 28.7 s** (**4.2x faster**, **76% cut**)
-- Verified across **922 Linux + 377 Windows tests** with **0 `E0460`** errors.
+- Batch wall time: **120.3 s -> 28.7 s** (**4.2x faster**, **76% reduction**)
+- Test verification: **922 Linux and 377 Windows tests** pass with **0 `E0460`** errors.
 
-## What's the Catch?
-- Linkable early cutoff (`.rmeta` + `.rlib` without `E0460`) requires `carnage-svh-driver` (needs `rustc-dev` + `RUSTC_BOOTSTRAP=1` or nightly). Stable `rustc` without the driver is check-only (`--output_groups=metadata`).
-- Files using parent-relative `include_str!("../...")` or `#[path = "../..."]` fail closed to unstripped passthrough.
-- Disabling inferred cross-crate inlining (`InliningThreshold::Never`) is for dev/test builds only; keep full LLVM inlining for `--release`.
+## Constraints and Trade-offs
 
-## What Would Replace This Upstream
-A `rustc` flag (such as `-Z svh-interface-only`) that derives `.rmeta` and SVH strictly from public signatures while disabling inferred cross-crate inlining of non-`#[inline]` functions in dev builds. See [upstream-wishlist.md](../upstream-wishlist.md).
+Three limits bound header stripping and early cutoff.
+
+- Linkable early cutoff (`.rmeta` and `.rlib` without `E0460`) requires `carnage-svh-driver`, which needs `rustc-dev` with `RUSTC_BOOTSTRAP=1` or nightly `rustc`. Stable `rustc` without the driver supports metadata-only checks (`--output_groups=metadata`).
+- Files that use parent-relative `include_str!("../...")` or `#[path = "../..."]` fail closed to unstripped passthrough.
+- Disabling inferred cross-crate inlining (`InliningThreshold::Never`) applies only to dev and test builds. Keep full LLVM inlining enabled for `--release`.
+
+## Upstream Replacement
+
+A `rustc` flag such as `-Z svh-interface-only` would replace this driver. That flag would derive `.rmeta` and `SVH` strictly from public signatures and disable inferred cross-crate inlining of non-`#[inline]` functions in dev builds. See [upstream-wishlist.md](../upstream-wishlist.md).
 
 ## Interactions With Other Techniques
-- **[`pub` Symbol Pruning](pub-symbol-pruning.md):** Stacks on top of `.rmeta` header stripping to also cut off downstream rebuilds when an unused `pub` signature changes.
-- **[AST Isolation Gate](ast-isolation-gate.md):** Uses the same body-stripping rules locally (`carnage check`) and on CI/RBE (`carnage_header`).
-- **[Velocity Ratchet](velocity-ratchet.md):** Removing `.rmeta` leaks (large generic/`#[inline]`/`async` bodies) directly raises RBE early-cutoff hit rate.
+
+- **[`pub` Symbol Pruning](pub-symbol-pruning.md):** Per-consumer pruning extends `.rmeta` header stripping to stop downstream rebuilds when an unused `pub` signature changes.
+- **[AST Isolation Gate](ast-isolation-gate.md):** Local checks (`carnage check`) and CI/RBE (`carnage_header`) enforce the same concrete function body stripping rules.
+- **[Velocity Ratchet](velocity-ratchet.md):** Removing `.rmeta` leaks (large generic, `#[inline]`, or `async` bodies) directly increases the RBE early-cutoff hit rate.

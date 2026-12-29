@@ -1,6 +1,10 @@
 # Blood-lang Parity Examples
 
-Every checked example on [blood-lang.org/llms.txt](https://blood-lang.org/llms.txt) and the [blood-lang.org](https://blood-lang.org/) homepage is saved verbatim in [examples/blood/](../../examples/blood/) alongside its idiomatic, GC-free, memory-safe Rust counterpart in [examples/src/](../../examples/src/).
+This repository pairs every checked `blood-lang.org` example with a GC-free, memory-safe Rust counterpart.
+`carnage` checks 7 of 8 runnable examples 1.43× to 2.56× faster than `blood 0.0.26`.
+
+Verbatim Blood files from [blood-lang.org/llms.txt](https://blood-lang.org/llms.txt) and the [blood-lang.org](https://blood-lang.org/) homepage reside in [examples/blood/](../../examples/blood/).
+Their idiomatic, GC-free, memory-safe Rust counterparts reside in [examples/src/](../../examples/src/).
 
 Run all 24 parity tests and local verification runners:
 
@@ -12,9 +16,13 @@ cargo run --release --bin blood_examples_bench -- --check
 
 ## Live Example-by-Example 3-Way Check Benchmark (Apple M5 Ultra, `blood 0.0.26`)
 
-Every runnable official `blood-lang.org` example measured from one consistent snapshot (`blood 0.0.26` vs `cargo check -p blood-examples` vs resident `carnage-driver` CLI wall-clock median of 6 runs on a 1-line edit inside the **same matched function** in both Blood and Rust, with `E0308` fault injection verified `exit=1`):
+On 7 of 8 runnable official `blood-lang.org` examples, resident `carnage-driver` checks a 1-line edit 1.43× to 2.56× faster than `blood 0.0.26`.
+It also checks those edits 8.78× to 20.24× faster than `cargo check`.
 
-- **Scope disclosure:** Rust checks the 12-module `blood-examples` package (`examples/Cargo.toml`), whereas Blood checks each standalone single-file package (`package.blood` + 1 `.blood` file). Both sides edit the equivalent function (including `quarter_of` on `refinements`).
+We measured every runnable official `blood-lang.org` example from one consistent snapshot (`blood 0.0.26` vs `cargo check -p blood-examples` vs resident `carnage-driver` CLI wall-clock median of 6 runs).
+Each trial applies a 1-line edit inside the **same matched function** in both Blood and Rust and verifies `E0308` fault injection (`exit=1`).
+
+- **Scope disclosure:** Rust checks the 12-module `blood-examples` package (`examples/Cargo.toml`). Blood checks each standalone single-file package (`package.blood` plus 1 `.blood` file). Both sides edit the equivalent function, including `quarter_of` on `refinements`.
 
 | Official `blood-lang.org` Example (matched fn) | Normal Rust (`cargo check`) | Blood (`blood 0.0.26`) | `carnage` (`driver=ready` CLI wall) | Speedup vs Blood / Cargo |
 |---|---:|---:|---:|---:|
@@ -27,11 +35,13 @@ Every runnable official `blood-lang.org` example measured from one consistent sn
 | **`incremental`** (`price`) ([.blood](../../examples/blood/incremental.blood) · [.rs](../../examples/src/incremental.rs)) | 591.76 ms | 41.84 ms | **29.24 ms** | **1.43×** / **20.24×** |
 | **`refinements`** (`quarter_of`, `const fn`) ([.blood](../../examples/blood/refinements.blood) · [.rs](../../examples/src/refinements.rs)) | 775.73 ms | **70.14 ms** | 3,187.81 ms *(intentional `const fn` fallback)* | 0.02× / 0.24× |
 
-*Note: `refinements.rs::quarter_of` is `pub const fn`, so `carnage` intentionally fails closed to `cargo` (`docs/soundness.md`) and Blood wins. `derive-http.blood` and `airlock.blood` require external Blood packages (`http`, `verify`) per `blood-lang.org/llms.txt`; `shrinking.blood` fails `blood test` on purpose to demonstrate counterexample shrinking. All 12 Rust counterparts run with zero external frameworks via `cargo test -p blood-examples`.*
+*Note: `refinements.rs::quarter_of` is `pub const fn`, so `carnage` fails closed to `cargo` ([soundness.md](../soundness.md)) and Blood wins. `derive-http.blood` and `airlock.blood` require external Blood packages (`http`, `verify`) per `blood-lang.org/llms.txt`. `shrinking.blood` fails `blood test` on purpose to demonstrate counterexample shrinking. All 12 Rust counterparts run with zero external frameworks via `cargo test -p blood-examples`.*
 
 ## Example Catalog
 
-| # | Blood-lang Example | Rust Module | Verified Behavior & Measured Evidence |
+All 12 official Blood examples have verified Rust counterparts in [examples/src/](../../examples/src/).
+
+| # | Blood-lang Example | Rust Module | Verified Behavior and Measured Evidence |
 |---:|---|---|---|
 | 1 | `orbit.blood.txt` | [examples/src/orbit.rs](../../examples/src/orbit.rs) | Complete CLI app with injected `Stdio` + `Env` capability traits and 3 tests |
 | 2 | `derive-soa.blood.txt` | [examples/src/derive_soa.rs](../../examples/src/derive_soa.rs) | Hygienic `define_soa!` macro generating `StarSoA` columns (**1.07–1.44 ms** / 1M rows) |
@@ -43,14 +53,21 @@ Every runnable official `blood-lang.org` example measured from one consistent sn
 | 8 | `incremental.blood.txt` | [examples/src/incremental.rs](../../examples/src/incremental.rs) | Call-graph-scoped pricing module (`price`, `subtotal`, `with_tax`, `shipping`, `receipt`) |
 | 9 | `refinements.blood.txt` | [examples/src/refinements.rs](../../examples/src/refinements.rs) | Exhaustive `#[repr(u8)]` `Month` (`1..=12`) with compile-time locked `size_of::<Option<Month>>() == 1` |
 | 10 | `shrinking.blood.txt` | [examples/src/shrinking.rs](../../examples/src/shrinking.rs) | Deterministic xorshift + delta-debug shrinker reducing buggy `Vault` to 3 minimal steps in **0.39–0.56 µs** |
-| 11 | `airlock.blood.txt` | [examples/src/airlock.rs](../../examples/src/airlock.rs) | Exhaustive BFS model checker proving interlock & finding shortest 4-step bug trace in **0.49–0.56 µs** |
+| 11 | `airlock.blood.txt` | [examples/src/airlock.rs](../../examples/src/airlock.rs) | Exhaustive BFS model checker proving interlock and finding shortest 4-step bug trace in **0.49–0.56 µs** |
 | 12 | `pkg/ui` drum machine | [examples/src/drum_ui.rs](../../examples/src/drum_ui.rs) | Pure Elm-style `Toggle`/`Load`/`Tempo`/`Play`/`Tick` reducer with generation-guarded timers |
 
 ## `anomalyco/blood` Benchmark Suites (Rust vs Blood `0.0.26` vs `carnage`)
 
-Carnage-audited versions of all four official Rust variations in [`anomalyco/blood`](https://github.com/anomalyco/blood) live in [benchmarks/blood/](../../benchmarks/blood/). See [benchmarks/blood/README.md](../../benchmarks/blood/README.md) for all 20 `scheduler-eval` rows, raw dispersion notes, local Carnage check commands and the external Blood `0.0.26` comparison procedure (requires installing `blood 0.0.26`, `wasmtime`, and `wasm-ld` externally), and manifest exemptions.
+Across the four `anomalyco/blood` suites, `carnage` leads on `1brc` (21.32×), `json_ndjson` (1.82×), and `rbench` check (2.63×).
+`carnage` also leads on `w4` pingpong (4.57×), `w8` flood (3.43×), and `w15` joins (1.71×).
+Blood wins on `regex_teddy` (12.3×), `csv`, `w4` mpmc, `w5`, `w6`, and single-test `rbench` edits.
 
-Measured on Apple M5 Ultra (`blood 0.0.26`, `rustc 1.101.0` / `1.103.0-nightly`, `wasmtime 52.0.1`, 6-sample balanced ABBA, exact checksum parity across all three columns):
+Carnage-audited versions of all four official Rust variations in [`anomalyco/blood`](https://github.com/anomalyco/blood) reside in [benchmarks/blood/](../../benchmarks/blood/).
+Read [benchmarks/blood/README.md](../../benchmarks/blood/README.md) for all 20 `scheduler-eval` rows, raw dispersion notes, local Carnage commands, and manifest exemptions.
+That guide also covers the external Blood `0.0.26` setup (`blood 0.0.26`, `wasmtime`, and `wasm-ld`).
+
+We ran all suites on Apple M5 Ultra (`blood 0.0.26`, `rustc 1.101.0` / `1.103.0-nightly`, `wasmtime 52.0.1`).
+Each suite used 6-sample balanced ABBA runs with exact checksum parity across all three columns:
 
 | Official `anomalyco/blood` Suite | Workload | Rust (Baseline) | Blood `0.0.26` | `carnage` (Rust) | Carnage vs Blood |
 |---|---|---:|---:|---:|---:|
@@ -68,4 +85,4 @@ Measured on Apple M5 Ultra (`blood 0.0.26`, `rustc 1.101.0` / `1.103.0-nightly`,
 | **`rbench`** ([benchmarks/blood/rbench](../../benchmarks/blood/rbench/)) | 51-test 1-line fn `check` (`driver=ready`) | `112.45 ms` (`cargo`) | `37.79 ms` (`blood`) | **`14.36 ms`** *(min `11.73 ms`)* | **2.63×** |
 | **`rbench`** | 51-test fn `test` / 1-test edit (`include!`) | **`318.29`** / `237.16 ms` | `657.32` / **`197.28 ms`** | `464.62` / `338.73 ms` *(fail-closed)* | **1.41×** / `0.58×` |
 
-*\*Original `rust_1brc.rs` fails to compile on ARM64; baseline column shows minimal scalar-patched `mmap` port (`6` unsafe expression blocks + `1` unsafe extern).*
+*\*Original `rust_1brc.rs` fails to compile on ARM64. The baseline column shows a minimal scalar-patched `mmap` port (`6` unsafe expression blocks and `1` unsafe extern).*

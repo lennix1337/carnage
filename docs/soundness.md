@@ -1,10 +1,11 @@
-# Safety & Soundness Guarantees
+# Safety and Soundness Guarantees
 
-`carnage` follows one invariant: **zero false-green passes**. Every fast-path shortcut is strictly fail-closed and backed by real `rustc` type checking and borrow checking.
+`carnage` enforces one invariant: **zero false-green passes**.
+Every fast-path shortcut fails closed and runs real `rustc` type checking and borrow checking.
 
 ## 1. Fail-Closed Soundness Decision Tree
 
-All interface-isolation logic lives in [crates/carnage/src/gate.rs](../crates/carnage/src/gate.rs) (11 unit tests):
+[crates/carnage/src/gate.rs](../crates/carnage/src/gate.rs) implements all interface-isolation checks and verifies them with 40 unit tests.
 
 ```text
 mtime + len scan (skips unchanged files in < 1 ms)
@@ -25,18 +26,19 @@ mtime + len scan (skips unchanged files in < 1 ms)
 
 ## 2. `StubbingFileLoader` Soundness (`carnage-driver`)
 
-In [crates/carnage-driver/src/stub.rs](../crates/carnage-driver/src/stub.rs), unchanged sibling `.rs` files are cached in RAM with eligible concrete function bodies replaced by `{ loop {} }` (which has type `!`, coercing to any concrete return type).
+In [crates/carnage-driver/src/stub.rs](../crates/carnage-driver/src/stub.rs), `StubbingFileLoader` caches unchanged sibling `.rs` files in RAM.
+It replaces each eligible concrete function body with `{ loop {} }`, which has type `!` and coerces to any concrete return type.
 
-`StubbingFileLoader` **never** stubs:
-- The edited file itself (always read verbatim from disk).
-- Any `const fn` (may be evaluated during type checking).
-- Any `async fn` (auto-traits `Send`/`Sync` of the returned `impl Future` depend on locals held across `.await`).
-- Any function with `impl Trait` / RPIT in its signature (hidden opaque type is inferred from the body).
-- Any function body containing `macro_rules!`, `impl` blocks, or nested `pub` items.
+`StubbingFileLoader` **never** stubs these items:
+- **The edited file:** The loader always reads the edited file verbatim from disk.
+- **Any `const fn`:** The compiler may evaluate a `const fn` during type checking.
+- **Any `async fn`:** Locals held across `.await` determine the `Send` and `Sync` auto-traits of the returned `impl Future`.
+- **Any function with `impl Trait` or RPIT in its signature:** The compiler infers the hidden opaque type from the function body.
+- **Any function body containing `macro_rules!`, `impl` blocks, or nested `pub` items:** These items affect crate-wide resolution or downstream crates.
 
 ## 3. Verified Fault-Injection Matrix
 
-Every failure class below is mechanically tested in unit tests (`cargo test --workspace`, `cargo +nightly test --manifest-path crates/carnage-driver/Cargo.toml`) and end-to-end in [examples/src/bin/bench.rs](../examples/src/bin/bench.rs):
+The workspace unit tests (`cargo test --workspace`), driver tests (`cargo +nightly test --manifest-path crates/carnage-driver/Cargo.toml`), and [examples/src/bin/bench.rs](../examples/src/bin/bench.rs) test every failure class below.
 
 | Injected Fault | Expected Behavior | Verified |
 |---|---|:---:|
@@ -55,8 +57,10 @@ Every failure class below is mechanically tested in unit tests (`cargo test --wo
 | Nested `impl` inside private body | Triggers `fallback-full` | Yes |
 | Syntax error | Fails closed to `cargo` | Yes |
 
-## 4. Current PoC Limits & Next Frontier
+## 4. Current PoC Limits and Next Frontier
 
-- **Nightly ABI for `carnage-driver`**: `carnage-driver` links against nightly `rustc_private`, so it activates automatically only when the workspace uses the matching nightly toolchain. On stable workspaces, `carnage daemon` transparently falls back to isolated `rustc --emit=metadata`.
-- **T3 Cranelift lowering scope**: `cranelift_cache.rs` currently lowers `(i64, ...) -> i64` bodies directly to AArch64 and falls back to `cargo test` for richer signatures. Routing `tcx.optimized_mir(def_id)` straight into `rustc_codegen_cranelift` will generalize hot-patching to arbitrary Rust types.
-- **Call-graph precision**: `callgraph.rs` currently resolves call edges from `syn` ASTs (including macro token trees like `assert_eq!`). Upgrading to `tcx` `DefId` edges will handle trait-object and function-pointer dispatch without conservative over-selection.
+Three current implementation limits cause `carnage` to revert to `cargo` or run extra tests.
+
+- **Nightly ABI for `carnage-driver`:** `carnage-driver` links to nightly `rustc_private`, so it activates only when the workspace uses the matching nightly toolchain. On stable workspaces, `carnage daemon` reverts to isolated `rustc --emit=metadata`.
+- **T3 Cranelift lowering scope:** `cranelift_cache.rs` lowers `(i64, ...) -> i64` concrete function bodies directly to AArch64 and reverts to `cargo test` for richer signatures. Routing `tcx.optimized_mir(def_id)` directly to `rustc_codegen_cranelift` will extend hot-patching to arbitrary Rust types.
+- **Call-graph precision:** `callgraph.rs` resolves call edges from `syn` ASTs, including macro token trees such as `assert_eq!`. Upgrading to `tcx` `DefId` edges will handle trait-object and function-pointer dispatch without conservative over-selection.

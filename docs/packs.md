@@ -1,6 +1,6 @@
-# Carnage packs
+# `carnage` Packs
 
-Choose the checks in the workspace root `Cargo.toml`.
+Select active packs in the workspace root `Cargo.toml`.
 
 ```toml
 [workspace.metadata.carnage]
@@ -10,21 +10,23 @@ packs = ["fast", "safe", "live", "verify"]
 | Pack | What to review | Impact summary | Supporting claims |
 | --- | --- | --- | --- |
 | `fast` | Build costs (`.rmeta` leaks, monoliths, `pub_fanout`, linkers) and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`, `unaligned_atomic_array`, `push_from_le_bytes`, `chars_unwrap_in_loop`, `div_in_nested_loop`). | **Compile:** `5.6x–19.2x` faster warm checks (`-98.8%` RBE compiles via `.rmeta` cutoff, `5.4x` from monolith splits, `6.5x` from unused `pub` scoping). **Runtime:** `2.2x–480x` in hot loops (`1.8x–5.5x` measured on `spacetime`). | Build: [01](../claims/01-rmeta-concrete-inner/README.md). Hot path: [02](../claims/02-chunked-simd-no-panic/README.md)–[06](../claims/06-zero-alloc-hot-loop/README.md), [13](../claims/13-clock-syscall-in-hot-loop/README.md)–[15](../claims/15-early-exit-chunked-scan/README.md), [17](../claims/17-buffered-io-vs-syscall-storm/README.md)–[35](../claims/35-hoisted-div-and-reciprocal-multiply/README.md) |
-| `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). | **Soundness:** `12/12` gate hazards fail closed, `100/100` valid requests survive bad input (`0/100` with panic poisoning), and `0` core `unsafe`/I/O leaks. **Test speed:** `2,353x` faster sans-IO fault simulation. | [07](../claims/07-typed-result-vs-panic-poison/README.md), [08](../claims/08-sans-io-deterministic-sim/README.md), [09](../claims/09-refinement-niche-and-bounds/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [16](../claims/16-fail-closed-gate-soundness/README.md) |
-| `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. | **Availability & RAM:** `175x` lower peak queue depth under bursts, `8,333x` fewer metric series (`182x` faster recording), and `4.0x` less lock contention. Caught real busy-poll loops, remote RPC OOMs, and `.await` under sync locks across 5 workspaces. | [04](../claims/04-work-under-lock/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [12](../claims/12-promise-cardinality-oom/README.md) |
-| `verify` | Clocks, RNG, and unordered `HashMap`/`HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. | **Determinism & proofs:** `9,818x` faster state-model bug finding with 3-step shrinking and `2,353x` faster sans-IO replay. Caught real nondeterministic clock and `HashMap` iteration bugs across 5 workspaces. | [08](../claims/08-sans-io-deterministic-sim/README.md), [10](../claims/10-model-check-and-shrink/README.md) |
+| `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). | **Soundness:** `12/12` gate hazards fail closed, `100/100` valid requests survive bad input (`0/100` with panic poisoning), and `0` core `unsafe` or I/O leaks. **Test speed:** `2,353x` faster sans-IO fault simulation. | [07](../claims/07-typed-result-vs-panic-poison/README.md), [08](../claims/08-sans-io-deterministic-sim/README.md), [09](../claims/09-refinement-niche-and-bounds/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [16](../claims/16-fail-closed-gate-soundness/README.md) |
+| `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. | **Availability and RAM:** `175x` lower peak queue depth under bursts, `8,333x` fewer metric series (`182x` faster recording), and `4.0x` less lock contention. Caught real busy-poll loops, remote RPC OOMs, and `.await` under sync locks across 5 workspaces. | [04](../claims/04-work-under-lock/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [12](../claims/12-promise-cardinality-oom/README.md) |
+| `verify` | Clocks, RNG, and unordered `HashMap` or `HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. | **Determinism and proofs:** `9,818x` faster state-model bug finding with 3-step shrinking and `2,353x` faster sans-IO replay. Caught real nondeterministic clock and `HashMap` iteration bugs across 5 workspaces. | [08](../claims/08-sans-io-deterministic-sim/README.md), [10](../claims/10-model-check-and-shrink/README.md) |
 
-Run `carnage analyze -w .` for findings. Use `carnage analyze -w . --core-crates` to list whole core crates.
-Use `carnage ratchet -w . --check` to compare findings with the baseline.
+Run `carnage analyze -w .` to list findings.
+Run `carnage analyze -w . --core-crates` to list whole core crates.
+Run `carnage ratchet -w . --check` to compare findings against the baseline.
 
-## Impact and supporting claims
+## Impact and Supporting Claims
 
-Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README.md) (`35/35 PROVEN` on Apple M5 Ultra) and workspace measurements in [empirical-pack-study.md](empirical-pack-study.md) and [benchmarks.md](benchmarks.md).
+Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README.md) (`35/35 PROVEN` on Apple M5 Ultra).
+Workspace measurements appear in [empirical-pack-study.md](empirical-pack-study.md) and [benchmarks.md](benchmarks.md).
 
 ### `fast`
 
-- **Compilation impact:** Concrete `*_inner` extraction drives the largest build-speed gains. It delivers `5.64x` faster warm checks on `bench-ws` (`316.00 ms -> 56.03 ms`) and `19.2x` on `git-mq`, and unlocks the local AST gate (`24.9x–46x`), Cranelift JIT tests (`27.5x–128.6x`), and Bazel RBE `.rmeta` early cutoff (`521 -> 6` remote compiles on `starlift`, `-98.8%`) ([rmeta-early-cutoff.md](techniques/rmeta-early-cutoff.md)). Monolith splitting cut `tokio::util::rand` warm checks by `5.4x` (`188.1 ms -> 35.1 ms`) ([velocity-ratchet.md](techniques/velocity-ratchet.md)), and `pub_fanout` pruning cuts `98.7%` of `pub` symbols per consumer on `starlift-win32-core` ([pub-symbol-pruning.md](techniques/pub-symbol-pruning.md)).
-- **Runtime impact:** Hot-path rules close the gap to hardware memory and SIMD floors (`2.18x–480.12x` in microbenchmarks, `1.84x–5.5x` on real `spacetime` pipelines).
+- **Compilation impact:** Extracting concrete `*_inner` helpers produces the largest build-speed gains. Warm checks run `5.64x` faster on `bench-ws` (`316.00 ms -> 56.03 ms`) and `19.2x` faster on `git-mq`. Concrete function bodies also enable the local AST gate (`24.9x–46x`) and Cranelift JIT tests (`27.5x–128.6x`). In Bazel RBE, `.rmeta` early cutoff reduces remote compiles on `starlift` from `521` to `6` (`-98.8%`) ([rmeta-early-cutoff.md](techniques/rmeta-early-cutoff.md)). Monolith splitting cut `tokio::util::rand` warm checks by `5.4x` (`188.1 ms -> 35.1 ms`) ([velocity-ratchet.md](techniques/velocity-ratchet.md)). Pruning `pub_fanout` removes `98.7%` of `pub` symbols per downstream crate on `starlift-win32-core` ([pub-symbol-pruning.md](techniques/pub-symbol-pruning.md)).
+- **Runtime impact:** Hot-path rules close the gap to hardware memory and SIMD floors. Microbenchmarks measure `2.18x–480.12x` speedups, and real `spacetime` pipelines measure `1.84x–5.5x` speedups.
 - **Compilation claim:**
   - [01-rmeta-concrete-inner](../claims/01-rmeta-concrete-inner/README.md) (`5.64x` warm check on 4-crate chain)
 - **Hot-path and silicon-floor claims:**
@@ -34,7 +36,7 @@ Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README
 
 ### `safe`
 
-- **Impact:** Isolates `unsafe`, OS I/O, and native dependencies behind explicit crate and module grants. Eliminates mutex poisoning from panics, catches thread leaks (`detached_spawn` in 4 of 5 studied repos) and `.lock().unwrap()` inside `Drop`, and keeps core crates testable in microseconds without OS I/O.
+- **Impact:** The `safe` pack isolates `unsafe`, OS I/O, and native dependencies behind explicit crate and module grants. It prevents mutex poisoning from panics, detects thread leaks (`detached_spawn` in 4 of 5 studied repos), and flags `.lock().unwrap()` inside `Drop`. Core crates remain testable in microseconds without OS I/O.
 - **Claims:**
   - [07-typed-result-vs-panic-poison](../claims/07-typed-result-vs-panic-poison/README.md) (`4,087x` error path, `100/100` surviving requests vs `0/100` poisoned)
   - [08-sans-io-deterministic-sim](../claims/08-sans-io-deterministic-sim/README.md) (`2,353x` faster deterministic I/O fault simulation)
@@ -44,7 +46,7 @@ Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README
 
 ### `live`
 
-- **Impact:** Prevents production memory spikes, tail-latency stalls, and async deadlocks. Across 5 real workspaces (`2.5M+` LOC), `live` caught `52` busy-poll loops, a remote RPC blob OOM (`bytestream_fetcher.rs::fetch`), mutex-held TLS/network connects, and synchronous lock guards held across `.await` with `0` false positives ([empirical-pack-study.md](empirical-pack-study.md)).
+- **Impact:** The `live` pack prevents production memory spikes, tail-latency stalls, and async deadlocks. Across 5 real workspaces (`2.5M+` LOC), `live` caught `52` busy-poll loops and a remote RPC blob OOM (`bytestream_fetcher.rs::fetch`). It also caught mutex-held TLS/network connects and synchronous lock guards held across `.await` with `0` false positives ([empirical-pack-study.md](empirical-pack-study.md)).
 - **Claims:**
   - [04-work-under-lock](../claims/04-work-under-lock/README.md) (`4.00x` less multi-core contention)
   - [11-bounded-queue-backpressure](../claims/11-bounded-queue-backpressure/README.md) (`175x` lower peak queue depth: `11,394 -> 65` msgs)
@@ -52,14 +54,14 @@ Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README
 
 ### `verify`
 
-- **Impact:** Locks pure `core` modules to deterministic inputs and requires machine-checked witnesses (`proptest`, `stateright`, `loom`, `shuttle`, `kani`, `no_panic`, `verus`, `flux`). Across 5 workspaces, `verify` caught direct clock bypasses (`D2Supervisor` in `realm`), Cranelift IR pass `HashMap` nondeterminism (`starlift`), and unstable `HashMap` checksum hashing (`bazel.rs`) ([empirical-pack-study.md](empirical-pack-study.md)).
+- **Impact:** The `verify` pack restricts pure `core` modules to deterministic inputs and requires machine-checked witnesses (`proptest`, `stateright`, `loom`, `shuttle`, `kani`, `no_panic`, `verus`, `flux`). Across 5 workspaces, `verify` caught direct clock bypasses (`D2Supervisor` in `realm`), Cranelift IR pass `HashMap` nondeterminism (`starlift`), and unstable `HashMap` checksum hashing (`bazel.rs`) ([empirical-pack-study.md](empirical-pack-study.md)).
 - **Claims:**
   - [08-sans-io-deterministic-sim](../claims/08-sans-io-deterministic-sim/README.md) (`2,353x` faster deterministic replay with zero OS clocks or I/O)
   - [10-model-check-and-shrink](../claims/10-model-check-and-shrink/README.md) (`9,818x` faster state-model bug finding with 3-step shrinking)
 
-## Per-rule toggles
+## Per-Rule Toggles
 
-Every rule belongs to a pack and can also be toggled individually in `[workspace.metadata.carnage]` or `[package.metadata.carnage]`.
+Every rule belongs to a pack. You can enable or disable individual rules in `[workspace.metadata.carnage]` or `[package.metadata.carnage]`.
 
 ```toml
 [workspace.metadata.carnage]
@@ -68,17 +70,17 @@ enable = ["unaligned_atomic_array", "push_from_le_bytes", "live::await_under_loc
 disable = ["index_in_hot_loop", "core::long_fn"]
 ```
 
-- `enable = [...]` turns on specific rules even when their pack or `hot = true` is off.
+- `enable = [...]` activates specific rules even when their pack or `hot = true` is off.
 - `disable = [...]` suppresses specific rules inside active packs.
-- Names accept either the short rule (`"div_in_nested_loop"`) or pack-qualified (`"hot::div_in_nested_loop"`, `"core::long_fn"`, `"mq::carnage_gate"`).
+- Rule names accept the short form (`"div_in_nested_loop"`) or the pack-qualified form (`"hot::div_in_nested_loop"`, `"core::long_fn"`, `"mq::carnage_gate"`).
 - Crate-level `enable` overrides workspace-level `disable` for that crate.
 
-## Core policy (pure by default)
+## Core Policy (Pure by Default)
 
-With `safe`, Carnage treats every library crate as pure `core` by default (zero `unsafe`, zero ambient OS I/O).
+With `safe` enabled, `carnage` treats every library crate as pure `core` by default (zero `unsafe`, zero ambient OS I/O).
 Binary-only crates need `core = true` or `tcb = true` to appear in `--core-crates`.
-Module grants remove a library from that list. Carnage still checks the remaining modules.
-Grant only the capabilities a member needs in its `Cargo.toml`.
+Module grants remove a library crate from `--core-crates`, while `carnage` still checks the remaining modules.
+Grant only the capabilities a crate needs in its `Cargo.toml`.
 
 ```toml
 [package.metadata.carnage]
@@ -88,47 +90,52 @@ allow_native = ["libc", "mach2"]
 ```
 
 - `allow_io` exempts the named modules from strict I/O and determinism checks.
-- `allow_ffi` exempts the named modules from core unsafe checks. Other modules retain those checks.
+- `allow_ffi` exempts the named modules from core `unsafe` checks. Other modules retain those checks.
 - Set `allow_io` or `allow_ffi` to `true` for a crate-wide grant.
-- Explicit `core = true` rejects I/O and FFI grants. The legacy name is `tcb = true`.
-- `allow_native` suppresses only `native_dep` for the listed package names. An explicit `allowed_deps` list still applies.
+- Explicit `core = true` rejects I/O and FFI grants. The legacy key is `tcb = true`.
+- `allow_native` suppresses only `native_dep` for the listed package names. Any explicit `allowed_deps` list still applies.
 
-Carnage audits transitive dependencies for core crates and safe libraries without a crate-wide I/O or FFI grant.
-It checks packages ending in `-sys` or `-ffi`, plus `libc`, `mach2` and `winapi`.
+`carnage` audits transitive dependencies for core crates and for safe libraries without a crate-wide I/O or FFI grant.
+It flags packages ending in `-sys` or `-ffi`, plus `libc`, `mach2`, and `winapi`.
 Duplicate versions do not produce `dup_dep` findings.
 
-Carnage requests offline Cargo metadata for the host first. It retries without the platform filter if necessary.
-Both attempts respect an existing lockfile. A required dependency audit fails if Cargo cannot resolve the graph.
+`carnage` requests offline Cargo metadata for the host target first.
+It retries without the platform filter when the first request fails.
+Both attempts respect an existing lockfile.
+A required dependency audit fails when Cargo cannot resolve the graph.
 
-## Production checks
+## Production Checks
 
-Carnage excludes test and benchmark paths from production checks.
-These include `tests/`, `*_tests/`, `benches/`, `tests.rs`, `*_test.rs`, `*_tests.rs`, `bench.rs` and `*_bench.rs`.
+`carnage` excludes test and benchmark paths from production checks.
+Excluded paths include `tests/`, `*_tests/`, `benches/`, `tests.rs`, `*_test.rs`, `*_tests.rs`, `bench.rs`, and `*_bench.rs`.
 Files such as `src/test_helper.rs` remain production code.
 
-The `live` pack checks production loops for sleeps and flags work while a lock guard remains active.
-It accepts capacity bounds such as `items.len()` and `n.min(MAX)`.
-It flags metric labels such as `user_id` and dynamically formatted label values.
+The `live` pack flags sleeps in production loops and flags work executed while a lock guard stays active.
+It accepts bounded capacities such as `items.len()` and `n.min(MAX)`.
+It flags high-cardinality metric labels such as `user_id` and dynamically formatted label values.
 
 The `perf` rule skips loop formatting inside returns, `Err`, and error callbacks.
-It still checks the receiver of `map_err`, `with_context` and `ok_or_else`.
+It still checks the receiver of `map_err`, `with_context`, and `ok_or_else`.
 
-For `.mq.toml` merge-queue configs, Carnage checks for `carnage ratchet --check` (`mq::carnage_ratchet`) and `carnage check`/`test` (`mq::carnage_gate`).
-Release-only final gates (`cargo build --release` / `cargo test --release` paired with `carnage ratchet --check`, with no dev `cargo check`/`test`) satisfy `mq::carnage_gate` automatically.
+In `.mq.toml` merge-queue files, `carnage` checks for `carnage ratchet --check` (`mq::carnage_ratchet`) and `carnage check` or `carnage test` (`mq::carnage_gate`).
+Release-only final gates satisfy `mq::carnage_gate` when they run `cargo build --release` or `cargo test --release` alongside `carnage ratchet --check`. They must omit dev `cargo check` and `cargo test`.
 
 ## Verification
 
-The `verify` pack flags clock, random number, and unordered `HashMap`/`HashSet` iteration calls outside I/O modules.
+The `verify` pack flags clock calls, RNG calls, and unordered `HashMap` or `HashSet` iteration outside I/O modules.
 It permits `HashMap` and `HashSet` lookups, commutative reductions (`.count`, `.any`, `.all`, `.sum`), `BTree*` collects, and sorted `Vec` collects.
-It flags ignored proofs, including `#[kani::proof]`. Ordinary ignored tests alone do not trigger this rule.
+It flags ignored proofs, including `#[kani::proof]`. Ordinary ignored tests do not trigger this rule.
 
-Start with pure Rust tests. Use `proptest` for input properties, `stateright` for state models, `shuttle` or `loom` for concurrent schedules, or `#[no_panic]`, `verus!`, and `#[flux::sig]` for static proofs.
-One recognized test or proof can cover the workspace, including from a dedicated integration test crate.
-Carnage scans the source. Run the tests with `cargo test --workspace`.
+Start with pure Rust tests.
+Use `proptest` for input properties, `stateright` for state models, and `shuttle` or `loom` for concurrent schedules.
+Use `#[no_panic]`, `verus!`, or `#[flux::sig]` for static proofs.
+One recognized test or proof can cover the workspace, even from a dedicated integration test crate.
+`carnage` scans only the source code. Run the tests with `cargo test --workspace`.
 
-Formal artifacts are optional. Carnage checks `formal/tla/`, `formal/verify.sh` and Lean files under `formal/`.
-If `formal/` is absent, Carnage checks both `tla/` and `spec/` when present.
-Pair each `.tla` file with a matching `.cfg`. Reference each model in that directory’s `verify.sh`.
+Formal artifacts are optional.
+`carnage` checks `formal/tla/`, `formal/verify.sh`, and Lean files under `formal/`.
+If `formal/` does not exist, `carnage` checks `tla/` and `spec/` when present.
+Pair each `.tla` file with a matching `.cfg` file. Reference each model in that directory's `verify.sh`.
 
-The legacy key `tiers` still works. `proven` enables `verify`.
-Only the legacy `promises` pack adds workspace promise checks to `live`.
+The legacy `tiers` key still works. The `proven` tier enables the `verify` pack.
+Only the legacy `promises` tier adds workspace promise checks to the `live` pack.
