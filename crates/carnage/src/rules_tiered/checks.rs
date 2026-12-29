@@ -390,12 +390,18 @@ pub(super) fn guard_initializer(expr: &Expr) -> Option<bool> {
         Expr::Try(t) => guard_initializer(&t.expr),
         Expr::Await(a) => guard_initializer(&a.base).map(|_| true),
         Expr::MethodCall(m) if m.method == "lock" || m.method == "read" || m.method == "write" => {
-            if let Expr::Call(call) = m.receiver.as_ref()
-                && let Expr::Path(func) = call.func.as_ref()
-                && func.path.segments.last().is_some_and(|seg| {
-                    matches!(seg.ident.to_string().as_str(), "stdin" | "stdout" | "stderr")
-                })
-            {
+            let is_stdio = match m.receiver.as_ref() {
+                Expr::Call(call) => {
+                    matches!(call.func.as_ref(), Expr::Path(func) if func.path.segments.last().is_some_and(|seg| {
+                        matches!(seg.ident.to_string().as_str(), "stdin" | "stdout" | "stderr")
+                    }))
+                }
+                Expr::Path(p) => p.path.get_ident().is_some_and(|id| {
+                    matches!(id.to_string().as_str(), "stdin" | "stdout" | "stderr")
+                }),
+                _ => false,
+            };
+            if is_stdio {
                 return None;
             }
             m.args.is_empty().then_some(false)

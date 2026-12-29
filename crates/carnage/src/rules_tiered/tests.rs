@@ -845,6 +845,10 @@ fn live_work_requires_a_guard_and_expensive_work() {
             let mut o = std::io::stdout().lock(); let _ = o.write_all(b"hi");
             let mut e = std::io::stderr().lock(); let _ = e.write_all(b"err");
         }
+        fn input_param(stdout: &std::io::Stdout, stderr: &std::io::Stderr) {
+            let mut o = stdout.lock(); let _ = o.write_all(b"hi");
+            let mut e = stderr.lock(); let _ = e.write_all(b"err");
+        }
         fn cheap() { let mut g = m.lock()?; g.insert(x.clone()); return Err(format!("bad")); }
         fn read() { let g = m.read()?; for x in xs {} }
         fn write() { let g = m.write()?; while ready {} }
