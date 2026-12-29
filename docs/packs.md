@@ -9,10 +9,10 @@ packs = ["fast", "safe", "live", "verify"]
 
 | Pack | What to review |
 | --- | --- |
-| `fast` | Build costs and hot functions. Keep generic and async wrappers thin. |
-| `safe` | Unsafe code, direct I/O, dependencies and build scripts. |
-| `live` | Unbounded channels, unchecked capacity, sleeps in loops, work under locks and high-cardinality metric labels. |
-| `verify` | Clocks and random numbers in pure code, missing property or model tests, and ignored proofs. |
+| `fast` | Build costs and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`). |
+| `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). |
+| `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. |
+| `verify` | Clocks, RNG, and unordered `HashMap`/`HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. |
 
 Run `carnage analyze -w .` for findings. Use `carnage analyze -w . --core-crates` to list whole core crates.
 Use `carnage ratchet -w . --check` to compare findings with the baseline.
@@ -59,12 +59,12 @@ It still checks the receiver of `map_err`, `with_context` and `ok_or_else`.
 
 ## Verification
 
-The `verify` pack flags clock and random number calls outside I/O modules.
-It permits `HashMap` and `HashSet` construction.
+The `verify` pack flags clock, random number, and unordered `HashMap`/`HashSet` iteration calls outside I/O modules.
+It permits `HashMap` and `HashSet` lookups, commutative reductions (`.count`, `.any`, `.all`, `.sum`), `BTree*` collects, and sorted `Vec` collects.
 It flags ignored proofs, including `#[kani::proof]`. Ordinary ignored tests alone do not trigger this rule.
 
-Start with pure Rust tests. Use `proptest` for input properties, `stateright` for state models and `shuttle` for concurrent schedules.
-One recognized test can cover the workspace, including from a dedicated integration test crate.
+Start with pure Rust tests. Use `proptest` for input properties, `stateright` for state models, `shuttle` or `loom` for concurrent schedules, or `#[no_panic]`, `verus!`, and `#[flux::sig]` for static proofs.
+One recognized test or proof can cover the workspace, including from a dedicated integration test crate.
 Carnage scans the source. Run the tests with `cargo test --workspace`.
 
 Formal artifacts are optional. Carnage checks `formal/tla/`, `formal/verify.sh` and Lean files under `formal/`.

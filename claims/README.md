@@ -20,27 +20,30 @@ cargo run --release --bin claims_bench -- --filter 03-apple-silicon-128b-padding
 ## Latest Measured Baseline
 
 <!-- BENCH_TABLE_START -->
-Host: **Apple M5 Ultra** (`macos/aarch64`, 30 cores, `128B` cache line, 1-core read `77.33 GiB/s`, all-core read `369.9 GB/s`, 1-core copy `130.83 GiB/s`, clock `14.50 ns`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, commit `2cbea9d`).
+Host: **Apple M5 Ultra** (`macos/aarch64`, 30 cores, `128B` cache line, 1-core read `43.58 GiB/s`, all-core read `485.6 GB/s`, 1-core copy `118.85 GiB/s`, clock `18.30 ns`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, commit `84c5ea8`).
 
 | Claim | Tier | Status | Before | After | Delta | Trend | Evidence |
 |---|---|---|---:|---:|---:|---|---|
-| [01-rmeta-concrete-inner](01-rmeta-concrete-inner/README.md) | `fast` | **PROVEN** | 268.23 ms | 53.20 ms | **5.04x** | `+18%` | gate: generic=Fallback, concrete=BodyOnly; 4-crate chain p50 268.23ms -> 53.20ms |
-| [02-chunked-simd-no-panic](02-chunked-simd-no-panic/README.md) | `fast` | **PROVEN** | 29.82 ms | 2.25 ms | **13.24x** | `+9%` | nm panic syms: 1->0; DP 27.8 GiB/s (21% floor); JSON scan 5.48ms->1.48ms (3.69x) |
-| [03-apple-silicon-128b-padding](03-apple-silicon-128b-padding/README.md) | `fast` | **PROVEN** | 64.93 ns/op | 1.82 ns/op | **35.65x** | `+48%` | 8t: 8B=64.93ns, x86-64B=4.84ns, 128B=1.82ns (64B/128B=2.66x on 128B L2) |
-| [04-work-under-lock](04-work-under-lock/README.md) | `fast` | **PROVEN** | 55.33 ms | 10.60 ms | **5.22x** | `-33%` | 4 threads x 4000 items; exact map parity verified |
-| [05-soa-vs-boxed-pointer-chase](05-soa-vs-boxed-pointer-chase/README.md) | `fast` | **PROVEN** | 3.09 ms | 0.09 ms | **34.42x** | `+21%` | 500000 rows; SoA=41.5 GiB/s (54% of 77.3 GiB/s read floor) |
-| [06-zero-alloc-hot-loop](06-zero-alloc-hot-loop/README.md) | `fast` | **PROVEN** | 11.58 ms | 5.57 ms | **2.08x** | `-13%` | before allocated 200000 Strings (~6.7 MiB churn); after 0 reallocs (cap=64B) |
-| [07-typed-result-vs-panic-poison](07-typed-result-vs-panic-poison/README.md) | `safe` | **PROVEN** | 27.21 us/err | 0.01 us/err | **3818.55x** | `+9%` | valid requests surviving 1 bad key: panic=0/100 (poisoned), typed=100/100 |
-| [08-sans-io-deterministic-sim](08-sans-io-deterministic-sim/README.md) | `safe` | **PROVEN** | 271.88 us/op | 0.22 us/op | **1252.42x** | `-24%` | 300 atomic-write + rollback iterations; deterministic EIO verified |
-| [09-refinement-niche-and-bounds](09-refinement-niche-and-bounds/README.md) | `safe` | **PROVEN** | 2.00 bytes | 1.00 bytes | **2.00x** | `=` | 255+1 wrap caught=true; 4M scan 1.13ms -> 0.23ms (4.92x) |
-| [10-model-check-and-shrink](10-model-check-and-shrink/README.md) | `proven` | **PROVEN** | 13603.21 us | 1.40 us | **9740.93x** | `-31%` | interlock proved=true; buggy airlock=4 steps; vault shrunk=3 steps |
-| [11-bounded-queue-backpressure](11-bounded-queue-backpressure/README.md) | `safe` | **PROVEN** | 2464.00 msgs | 65.00 msgs | **37.91x** | `+83%` | 20000 burst msgs: unbounded peaked at 2464 vs bounded <= 65 |
-| [12-promise-cardinality-oom](12-promise-cardinality-oom/README.md) | `promises` | **PROVEN** | 50000.00 series | 6.00 series | **8333.33x** | `=` | 50000 events: 50000 -> 6 series; record time 3.98ms -> 0.021ms (189x) |
-| [13-clock-syscall-in-hot-loop](13-clock-syscall-in-hot-loop/README.md) | `fast` | **PROVEN** | 18.25 ns/poll | 0.35 ns/poll | **52.60x** | `+24%` | 500000 empty polls; host Instant::now floor=14.50ns/call |
-| [14-all-core-bandwidth-floor](14-all-core-bandwidth-floor/README.md) | `fast` | **PROVEN** | 49.46 GB/s | 421.99 GB/s | **8.53x** | `+19%` | 1-core=49.5 GB/s vs 30-core first-touch=422.0 GB/s (GPU/Metal reaches >1000 GB/s) |
-| [15-early-exit-chunked-scan](15-early-exit-chunked-scan/README.md) | `fast` | **PROVEN** | 6.73 ms | 1.62 ms | **4.17x** | `new` | 16MiB zero-unsafe: byte 3.89ms->1.20ms (3.24x); JSON delim 6.73ms->1.62ms (4.17x) |
-| [16-fail-closed-gate-soundness](16-fail-closed-gate-soundness/README.md) | `safe` | **PROVEN** | 12.00 cases | 0.00 cases | **21.52x** | `new` | 12/12 soundness hazards failed closed (failed=[]); concrete isolated=true; gate=21.5us/check |
-| [17-buffered-io-vs-syscall-storm](17-buffered-io-vs-syscall-storm/README.md) | `fast` | **PROVEN** | 34.11 ms | 0.54 ms | **63.13x** | `new` | 20000 x 24B records (~468 KiB); byte-identical output verified |
+| [01-rmeta-concrete-inner](01-rmeta-concrete-inner/README.md) | `fast` | **PROVEN** | 436.97 ms | 69.81 ms | **6.26x** | `+24%` | gate: generic=Fallback, concrete=BodyOnly; 4-crate chain p50 436.97ms -> 69.81ms |
+| [02-chunked-simd-no-panic](02-chunked-simd-no-panic/README.md) | `fast` | **PROVEN** | 24.97 ms | 2.08 ms | **12.03x** | `-9%` | nm panic syms: 1->0; DP 30.1 GiB/s (25% floor); JSON scan 7.05ms->1.84ms (3.84x) |
+| [03-apple-silicon-128b-padding](03-apple-silicon-128b-padding/README.md) | `fast` | **PROVEN** | 73.94 ns/op | 1.75 ns/op | **42.28x** | `+19%` | 8t: 8B=73.94ns, x86-64B=8.23ns, 128B=1.75ns (64B/128B=4.71x on 128B L2) |
+| [04-work-under-lock](04-work-under-lock/README.md) | `fast` | **PROVEN** | 42.13 ms | 18.60 ms | **2.26x** | `-57%` | 4 threads x 4000 items; exact map parity verified |
+| [05-soa-vs-boxed-pointer-chase](05-soa-vs-boxed-pointer-chase/README.md) | `fast` | **PROVEN** | 3.39 ms | 0.13 ms | **26.51x** | `-23%` | 500000 rows; SoA=29.1 GiB/s (67% of 43.6 GiB/s read floor) |
+| [06-zero-alloc-hot-loop](06-zero-alloc-hot-loop/README.md) | `fast` | **PROVEN** | 16.14 ms | 7.81 ms | **2.07x** | `=` | before allocated 200000 Strings (~6.7 MiB churn); after 0 reallocs (cap=64B) |
+| [07-typed-result-vs-panic-poison](07-typed-result-vs-panic-poison/README.md) | `safe` | **PROVEN** | 24.88 us/err | 0.01 us/err | **3695.19x** | `=` | valid requests surviving 1 bad key: panic=0/100 (poisoned), typed=100/100 |
+| [08-sans-io-deterministic-sim](08-sans-io-deterministic-sim/README.md) | `safe` | **PROVEN** | 304.56 us/op | 0.22 us/op | **1412.00x** | `+13%` | 300 atomic-write + rollback iterations; deterministic EIO verified |
+| [09-refinement-niche-and-bounds](09-refinement-niche-and-bounds/README.md) | `safe` | **PROVEN** | 2.00 bytes | 1.00 bytes | **2.00x** | `=` | 255+1 wrap caught=true; 4M scan 1.16ms -> 0.24ms (4.81x) |
+| [10-model-check-and-shrink](10-model-check-and-shrink/README.md) | `proven` | **PROVEN** | 10102.79 us | 1.45 us | **6948.47x** | `-29%` | interlock proved=true; buggy airlock=4 steps; vault shrunk=3 steps |
+| [11-bounded-queue-backpressure](11-bounded-queue-backpressure/README.md) | `safe` | **PROVEN** | 1956.00 msgs | 65.00 msgs | **30.09x** | `-21%` | 20000 burst msgs: unbounded peaked at 1956 vs bounded <= 65 |
+| [12-promise-cardinality-oom](12-promise-cardinality-oom/README.md) | `promises` | **PROVEN** | 50000.00 series | 6.00 series | **8333.33x** | `=` | 50000 events: 50000 -> 6 series; record time 8.04ms -> 0.021ms (377x) |
+| [13-clock-syscall-in-hot-loop](13-clock-syscall-in-hot-loop/README.md) | `fast` | **PROVEN** | 16.07 ns/poll | 0.37 ns/poll | **42.96x** | `-18%` | 500000 empty polls; host Instant::now floor=18.30ns/call |
+| [14-all-core-bandwidth-floor](14-all-core-bandwidth-floor/README.md) | `fast` | **PROVEN** | 37.78 GB/s | 727.58 GB/s | **19.26x** | `+126%` | 1-core=37.8 GB/s vs 30-core first-touch=727.6 GB/s (GPU/Metal reaches >1000 GB/s) |
+| [15-early-exit-chunked-scan](15-early-exit-chunked-scan/README.md) | `fast` | **PROVEN** | 7.72 ms | 2.31 ms | **3.34x** | `-20%` | 16MiB zero-unsafe: byte 4.00ms->1.35ms (2.97x); JSON delim 7.72ms->2.31ms (3.34x) |
+| [16-fail-closed-gate-soundness](16-fail-closed-gate-soundness/README.md) | `safe` | **PROVEN** | 12.00 cases | 0.00 cases | **15.67x** | `-27%` | 12/12 soundness hazards failed closed (failed=[]); concrete isolated=true; gate=15.7us/check |
+| [17-buffered-io-vs-syscall-storm](17-buffered-io-vs-syscall-storm/README.md) | `fast` | **PROVEN** | 88.78 ms | 0.33 ms | **265.30x** | `+320%` | 20000 x 24B records (~468 KiB); byte-identical output verified |
+| [18-flat-vec-vs-jagged-vec-of-vec](18-flat-vec-vs-jagged-vec-of-vec/README.md) | `fast` | **PROVEN** | 21.70 ms | 2.54 ms | **8.54x** | `new` | 150000 rows build+4 scans+drop: 150k heap blocks vs 2 contiguous allocs; exact sum=5405706225000 |
+| [19-coarse-chunks-vs-arc-clone-churn](19-coarse-chunks-vs-arc-clone-churn/README.md) | `fast` | **PROVEN** | 71.07 ms | 0.44 ms | **162.77x** | `new` | 4t x 2000000 items: 2M atomic refcount bounces vs 4; exact sum parity |
+| [20-compact-enum-and-zero-copy-view](20-compact-enum-and-zero-copy-view/README.md) | `fast` | **PROVEN** | 41.25 ms | 1.87 ms | **22.05x** | `new` | enum size 264B -> 16B (16.5x smaller); 400k events x 10 scans |
 <!-- BENCH_TABLE_END -->
 
 ## Empirical Revisions Already Captured

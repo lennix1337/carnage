@@ -885,3 +885,94 @@ fn strict_ignores_local_locks_and_test_macros() {
         .is_empty()
     );
 }
+
+#[test]
+fn hot_layout_vendor_simd_and_arc_clone_rules() {
+    let file = syn::parse_file(
+        r#"
+        struct Jagged { rows: Vec<Vec<u32>> }
+        enum Bloated { Small(u64), Big([u8; 256]) }
+        enum Compact { Small(u64), Big(Box<[u8; 256]>) }
+        fn hot_loop(p: &Arc<u32>, xs: &[u32]) {
+            for _ in xs {
+                let _c = Arc::clone(p);
+            }
+            for _ in 0..4 {
+                let c = Arc::clone(p);
+                std::thread::spawn(move || { let _ = c; });
+            }
+        }
+        fn simd_intrinsics() {
+            let _ = core::arch::x86_64::_mm256_setzero_si256;
+            let _ = core::arch::asm;
+        }
+        fn fn_jagged() -> Vec<Vec<u8>> { Vec::new() }
+    "#,
+    )
+    .unwrap();
+    let findings = audit_hot_file("k", "lib.rs", &file);
+    let pairs: BTreeSet<(&str, &str)> = findings
+        .iter()
+        .map(|f| (f.item.as_str(), f.rule.as_str()))
+        .collect();
+    assert!(pairs.contains(&("Jagged", "jagged_vec")));
+    assert!(!pairs.contains(&("<module>", "jagged_vec")));
+    assert!(pairs.contains(&("fn_jagged", "jagged_vec")));
+    assert!(pairs.contains(&("Bloated", "large_enum_variant")));
+    assert!(!pairs.contains(&("Compact", "large_enum_variant")));
+    assert!(pairs.contains(&("hot_loop", "arc_clone_in_loop")));
+    assert!(pairs.contains(&("simd_intrinsics", "vendor_simd")));
+
+    // Spawn-only loop must NOT emit arc_clone_in_loop.
+    let spawn_only = syn::parse_file(
+        "fn accept(p: &Arc<u32>) { for _ in 0..4 { let c = Arc::clone(p); std::thread::spawn(move || { let _ = c; }); } }",
+    )
+    .unwrap();
+    assert!(
+        audit_hot_file("k", "lib.rs", &spawn_only)
+            .iter()
+            .all(|f| f.rule != "arc_clone_in_loop")
+    );
+
+    // core::arch::asm (non-SIMD) must NOT emit vendor_simd.
+    let asm_only = syn::parse_file("fn fence() { let _ = core::arch::asm; }").unwrap();
+    assert!(
+        audit_hot_file("k", "lib.rs", &asm_only)
+            .iter()
+            .all(|f| f.rule != "vendor_simd")
+    );
+}
+
+#[test]
+fn core_long_fn_enforces_tigerstyle_cap_only_in_pure_core() {
+    let body = "let x = 1;\n".repeat(125);
+    let src = format!("fn giant() {{\n{body}}}\nfn short() {{ let x = 1; }}\n");
+    let pure_core = TieredOptions {
+        safe: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        pack_keys(&src, pure_core),
+        BTreeSet::from(["core lib.rs::giant::long_fn".into()])
+    );
+    assert!(
+        pack_keys(
+            &src,
+            TieredOptions {
+                allow_io: true,
+                ..pure_core
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        pack_keys(
+            &src,
+            TieredOptions {
+                binary: true,
+                ..pure_core
+            }
+        )
+        .is_empty()
+    );
+}

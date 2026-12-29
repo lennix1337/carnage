@@ -67,3 +67,23 @@ Three rules had real hits alongside noisy false positives in Iteration 2. Iterat
 3. **`live::await_under_lock` + `work_under_lock` cleanup:** Removed `.to_string()` and `stdout`/`stderr` stdio locks from `work_under_lock`, and added synchronous-guard `.await` detection (`await_under_lock`).
    - Immediately caught `bazel.fskit.app` `src/ros/bytestream_fetcher.rs::get_or_connect::await_under_lock` with `0` false positives across all 5 workspaces.
 4. **Dogfooding all 4 packs on `carnage` itself:** Enabled `packs = ["fast", "safe", "live", "verify"]` in the root `Cargo.toml` with module-scoped `allow_io`/`allow_ffi`/`allow_native`, locking all 21 pure `core` modules (`10` in `carnage`, `11` in `blood-examples`) at `0` `sans_io_strict`, `0` `tcb`, and `0` `verify` violations, and fixing `daemon.rs::start_hot_runner_build` (`sync_channel(1)` + tracked `JoinHandle`).
+
+---
+
+## Iteration 4: VectorWare Speed Layout + TigerStyle `core` Rules (Claims 18–20)
+
+Proved three new hardware claims on Apple M5 Ultra (`claims_bench` 20/20 `PROVEN`), added AST rules to existing packs, and calibrated them across all 5 workspaces:
+
+- **Claims 18–20 (Apple M5 Ultra):**
+  - Claim 18 (flat `Vec<u32>` + offsets vs jagged `Vec<Vec<u32>>`): **`8.54x`** faster (`21.70 ms -> 2.54 ms`).
+  - Claim 19 (1 `Arc` per coarse chunk vs `Arc::clone` per item): **`162.77x`** faster (`71.07 ms -> 0.44 ms`).
+  - Claim 20 (boxed rare enum variant `16B` vs unboxed `264B`): **`22.05x`** faster (`41.25 ms -> 1.87 ms`, `16.5x` smaller).
+- **Calibrated and kept (85–100% precision):**
+  - `hot::large_enum_variant`: `8` real enums across 2.33M LOC `starlift` (`MicroOp`, `SimdOp`, `MemoryEffect`), `5` protocol enums in `realm`, `0` in `bazel.rs`/`fskit`/`carnage`.
+  - `hot::vendor_simd`: Restricted from `core::arch::*` (`29` hits on `starlift`, mostly `asm!` and CPUID) to ISA intrinsic modules `arch::{x86,x86_64,aarch64,arm,wasm32,riscv64}` -> **`1`** exact hit (`crc32_ieee_slice4_hw`, `-96.6%`).
+  - `hot::jagged_vec`: Fixed `<module>` double-count (`starlift` `135 -> 99`, `bazel.rs` `13 -> 9`, `fskit` `4 -> 3`, `carnage` `1`).
+  - `hot::arc_clone_in_loop`: Excluded `spawn`-moving loops (`carnage` `1 -> 0`, `fskit` `3 -> 1`, `realm` `6 -> 3`, `starlift` `19 -> 16`).
+  - `core::long_fn` (> 120 lines in pure `core`): `3` in `carnage`, `4` in `fskit`, `28` in `bazel.rs`, `30` in `realm`.
+  - `verify` static witnesses: Added `#[no_panic]`, `verus!`/`vstd`, and `#[flux::sig]`/`flux_rs`.
+- **Cut (below 85% precision):**
+  - Deleted `core::bool_state_bag`: Fired on orthogonal GPU descriptors and DTOs (`205` in `starlift`, `13` in `bazel.rs`, ~75% false positives).

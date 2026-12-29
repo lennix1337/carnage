@@ -3,10 +3,10 @@
 
 mod checks;
 use checks::{
-    block_exits, bounded_capacity, expr_initializes_hash_collection, expr_is_untrusted_capacity,
-    first_macro_expr, guard_initializer, is_hash_collection_type, is_order_independent_consumer,
-    is_small_int_type, is_wire_ident, is_wire_int_type, sorted_locals_in_block,
-    upper_bounded_ident,
+    block_contains_spawn, block_exits, bounded_capacity, expr_initializes_hash_collection,
+    expr_is_untrusted_capacity, first_macro_expr, guard_initializer, has_large_enum_variant,
+    is_hash_collection_type, is_order_independent_consumer, is_small_int_type, is_wire_ident,
+    is_wire_int_type, sorted_locals_in_block, upper_bounded_ident,
 };
 
 use std::collections::BTreeSet;
@@ -330,19 +330,21 @@ fn type_contains_sync_primitive(ty: &Type) -> bool {
     s.contains("Atomic") || s.contains("Mutex") || s.contains("RwLock")
 }
 
-fn type_is_boxed_collection(ty: &Type) -> Option<&'static str> {
+fn type_is_boxed_collection(ty: &Type) -> Option<(&'static str, &'static str)> {
     let compact: String = ty
         .to_token_stream()
         .to_string()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    if compact.contains("Vec<Box<") {
-        Some("Vec<Box<T>>")
+    if compact.contains("Vec<Vec<") {
+        Some(("jagged_vec", "Vec<Vec<T>>"))
+    } else if compact.contains("Vec<Box<") {
+        Some(("boxed_collection", "Vec<Box<T>>"))
     } else if compact.contains("Vec<Arc<") {
-        Some("Vec<Arc<T>>")
+        Some(("boxed_collection", "Vec<Arc<T>>"))
     } else if compact.contains("LinkedList<") {
-        Some("LinkedList<T>")
+        Some(("boxed_collection", "LinkedList<T>"))
     } else {
         None
     }
@@ -396,6 +398,7 @@ struct TieredVisitor<'a> {
     rel_file: &'a str,
     current_fn: Option<String>,
     loop_depth: usize,
+    spawn_loop_depth: usize,
     cold: bool,
     returning: bool,
     guards: Vec<Option<(syn::Ident, bool)>>,
@@ -448,6 +451,10 @@ impl<'a> TieredVisitor<'a> {
 
     fn verify(&self) -> bool {
         self.options.verify && !self.in_test_scope
+    }
+
+    fn pure_core(&self) -> bool {
+        self.safe() && !self.options.allow_io && !self.options.binary
     }
 
     fn report(&mut self, pack: &str, rule: &str) {
@@ -537,6 +544,17 @@ impl<'a> TieredVisitor<'a> {
         let prev_fn = self.current_fn.replace(sig.ident.to_string());
         self.in_test_scope |= is_test_attr(attrs);
         self.check_allow_attrs(attrs);
+        if self.pure_core() {
+            let lines = block
+                .span()
+                .end()
+                .line
+                .saturating_sub(block.span().start().line)
+                + 1;
+            if lines > 120 {
+                self.report("core", "long_fn");
+            }
+        }
         let outer_guards = std::mem::take(&mut self.guards);
         let outer_tainted = std::mem::take(&mut self.tainted_caps);
         let outer_bounded = std::mem::take(&mut self.bounded_vars);
@@ -547,6 +565,7 @@ impl<'a> TieredVisitor<'a> {
         let cold = std::mem::take(&mut self.cold);
         let returning = std::mem::take(&mut self.returning);
         let depth = std::mem::take(&mut self.loop_depth);
+        let spawn_depth = std::mem::take(&mut self.spawn_loop_depth);
         let outer = std::mem::take(&mut self.buffers);
         syn::visit::visit_signature(self, sig);
         for arg in &sig.inputs {
@@ -570,6 +589,7 @@ impl<'a> TieredVisitor<'a> {
         self.visit_block(block);
         self.buffers = outer;
         self.loop_depth = depth;
+        self.spawn_loop_depth = spawn_depth;
         self.guards = outer_guards;
         self.tainted_caps = outer_tainted;
         self.bounded_vars = outer_bounded;
@@ -693,6 +713,16 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
         if !is_test_attr(&node.attrs) {
             self.check_allow_attrs(&node.attrs);
+            if self.hot() && has_large_enum_variant(node) {
+                let name = node.ident.to_string();
+                self.push(
+                    node.span().start().line,
+                    &name,
+                    "large_enum_variant",
+                    2,
+                    "Box the large rare enum variant (`Variant(Box<Large>)`) so hot variants stay compact in cache",
+                );
+            }
             syn::visit::visit_item_enum(self, node);
         }
     }
@@ -721,13 +751,13 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
             );
         }
         for f in &node.fields {
-            if let Some(kind) = type_is_boxed_collection(&f.ty) {
+            if let Some((rule, kind)) = type_is_boxed_collection(&f.ty) {
                 self.push(
                     f.span().start().line,
                     &name,
-                    "boxed_collection",
+                    rule,
                     2,
-                    &format!("Replace `{kind}` with contiguous `Vec<T>` or SoA columns to avoid pointer chasing"),
+                    &format!("Replace `{kind}` with flat contiguous `Vec<T>` (+ offsets) or SoA columns to avoid pointer chasing"),
                 );
             }
         }
@@ -735,18 +765,18 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_type_path(&mut self, node: &'ast TypePath) {
-        if !self.hot() {
+        if !self.hot() || self.current_fn.is_none() {
             return syn::visit::visit_type_path(self, node);
         }
         let ty = Type::Path(node.clone());
-        if let Some(kind) = type_is_boxed_collection(&ty) {
+        if let Some((rule, kind)) = type_is_boxed_collection(&ty) {
             let item = self.fn_label();
             self.push(
                 node.span().start().line,
                 &item,
-                "boxed_collection",
+                rule,
                 2,
-                &format!("Replace `{kind}` with contiguous `Vec<T>` or SoA columns"),
+                &format!("Replace `{kind}` with flat contiguous `Vec<T>` (+ offsets) or SoA columns"),
             );
         }
         syn::visit::visit_type_path(self, node);
@@ -832,22 +862,43 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         {
             self.report("verify", "nondet_hash_iter");
         }
+        let spawns = self.hot() && block_contains_spawn(&node.body);
         self.loop_depth += 1;
+        if spawns {
+            self.spawn_loop_depth += 1;
+        }
         syn::visit::visit_expr_for_loop(self, node);
+        if spawns {
+            self.spawn_loop_depth -= 1;
+        }
         self.loop_depth -= 1;
     }
 
     fn visit_expr_while(&mut self, node: &'ast ExprWhile) {
         self.work(node.span().start().line);
+        let spawns = self.hot() && block_contains_spawn(&node.body);
         self.loop_depth += 1;
+        if spawns {
+            self.spawn_loop_depth += 1;
+        }
         syn::visit::visit_expr_while(self, node);
+        if spawns {
+            self.spawn_loop_depth -= 1;
+        }
         self.loop_depth -= 1;
     }
 
     fn visit_expr_loop(&mut self, node: &'ast ExprLoop) {
         self.work(node.span().start().line);
+        let spawns = self.hot() && block_contains_spawn(&node.body);
         self.loop_depth += 1;
+        if spawns {
+            self.spawn_loop_depth += 1;
+        }
         syn::visit::visit_expr_loop(self, node);
+        if spawns {
+            self.spawn_loop_depth -= 1;
+        }
         self.loop_depth -= 1;
     }
 
@@ -962,6 +1013,21 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                     "clock_in_loop",
                     1,
                     "Stride clock reads (`(i & 63) == 0`) instead of calling `Instant::now()` on every iteration",
+                );
+            } else if !self.cold
+                && !self.returning
+                && self.spawn_loop_depth == 0
+                && (tail == "Arc::clone"
+                    || tail.ends_with("::Arc::clone")
+                    || tail == "Rc::clone"
+                    || tail.ends_with("::Rc::clone"))
+            {
+                self.push(
+                    node.span().start().line,
+                    &item,
+                    "arc_clone_in_loop",
+                    5,
+                    "Hoist `Arc::clone` outside the hot loop or borrow `&T` across coarse work chunks",
                 );
             } else if !self.cold
                 && !self.returning
@@ -1099,6 +1165,26 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
+        if self.hot() && path.segments.len() >= 3 {
+            let mut segs = path.segments.iter();
+            if let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next())
+                && (a.ident == "core" || a.ident == "std")
+                && b.ident == "arch"
+                && matches!(
+                    c.ident.to_string().as_str(),
+                    "x86" | "x86_64" | "aarch64" | "arm" | "wasm32" | "riscv64"
+                )
+            {
+                let item = self.fn_label();
+                self.push(
+                    path.span().start().line,
+                    &item,
+                    "vendor_simd",
+                    3,
+                    "Prefer portable `core::simd` or `.as_chunks::<16>()` over ISA-specific `core::arch` intrinsics so code scales across CPUs and GPU warps",
+                );
+            }
+        }
         if self.safe() {
             let first = path.segments.first().map(|s| &s.ident);
             if first.is_some_and(|id| id == "tokio" || id == "rand" || id == "std") {
@@ -1269,6 +1355,7 @@ pub fn audit_tiered_file(
         in_test_scope: options.test,
         current_fn: None,
         loop_depth: 0,
+        spawn_loop_depth: 0,
         cold: false,
         returning: false,
         guards: Vec::new(),

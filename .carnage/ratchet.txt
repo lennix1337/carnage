@@ -5,6 +5,9 @@ build_config bazel::pipelined_compilation
 build_config cargo::cranelift
 build_config cargo::dynamic_linking
 build_config cargo::fast_linker
+core crates/carnage/src/cli.rs::parse_cli_args::long_fn
+core crates/carnage/src/cranelift_cache.rs::lower_expr::long_fn
+core crates/carnage/src/gate.rs::hash_items::long_fn
 dep allocator-api2
 dep anstyle
 dep anyhow

@@ -239,6 +239,7 @@ fn git_sha(repo_root: &Path) -> String {
 
 
 mod cases_fast;
+mod cases_layout;
 mod cases_trust;
 
 // ---------------------------------------------------------------------------
@@ -368,7 +369,7 @@ fn main() -> ExitCode {
     }
 
     let floor = probe_host_floor();
-    let specs: [(&str, ClaimFn); 17] = [
+    let specs: [(&str, ClaimFn); 20] = [
         ("01-rmeta-concrete-inner", |_| cases_fast::run_claim_01()),
         ("02-chunked-simd-no-panic", cases_fast::run_claim_02),
         ("03-apple-silicon-128b-padding", cases_fast::run_claim_03),
@@ -386,6 +387,9 @@ fn main() -> ExitCode {
         ("15-early-exit-chunked-scan", |_| cases_fast::run_claim_15()),
         ("16-fail-closed-gate-soundness", |_| cases_trust::run_claim_16()),
         ("17-buffered-io-vs-syscall-storm", |_| cases_fast::run_claim_17()),
+        ("18-flat-vec-vs-jagged-vec-of-vec", |_| cases_layout::run_claim_18()),
+        ("19-coarse-chunks-vs-arc-clone-churn", cases_layout::run_claim_19),
+        ("20-compact-enum-and-zero-copy-view", |_| cases_layout::run_claim_20()),
     ];
 
     let mut results = Vec::new();

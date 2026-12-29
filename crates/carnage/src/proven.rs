@@ -342,7 +342,7 @@ impl<'ast> Visit<'ast> for ProvenVisitor<'_> {
                 ProvenMacroKind::Proptest => Some("proptest"),
                 ProvenMacroKind::Quickcheck => Some("quickcheck"),
                 ProvenMacroKind::BoleroCheck => Some("bolero"),
-                ProvenMacroKind::FuzzTarget => None,
+                ProvenMacroKind::FuzzTarget | ProvenMacroKind::Verus => None,
             } && token_stream_has_ignore_attr(mac.tokens.clone())
             {
                 self.scan.ignored_proof_keys.insert(format!(
@@ -381,6 +381,7 @@ enum ProvenMacroKind {
     Quickcheck,
     BoleroCheck,
     FuzzTarget,
+    Verus,
 }
 
 fn classify_proven_macro(path: &Path) -> Option<ProvenMacroKind> {
@@ -389,6 +390,7 @@ fn classify_proven_macro(path: &Path) -> Option<ProvenMacroKind> {
         "proptest" => Some(ProvenMacroKind::Proptest),
         "quickcheck" => Some(ProvenMacroKind::Quickcheck),
         "fuzz_target" => Some(ProvenMacroKind::FuzzTarget),
+        "verus" => Some(ProvenMacroKind::Verus),
         "check" if rev.next().is_some_and(|s| s.ident == "bolero") => {
             Some(ProvenMacroKind::BoleroCheck)
         }
@@ -401,7 +403,12 @@ fn is_proof_fn_attr(attr: &Attribute) -> bool {
     rev.next().is_some_and(|last| {
         last.ident == "quickcheck"
             || last.ident == "proptest"
+            || last.ident == "no_panic"
             || (last.ident == "proof" && rev.next().is_some_and(|s| s.ident == "kani"))
+            || ((last.ident == "sig" || last.ident == "refined_by")
+                && rev
+                    .next()
+                    .is_some_and(|s| s.ident == "flux" || s.ident == "flux_rs"))
     })
 }
 
@@ -442,7 +449,16 @@ fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
 fn is_proven_crate_ident(ident: &syn::Ident) -> bool {
     matches!(
         ident.to_string().as_str(),
-        "proptest" | "quickcheck" | "loom" | "stateright" | "turmoil" | "shuttle" | "bolero"
+        "proptest"
+            | "quickcheck"
+            | "loom"
+            | "stateright"
+            | "turmoil"
+            | "shuttle"
+            | "bolero"
+            | "vstd"
+            | "flux"
+            | "flux_rs"
     )
 }
 
@@ -1276,5 +1292,22 @@ formal = 'echo "ok && bash formal/verify.sh && true"'"#,
                 stems(&["proven .mq.toml::missing_formal_gate"])
             );
         }
+    }
+
+    #[test]
+    fn recognizes_no_panic_verus_and_flux_witnesses() {
+        for (name, src) in [
+            ("no_panic", "#[no_panic::no_panic] pub fn add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }"),
+            ("verus_macro", "verus! { proof fn lemma() { assert(1 + 1 == 2); } }"),
+            ("flux_sig", "#[flux::sig(fn(x: usize{x > 0}) -> usize)] pub fn inc(x: usize) -> usize { x + 1 }"),
+            ("flux_rs_sig", "#[flux_rs::sig(fn(x: u32) -> u32)] pub fn id(x: u32) -> u32 { x }"),
+        ] {
+            let scan = scan_src("src/lib.rs", src);
+            assert!(
+                scan.has_property_or_model_test,
+                "expected witness for {name}"
+            );
+        }
+        assert!(!scan_src("src/lib.rs", "verus!();").has_property_or_model_test);
     }
 }

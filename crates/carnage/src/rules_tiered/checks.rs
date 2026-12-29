@@ -408,3 +408,76 @@ pub(super) fn guard_initializer(expr: &Expr) -> Option<bool> {
         _ => None,
     }
 }
+
+fn type_has_large_inline_array(ty: &Type) -> bool {
+    match ty {
+        Type::Array(arr) => {
+            if let Expr::Lit(lit) = &arr.len
+                && let syn::Lit::Int(int) = &lit.lit
+                && let Ok(n) = int.base10_parse::<usize>()
+            {
+                return n >= 64;
+            }
+            false
+        }
+        Type::Tuple(t) => t.elems.iter().any(type_has_large_inline_array),
+        Type::Paren(p) => type_has_large_inline_array(&p.elem),
+        Type::Group(g) => type_has_large_inline_array(&g.elem),
+        _ => false,
+    }
+}
+
+pub(super) fn has_large_enum_variant(node: &syn::ItemEnum) -> bool {
+    let mut has_small = false;
+    let mut has_large = false;
+    for v in &node.variants {
+        let count = v.fields.len();
+        let large_inline =
+            count >= 8 || v.fields.iter().any(|f| type_has_large_inline_array(&f.ty));
+        if large_inline {
+            has_large = true;
+        } else if count <= 1 {
+            has_small = true;
+        }
+    }
+    has_small && has_large
+}
+
+struct SpawnFinder(bool);
+
+impl<'ast> syn::visit::Visit<'ast> for SpawnFinder {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if self.0 {
+            return;
+        }
+        if let Expr::Path(p) = node.func.as_ref()
+            && p.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "spawn" || s.ident == "spawn_blocking")
+        {
+            self.0 = true;
+            return;
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        if self.0 {
+            return;
+        }
+        if node.method == "spawn" || node.method == "spawn_blocking" {
+            self.0 = true;
+            return;
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+}
+
+pub(super) fn block_contains_spawn(block: &Block) -> bool {
+    use syn::visit::Visit;
+    let mut finder = SpawnFinder(false);
+    finder.visit_block(block);
+    finder.0
+}
+
