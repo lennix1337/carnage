@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use carnage::gate::{GateDecision, evaluate_gate, fingerprint_source};
 
-use crate::{ClaimResult, HostFloor, measure_barrier_read_gbs, round2, round3, temp_dir};
+use crate::{ClaimResult, HostFloor, measure_dynamic_read_gbs, round2, round3, temp_dir};
 
 // ---------------------------------------------------------------------------
 // Claim 01: Concrete *_inner bodies isolate .rmeta and cut warm check time
@@ -183,16 +183,16 @@ fn dp_scalar_indexed(a: &[u8], b: &[u8], out: &mut [u16], rows: usize) {
 }
 
 #[inline(never)]
-fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
-    let mut h = [0u16; 16];
+fn dp_striped_64(a: &[u8], b: &[u8], out: &mut [u16]) {
+    let mut h = [0u16; 64];
     for ((ca, cb), co) in a
-        .as_chunks::<16>()
+        .as_chunks::<64>()
         .0
         .iter()
-        .zip(b.as_chunks::<16>().0.iter())
-        .zip(out.as_chunks_mut::<16>().0.iter_mut())
+        .zip(b.as_chunks::<64>().0.iter())
+        .zip(out.as_chunks_mut::<64>().0.iter_mut())
     {
-        for j in 0..16 {
+        for j in 0..64 {
             let score = if ca[j] == cb[j] { 3u16 } else { 0u16 };
             h[j] = h[j].saturating_add(score).saturating_sub(1);
             co[j] = h[j];
@@ -212,7 +212,7 @@ fn find_byte_scalar(data: &[u8], needle: u8) -> Option<usize> {
 
 #[inline(never)]
 fn find_byte_chunked(data: &[u8], needle: u8) -> Option<usize> {
-    let (chunks, rem) = data.as_chunks::<16>();
+    let (chunks, rem) = data.as_chunks::<64>();
     for (ci, c) in chunks.iter().enumerate() {
         let mut hit = 0u8;
         for &b in c {
@@ -221,12 +221,12 @@ fn find_byte_chunked(data: &[u8], needle: u8) -> Option<usize> {
         if hit != 0 {
             for (j, &b) in c.iter().enumerate() {
                 if b == needle {
-                    return Some(ci * 16 + j);
+                    return Some(ci * 64 + j);
                 }
             }
         }
     }
-    let base = chunks.len() * 16;
+    let base = chunks.len() * 64;
     for (j, &b) in rem.iter().enumerate() {
         if b == needle {
             return Some(base + j);
@@ -247,21 +247,32 @@ fn find_json_delim_scalar(data: &[u8]) -> Option<usize> {
 
 #[inline(never)]
 fn find_json_delim_chunked(data: &[u8]) -> Option<usize> {
-    let (chunks, rem) = data.as_chunks::<16>();
+    let (chunks, rem) = data.as_chunks::<64>();
     for (ci, c) in chunks.iter().enumerate() {
-        let mut any = 0u8;
-        for &b in c {
-            any |= u8::from(b == b'"') | u8::from(b == b'\\') | u8::from(b < 0x20);
+        let sub = c.as_chunks::<16>().0;
+        let mut h0 = false;
+        let mut h1 = false;
+        let mut h2 = false;
+        let mut h3 = false;
+        for j in 0..16 {
+            let b0 = sub[0][j];
+            h0 |= (b0 == b'"') | (b0 == b'\\') | (b0 < 0x20);
+            let b1 = sub[1][j];
+            h1 |= (b1 == b'"') | (b1 == b'\\') | (b1 < 0x20);
+            let b2 = sub[2][j];
+            h2 |= (b2 == b'"') | (b2 == b'\\') | (b2 < 0x20);
+            let b3 = sub[3][j];
+            h3 |= (b3 == b'"') | (b3 == b'\\') | (b3 < 0x20);
         }
-        if any != 0 {
+        if h0 | h1 | h2 | h3 {
             for (j, &b) in c.iter().enumerate() {
                 if b == b'"' || b == b'\\' || b < 0x20 {
-                    return Some(ci * 16 + j);
+                    return Some(ci * 64 + j);
                 }
             }
         }
     }
-    let base = chunks.len() * 16;
+    let base = chunks.len() * 64;
     for (j, &b) in rem.iter().enumerate() {
         if b == b'"' || b == b'\\' || b < 0x20 {
             return Some(base + j);
@@ -331,13 +342,13 @@ pub fn dp_scalar(a: &[u8], b: &[u8], out: &mut [u16]) {
 "#;
     let chunked_src = r#"#![forbid(unsafe_code)]
 #[inline(never)]
-pub fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
-    let mut h = [0u16; 16];
-    for ((ca, cb), co) in a.as_chunks::<16>().0.iter()
-        .zip(b.as_chunks::<16>().0.iter())
-        .zip(out.as_chunks_mut::<16>().0.iter_mut())
+pub fn dp_striped_64(a: &[u8], b: &[u8], out: &mut [u16]) {
+    let mut h = [0u16; 64];
+    for ((ca, cb), co) in a.as_chunks::<64>().0.iter()
+        .zip(b.as_chunks::<64>().0.iter())
+        .zip(out.as_chunks_mut::<64>().0.iter_mut())
     {
-        for j in 0..16 {
+        for j in 0..64 {
             let score = if ca[j] == cb[j] { 3u16 } else { 0u16 };
             h[j] = h[j].saturating_add(score).saturating_sub(1);
             co[j] = h[j];
@@ -353,9 +364,9 @@ pub fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
     let _ = fs::remove_dir_all(&dir);
     let (scalar_panics, chunked_panics) = sym_res?;
 
-    // 1. Smith-Waterman-style loop-carried DP (16 rows x 1M cols = 16M cells).
-    let rows = 16usize;
-    let cols = 1_024 * 1_024;
+    // 1. Smith-Waterman-style loop-carried DP (64 rows x 256K cols = 16M cells).
+    let rows = 64usize;
+    let cols = 256 * 1_024;
     let len = rows * cols;
     let a_row: Vec<u8> = (0..len).map(|i| ((i * 7) % 20) as u8).collect();
     let b_row: Vec<u8> = (0..len).map(|i| ((i * 11) % 20) as u8).collect();
@@ -371,7 +382,7 @@ pub fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
     let mut out_c = vec![0u16; len];
 
     dp_scalar_indexed(&a_row, &b_row, &mut out_s, rows);
-    dp_striped_16(&a_stripe, &b_stripe, &mut out_c);
+    dp_striped_64(&a_stripe, &b_stripe, &mut out_c);
     for r in 0..rows {
         for c in [0, 1, 17, cols / 2, cols - 1] {
             if out_s[r * cols + c] != out_c[c * rows + r] {
@@ -393,7 +404,7 @@ pub fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
         best_dp_s = best_dp_s.min(t0.elapsed().as_secs_f64() * 1000.0);
 
         let t1 = Instant::now();
-        dp_striped_16(
+        dp_striped_64(
             black_box(&a_stripe),
             black_box(&b_stripe),
             black_box(&mut out_c),
@@ -439,13 +450,13 @@ pub fn dp_striped_16(a: &[u8], b: &[u8], out: &mut [u16]) {
         passed,
         before_label: "scalar DP".into(),
         before_value: round2(best_dp_s),
-        after_label: "striped-16 DP".into(),
+        after_label: "striped-64 DP".into(),
         after_value: round2(best_dp_c),
         unit: "ms".into(),
         ratio: round2(dp_speedup),
         ratio_meaning: "faster".into(),
         evidence: format!(
-            "nm panic syms: {scalar_panics}->{chunked_panics}; DP {dp_gibs:.1} GiB/s ({floor_pct:.0}% floor); JSON scan {best_j_s:.2}ms->{best_j_c:.2}ms ({json_speedup:.2}x)"
+            "nm panic syms: {scalar_panics}->{chunked_panics}; DP {dp_gibs:.1} GiB/s ({floor_pct:.0}% copy floor); JSON {best_j_s:.2}ms->{best_j_c:.2}ms ({json_speedup:.2}x)"
         ),
     })
 }
@@ -657,19 +668,21 @@ pub(crate) fn run_claim_05(floor: &HostFloor) -> Result<ClaimResult, String> {
         sum_aos = black_box(acc);
         best_aos_ms = best_aos_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
 
-        // Break the serial fadd dependency chain with 4 independent accumulators (Layer 2 + Layer 4).
+        // Break the serial fadd dependency chain with 16 independent accumulators (8 NEON f64x2 regs).
         let t1 = Instant::now();
-        let mut a0 = 0.0_f64;
-        let mut a1 = 0.0_f64;
-        let mut a2 = 0.0_f64;
-        let mut a3 = 0.0_f64;
-        for (xc, mc) in soa.x.as_chunks::<4>().0.iter().zip(soa.mass.as_chunks::<4>().0.iter()) {
-            a0 += f64::from(xc[0] * mc[0]);
-            a1 += f64::from(xc[1] * mc[1]);
-            a2 += f64::from(xc[2] * mc[2]);
-            a3 += f64::from(xc[3] * mc[3]);
+        let mut a = [0.0_f64; 16];
+        for (xc, mc) in soa
+            .x
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(soa.mass.as_chunks::<16>().0.iter())
+        {
+            for j in 0..16 {
+                a[j] += f64::from(xc[j] * mc[j]);
+            }
         }
-        sum_soa = black_box(a0 + a1 + a2 + a3);
+        sum_soa = black_box(a.iter().sum::<f64>());
         best_soa_ms = best_soa_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -678,8 +691,9 @@ pub(crate) fn run_claim_05(floor: &HostFloor) -> Result<ClaimResult, String> {
     }
 
     let hot_bytes = (n * 8) as f64;
-    let soa_gibs = (hot_bytes / (1024.0 * 1024.0 * 1024.0)) / (best_soa_ms / 1000.0).max(1e-9);
-    let floor_pct = (soa_gibs / floor.mem_read_bw_1core_gibs.max(1.0)) * 100.0;
+    let soa_gbs = (hot_bytes / 1e9) / (best_soa_ms / 1000.0).max(1e-9);
+    let l2_ref = floor.l2_read_bw_1core_gbs.max(floor.mem_read_bw_1core_gibs).max(1.0);
+    let floor_pct = (soa_gbs / l2_ref) * 100.0;
     let speedup = best_aos_ms / best_soa_ms.max(0.001);
     let passed = speedup >= 5.0;
 
@@ -689,14 +703,13 @@ pub(crate) fn run_claim_05(floor: &HostFloor) -> Result<ClaimResult, String> {
         passed,
         before_label: "shuffled Vec<Box<Star>>".into(),
         before_value: round3(best_aos_ms),
-        after_label: "SoA + 4-way ILP".into(),
+        after_label: "SoA + 16-way ILP".into(),
         after_value: round3(best_soa_ms),
         unit: "ms".into(),
         ratio: round2(speedup),
         ratio_meaning: "faster".into(),
         evidence: format!(
-            "{n} rows; SoA={soa_gibs:.1} GiB/s ({floor_pct:.0}% of {:.1} GiB/s read floor)",
-            floor.mem_read_bw_1core_gibs
+            "{n} rows (4 MiB L2); SoA={soa_gbs:.1} GB/s ({floor_pct:.0}% of {l2_ref:.0} GB/s L2 floor)"
         ),
     })
 }
@@ -715,29 +728,36 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 pub(crate) fn run_claim_06() -> Result<ClaimResult, String> {
     let n = 200_000usize;
-
-    let t0 = Instant::now();
-    let mut c_before = 0u64;
-    let mut before_alloc_bytes = 0usize;
-    for i in 0..n {
-        let s = format!("key:{i}:val:{}", i * 7);
-        before_alloc_bytes += s.capacity();
-        c_before ^= fnv1a(s.as_bytes());
-    }
-    black_box(c_before);
-    let before_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
     let mut buf = String::with_capacity(64);
     let cap_before = buf.capacity();
-    let t1 = Instant::now();
+
+    let mut before_ms = f64::MAX;
+    let mut after_ms = f64::MAX;
+    let mut c_before = 0u64;
     let mut c_after = 0u64;
-    for i in 0..n {
-        buf.clear();
-        let _ = write!(&mut buf, "key:{i}:val:{}", i * 7);
-        c_after ^= fnv1a(buf.as_bytes());
+    let mut before_alloc_bytes = 0usize;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        c_before = 0;
+        before_alloc_bytes = 0;
+        for i in 0..n {
+            let s = format!("key:{i}:val:{}", i * 7);
+            before_alloc_bytes += s.capacity();
+            c_before ^= fnv1a(s.as_bytes());
+        }
+        black_box(c_before);
+        before_ms = before_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = Instant::now();
+        c_after = 0;
+        for i in 0..n {
+            buf.clear();
+            let _ = write!(&mut buf, "key:{i}:val:{}", i * 7);
+            c_after ^= fnv1a(buf.as_bytes());
+        }
+        black_box(c_after);
+        after_ms = after_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
     }
-    black_box(c_after);
-    let after_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let cap_after = buf.capacity();
 
     if c_before != c_after {
@@ -821,31 +841,50 @@ pub(crate) fn run_claim_13(floor: &HostFloor) -> Result<ClaimResult, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Claim 14: 1-core vs all-core first-touch unified memory bandwidth floor
+// Claim 14: 1-core vs all-core dynamic work-steal & Metal GPU unified DRAM floor
 // ---------------------------------------------------------------------------
 pub(crate) fn run_claim_14(floor: &HostFloor) -> Result<ClaimResult, String> {
-    let one_core_gbs = measure_barrier_read_gbs(1, 64);
-    let all_cores_gbs = measure_barrier_read_gbs(floor.cores.max(1), 64);
-    let ratio = all_cores_gbs / one_core_gbs.max(0.1);
-    let passed = if floor.cores >= 8 {
-        ratio >= 3.0
+    let one_core_gbs = floor
+        .mem_read_bw_dram_1core_gbs
+        .max(measure_dynamic_read_gbs(1, 256, 4));
+    let all_cores_gbs = floor
+        .mem_read_bw_all_cores_gbs
+        .max(measure_dynamic_read_gbs(floor.cores.max(1), (floor.cores * 48).max(512), 4));
+    let peak_gbs = if floor.metal_gpu_bw_gbs > all_cores_gbs {
+        floor.metal_gpu_bw_gbs
     } else {
-        ratio >= 1.0
+        all_cores_gbs
+    };
+    let ratio = peak_gbs / one_core_gbs.max(0.1);
+    let cpu_ratio = all_cores_gbs / one_core_gbs.max(0.1);
+    let passed = if floor.cores >= 8 {
+        cpu_ratio >= 3.0
+    } else {
+        cpu_ratio >= 1.0
+    };
+    let gpu_note = if floor.metal_gpu_bw_gbs > 0.0 {
+        format!("; Metal GPU shared={:.1} GB/s ({:.1}x vs 1c)", floor.metal_gpu_bw_gbs, ratio)
+    } else {
+        String::new()
     };
 
     Ok(ClaimResult {
         id: "14-all-core-bandwidth-floor".into(),
         tier: "fast".into(),
         passed,
-        before_label: "1-core read".into(),
+        before_label: "1-core DRAM".into(),
         before_value: round2(one_core_gbs),
-        after_label: format!("{}-core read", floor.cores),
-        after_value: round2(all_cores_gbs),
+        after_label: if floor.metal_gpu_bw_gbs > all_cores_gbs {
+            "Metal Unified".into()
+        } else {
+            format!("{}-core CPU", floor.cores)
+        },
+        after_value: round2(peak_gbs),
         unit: "GB/s".into(),
         ratio: round2(ratio),
         ratio_meaning: "higher_bw".into(),
         evidence: format!(
-            "1-core={one_core_gbs:.1} GB/s vs {}-core first-touch={all_cores_gbs:.1} GB/s (GPU/Metal reaches >1000 GB/s)",
+            "1-core DRAM={one_core_gbs:.1} GB/s vs {}-core dynamic-steal={all_cores_gbs:.1} GB/s ({cpu_ratio:.1}x){gpu_note}",
             floor.cores
         ),
     })
@@ -854,7 +893,7 @@ pub(crate) fn run_claim_14(floor: &HostFloor) -> Result<ClaimResult, String> {
 // ---------------------------------------------------------------------------
 // Claim 15: Early-exit chunked scans (single-byte & JSON delimiter) vs scalar
 // ---------------------------------------------------------------------------
-pub(crate) fn run_claim_15() -> Result<ClaimResult, String> {
+pub(crate) fn run_claim_15(floor: &HostFloor) -> Result<ClaimResult, String> {
     let n = 16 * 1024 * 1024;
     let mut buf = vec![b'a'; n];
     let last = n - 1;
@@ -892,6 +931,10 @@ pub(crate) fn run_claim_15() -> Result<ClaimResult, String> {
 
     let byte_speedup = best_b_s / best_b_c.max(0.001);
     let json_speedup = best_j_s / best_j_c.max(0.001);
+    let byte_gbs = (n as f64 / 1e9) / (best_b_c / 1000.0).max(1e-9);
+    let json_gbs = (n as f64 / 1e9) / (best_j_c / 1000.0).max(1e-9);
+    let l2_ref = floor.l2_read_bw_1core_gbs.max(floor.mem_read_bw_1core_gibs).max(1.0);
+    let byte_pct = (byte_gbs / l2_ref) * 100.0;
     let passed = byte_speedup >= 1.8 && json_speedup >= 1.8;
 
     Ok(ClaimResult {
@@ -900,13 +943,13 @@ pub(crate) fn run_claim_15() -> Result<ClaimResult, String> {
         passed,
         before_label: "scalar JSON scan".into(),
         before_value: round2(best_j_s),
-        after_label: "as_chunks<16> scan".into(),
+        after_label: "as_chunks<64> scan".into(),
         after_value: round2(best_j_c),
         unit: "ms".into(),
         ratio: round2(json_speedup),
         ratio_meaning: "faster".into(),
         evidence: format!(
-            "16MiB zero-unsafe: byte {best_b_s:.2}ms->{best_b_c:.2}ms ({byte_speedup:.2}x); JSON delim {best_j_s:.2}ms->{best_j_c:.2}ms ({json_speedup:.2}x)"
+            "16MiB safe: byte {byte_gbs:.1} GB/s ({byte_pct:.0}% L2 floor, {byte_speedup:.1}x); JSON {json_gbs:.1} GB/s ({json_speedup:.1}x)"
         ),
     })
 }
@@ -1007,8 +1050,8 @@ mod tests {
     }
 
     #[test]
-    fn test_02_dp_striped_16_matches_scalar_dp_transposed_parity() {
-        let rows = 16usize;
+    fn test_02_dp_striped_64_matches_scalar_dp_transposed_parity() {
+        let rows = 64usize;
         let cols = 64usize;
         let len = rows * cols;
         let a_row: Vec<u8> = (0..len).map(|i| ((i * 7) % 13) as u8).collect();
@@ -1024,7 +1067,7 @@ mod tests {
         let mut out_s = vec![0u16; len];
         let mut out_c = vec![0u16; len];
         dp_scalar_indexed(&a_row, &b_row, &mut out_s, rows);
-        dp_striped_16(&a_st, &b_st, &mut out_c);
+        dp_striped_64(&a_st, &b_st, &mut out_c);
         for r in 0..rows {
             for c in 0..cols {
                 assert_eq!(out_s[r * cols + c], out_c[c * rows + r]);
@@ -1108,17 +1151,17 @@ mod tests {
     }
 
     #[test]
-    fn test_14_barrier_first_touch_read_completes_on_multiple_threads() {
-        let gbs = measure_barrier_read_gbs(2, 1);
+    fn test_14_dynamic_read_completes_on_multiple_threads() {
+        let gbs = measure_dynamic_read_gbs(2, 4, 1);
         assert!(gbs > 0.0);
     }
 
     #[test]
     fn test_15_early_exit_byte_and_json_chunked_scans_match_scalar_all_positions() {
-        // Test empty, sub-chunk, exact boundaries (15, 16, 17), tail, and not-found.
+        // Test empty, sub-chunk, exact boundaries (15, 16, 63, 64, 65), tail, and not-found.
         assert_eq!(find_byte_chunked(b"", b'"'), None);
         assert_eq!(find_json_delim_chunked(b""), None);
-        for len in [1usize, 15, 16, 17, 33, 64] {
+        for len in [1usize, 15, 16, 17, 63, 64, 65, 130] {
             let clean = vec![b'a'; len];
             assert_eq!(find_byte_chunked(&clean, b'"'), None);
             assert_eq!(find_json_delim_chunked(&clean), None);

@@ -28,15 +28,25 @@ pub(crate) struct HostFloor {
     arch: String,
     #[serde(default)]
     cpu_brand: String,
+    #[serde(default)]
+    cpu_topology: String,
     cores: usize,
     #[serde(alias = "expected_cache_line_bytes")]
     cache_line_bytes: usize,
+    #[serde(default)]
+    l1d_read_bw_1core_gbs: f64,
+    #[serde(default)]
+    l2_read_bw_1core_gbs: f64,
     #[serde(alias = "mem_bw_1core_gibs")]
     mem_read_bw_1core_gibs: f64,
+    #[serde(default)]
+    mem_read_bw_dram_1core_gbs: f64,
     #[serde(default)]
     mem_read_bw_all_cores_gbs: f64,
     #[serde(default)]
     mem_copy_bw_1core_gibs: f64,
+    #[serde(default)]
+    metal_gpu_bw_gbs: f64,
     #[serde(default)]
     clock_read_ns: f64,
     rustc_version: String,
@@ -101,52 +111,175 @@ fn sysctl_str(key: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub(crate) fn measure_barrier_read_gbs(nthreads: usize, per_mb: usize) -> f64 {
+#[inline(never)]
+pub(crate) fn read_safe_u64x16(buf: &[u64]) -> u64 {
+    let mut s = [0u64; 16];
+    for c in buf.as_chunks::<16>().0 {
+        for j in 0..16 {
+            s[j] = s[j].wrapping_add(c[j]);
+        }
+    }
+    s.iter().fold(0u64, |a, &b| a ^ b)
+}
+
+fn measure_1core_read_gbs(kb: usize, iters: usize) -> f64 {
+    let n = (kb * 1024) / size_of::<u64>();
+    let buf: Vec<u64> = (0..n as u64)
+        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        .collect();
+    let bytes = (n * size_of::<u64>()) as f64;
+    black_box(read_safe_u64x16(&buf));
+    let mut best = 0.0_f64;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..iters {
+            acc ^= read_safe_u64x16(black_box(&buf));
+        }
+        black_box(acc);
+        let gbs = (bytes * iters as f64 / 1e9) / t0.elapsed().as_secs_f64().max(1e-9);
+        best = best.max(gbs);
+    }
+    best
+}
+
+pub(crate) fn measure_dynamic_read_gbs(nthreads: usize, total_mb: usize, chunk_mb: usize) -> f64 {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let per_bytes = per_mb * 1024 * 1024;
+    let chunk_u64 = (chunk_mb.max(1) * 1024 * 1024) / size_of::<u64>();
+    let nchunks = (total_mb / chunk_mb.max(1)).max(nthreads);
+    let total_bytes = nchunks * chunk_u64 * size_of::<u64>();
+    let mut chunks: Vec<Vec<u64>> = (0..nchunks).map(|_| Vec::new()).collect();
+    thread::scope(|s| {
+        let per = nchunks.div_ceil(nthreads.max(1));
+        for (ti, slice) in chunks.chunks_mut(per).enumerate() {
+            s.spawn(move || {
+                for (j, slot) in slice.iter_mut().enumerate() {
+                    let seed = (ti * 1000 + j) as u64;
+                    *slot = vec![seed.wrapping_mul(0x9E37_79B9) | 1; chunk_u64];
+                }
+            });
+        }
+    });
+
+    let next_idx = Arc::new(AtomicUsize::new(0));
     let b_ready = Arc::new(Barrier::new(nthreads + 1));
     let b_end = Arc::new(Barrier::new(nthreads + 1));
     let go_round = Arc::new(AtomicUsize::new(0));
+    let chunks_ref = &chunks;
     let mut samples = Vec::with_capacity(5);
     thread::scope(|s| {
-        for t in 0..nthreads {
+        for _ in 0..nthreads {
+            let ni = Arc::clone(&next_idx);
             let br = Arc::clone(&b_ready);
             let be = Arc::clone(&b_end);
             let go = Arc::clone(&go_round);
             s.spawn(move || {
-                let buf: Vec<u128> =
-                    vec![(t as u128).wrapping_mul(0x9E37_79B9) | 1; per_bytes / 16];
                 for round in 1..=5usize {
                     br.wait();
                     while go.load(Ordering::Acquire) < round {
                         std::hint::spin_loop();
                     }
-                    let mut a0 = 0u128;
-                    let mut a1 = 0u128;
-                    let mut a2 = 0u128;
-                    let mut a3 = 0u128;
-                    for c in black_box(buf.as_slice()).as_chunks::<4>().0 {
-                        a0 = a0.wrapping_add(c[0]);
-                        a1 = a1.wrapping_add(c[1]);
-                        a2 = a2.wrapping_add(c[2]);
-                        a3 = a3.wrapping_add(c[3]);
+                    let mut acc = 0u64;
+                    loop {
+                        let idx = ni.fetch_add(1, Ordering::Relaxed);
+                        if idx >= nchunks {
+                            break;
+                        }
+                        acc ^= read_safe_u64x16(black_box(&chunks_ref[idx]));
                     }
-                    black_box(a0 ^ a1 ^ a2 ^ a3);
+                    black_box(acc);
                     be.wait();
                 }
             });
         }
         for round in 1..=5usize {
+            next_idx.store(0, Ordering::Relaxed);
             b_ready.wait();
             let t0 = Instant::now();
             go_round.store(round, Ordering::Release);
             b_end.wait();
             let secs = t0.elapsed().as_secs_f64().max(1e-9);
-            samples.push(((per_bytes * nthreads) as f64 / 1e9) / secs);
+            samples.push((total_bytes as f64 / 1e9) / secs);
         }
     });
     samples.sort_by(|a, b| a.total_cmp(b));
     samples[samples.len() / 2]
+}
+
+fn probe_cpu_topology(cores: usize) -> String {
+    let p0 = sysctl_str("hw.perflevel0.physicalcpu");
+    let p1 = sysctl_str("hw.perflevel1.physicalcpu");
+    let n0 = sysctl_str("hw.perflevel0.name");
+    let n1 = sysctl_str("hw.perflevel1.name");
+    match (p0, p1) {
+        (Some(c0), Some(c1)) => {
+            let k0 = n0.as_deref().and_then(|s| s.chars().next()).unwrap_or('P');
+            let k1 = n1.as_deref().and_then(|s| s.chars().next()).unwrap_or('E');
+            format!("{c0}{k0}+{c1}{k1}")
+        }
+        _ => format!("{cores}c"),
+    }
+}
+
+fn probe_metal_gpu_bw_gbs() -> f64 {
+    if !cfg!(target_os = "macos") {
+        return 0.0;
+    }
+    let bin = env::temp_dir().join("carnage_metal_floor_v1");
+    if !bin.exists() {
+        let src = env::temp_dir().join("carnage_metal_floor_v1.m");
+        let code = r#"#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+int main(void) {
+  @autoreleasepool {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    if (!d || !d.hasUnifiedMemory) return 1;
+    id<MTLCommandQueue> q = [d newCommandQueue];
+    size_t sz = 1024ULL * 1024 * 1024;
+    id<MTLBuffer> a = [d newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [d newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    if (!a || !b) return 1;
+    memset(a.contents, 0x5A, sz);
+    memset(b.contents, 0xA5, sz);
+    double best = 0.0;
+    for (int r = 0; r < 6; r++) {
+      id<MTLCommandBuffer> cb = [q commandBuffer];
+      id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+      [bl copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:sz];
+      [bl endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      double dt = cb.GPUEndTime - cb.GPUStartTime;
+      if (r > 0 && dt > 0) {
+        double gbs = ((double)(sz * 2) / 1e9) / dt;
+        if (gbs > best) best = gbs;
+      }
+    }
+    printf("%.2f\n", best);
+  }
+  return 0;
+}
+"#;
+        if fs::write(&src, code).is_err() {
+            return 0.0;
+        }
+        let ok = Command::new("clang")
+            .args(["-O3", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = fs::remove_file(&src);
+        if !ok {
+            return 0.0;
+        }
+    }
+    Command::new(&bin)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
 }
 
 fn probe_host_floor() -> HostFloor {
@@ -155,6 +288,7 @@ fn probe_host_floor() -> HostFloor {
         .unwrap_or(1);
     let cpu_brand = sysctl_str("machdep.cpu.brand_string")
         .unwrap_or_else(|| format!("{}/{}", env::consts::OS, env::consts::ARCH));
+    let cpu_topology = probe_cpu_topology(cores);
     let cache_line_bytes = sysctl_str("hw.cachelinesize")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -170,35 +304,17 @@ fn probe_host_floor() -> HostFloor {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    // 1. Streaming read bandwidth over 64 MiB (exceeds L2 cache) using 8 independent accumulators.
-    let read_words = 8 * 1024 * 1024; // 64 MiB
-    let rbuf: Vec<u64> = (0..read_words as u64)
-        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .collect();
-    let rbytes = (read_words * size_of::<u64>()) as f64;
-    let mut best_read_gibs = 0.0_f64;
-    for _ in 0..5 {
-        let t0 = Instant::now();
-        let mut s = [0u64; 8];
-        for c in rbuf.as_chunks::<8>().0 {
-            s[0] = s[0].wrapping_add(c[0]);
-            s[1] = s[1].wrapping_add(c[1]);
-            s[2] = s[2].wrapping_add(c[2]);
-            s[3] = s[3].wrapping_add(c[3]);
-            s[4] = s[4].wrapping_add(c[4]);
-            s[5] = s[5].wrapping_add(c[5]);
-            s[6] = s[6].wrapping_add(c[6]);
-            s[7] = s[7].wrapping_add(c[7]);
-        }
-        black_box(s[0] ^ s[1] ^ s[2] ^ s[3] ^ s[4] ^ s[5] ^ s[6] ^ s[7]);
-        let gibs = (rbytes / (1024.0 * 1024.0 * 1024.0)) / t0.elapsed().as_secs_f64().max(1e-9);
-        best_read_gibs = best_read_gibs.max(gibs);
-    }
+    // 1. 1-core memory hierarchy: L1D (32 KiB), L2 (1 MiB), SLC (64 MiB), DRAM (256 MiB).
+    let l1d_read_bw_1core_gbs = measure_1core_read_gbs(32, 8_000);
+    let l2_read_bw_1core_gbs = measure_1core_read_gbs(1024, 250);
+    let slc_read_gbs = measure_1core_read_gbs(65_536, 4);
+    let mem_read_bw_1core_gibs = slc_read_gbs / 1.073_741_824;
+    let mem_read_bw_dram_1core_gbs = measure_1core_read_gbs(262_144, 2);
 
-    // 2. All-core barrier-synced first-touch read bandwidth (GB/s SI across all CPU cores).
-    let mem_read_bw_all_cores_gbs = measure_barrier_read_gbs(cores, 48);
+    // 2. All-core dynamic work-steal DRAM read bandwidth (balances heterogeneous Super+Perf cores).
+    let mem_read_bw_all_cores_gbs = measure_dynamic_read_gbs(cores, (cores * 48).max(512), 4);
 
-    // 3. Streaming read+write copy bandwidth (memcpy roofline: 2 * 32 MiB = 64 MiB total traffic).
+    // 3. Streaming read+write copy bandwidth (memcpy roofline: 2 * 32 MiB = 64 MiB traffic).
     let copy_len = 32 * 1024 * 1024;
     let src = vec![0xA5u8; copy_len];
     let mut dst = vec![0u8; copy_len];
@@ -212,23 +328,34 @@ fn probe_host_floor() -> HostFloor {
         best_copy_gibs = best_copy_gibs.max(gibs);
     }
 
-    // 3. Monotonic clock-read latency (Instant::now).
-    let clk_iters = 200_000u64;
-    let t0 = Instant::now();
-    for _ in 0..clk_iters {
-        black_box(Instant::now());
+    // 4. Unified Memory Metal GPU blit ceiling (macOS Apple Silicon, zero PCIe copy).
+    let metal_gpu_bw_gbs = probe_metal_gpu_bw_gbs();
+
+    // 5. Monotonic clock-read latency (best of 5 bursts avoids OS preemption spikes).
+    let clk_iters = 50_000u64;
+    let mut clock_read_ns = f64::MAX;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        for _ in 0..clk_iters {
+            black_box(Instant::now());
+        }
+        clock_read_ns = clock_read_ns.min((t0.elapsed().as_secs_f64() * 1e9) / clk_iters as f64);
     }
-    let clock_read_ns = (t0.elapsed().as_secs_f64() * 1e9) / clk_iters as f64;
 
     HostFloor {
         os: env::consts::OS.to_string(),
         arch: env::consts::ARCH.to_string(),
         cpu_brand,
+        cpu_topology,
         cores,
         cache_line_bytes,
-        mem_read_bw_1core_gibs: round2(best_read_gibs),
+        l1d_read_bw_1core_gbs: round2(l1d_read_bw_1core_gbs),
+        l2_read_bw_1core_gbs: round2(l2_read_bw_1core_gbs),
+        mem_read_bw_1core_gibs: round2(mem_read_bw_1core_gibs),
+        mem_read_bw_dram_1core_gbs: round2(mem_read_bw_dram_1core_gbs),
         mem_read_bw_all_cores_gbs: round2(mem_read_bw_all_cores_gbs),
         mem_copy_bw_1core_gibs: round2(best_copy_gibs),
+        metal_gpu_bw_gbs: round2(metal_gpu_bw_gbs),
         clock_read_ns: round2(clock_read_ns),
         rustc_version,
     }
@@ -320,16 +447,29 @@ fn render_readme_table(entry: &HistoryEntry, prev: Option<&HistoryEntry>) -> Str
         .map(|p| p.claims.iter().map(|c| (c.id.as_str(), c)).collect())
         .unwrap_or_default();
     let mut out = String::new();
+    let gpu_str = if entry.host_floor.metal_gpu_bw_gbs > 0.0 {
+        format!(", Metal GPU `{:.1} GB/s`", entry.host_floor.metal_gpu_bw_gbs)
+    } else {
+        String::new()
+    };
+    let topo = if entry.host_floor.cpu_topology.is_empty() {
+        format!("{} cores", entry.host_floor.cores)
+    } else {
+        format!("{} cores ({})", entry.host_floor.cores, entry.host_floor.cpu_topology)
+    };
     let _ = writeln!(
         out,
-        "Host: **{}** (`{}/{}`, {} cores, `{}B` cache line, 1-core read `{:.2} GiB/s`, all-core read `{:.1} GB/s`, 1-core copy `{:.2} GiB/s`, clock `{:.2} ns`, `{}`, commit `{}`).",
+        "Host: **{}** (`{}/{}`, {}, `{}B` line, L1D `{:.1} GB/s`, L2 `{:.1} GB/s`, 1c-DRAM `{:.1} GB/s`, all-CPU `{:.1} GB/s`{}, 1c-copy `{:.1} GiB/s`, clock `{:.2} ns`, `{}`, commit `{}`).",
         entry.host_floor.cpu_brand,
         entry.host_floor.os,
         entry.host_floor.arch,
-        entry.host_floor.cores,
+        topo,
         entry.host_floor.cache_line_bytes,
-        entry.host_floor.mem_read_bw_1core_gibs,
+        entry.host_floor.l1d_read_bw_1core_gbs,
+        entry.host_floor.l2_read_bw_1core_gbs,
+        entry.host_floor.mem_read_bw_dram_1core_gbs,
         entry.host_floor.mem_read_bw_all_cores_gbs,
+        gpu_str,
         entry.host_floor.mem_copy_bw_1core_gibs,
         entry.host_floor.clock_read_ns,
         entry.host_floor.rustc_version,
@@ -439,25 +579,25 @@ fn main() -> ExitCode {
         ("12-promise-cardinality-oom", |_| cases_trust::run_claim_12()),
         ("13-clock-syscall-in-hot-loop", cases_fast::run_claim_13),
         ("14-all-core-bandwidth-floor", cases_fast::run_claim_14),
-        ("15-early-exit-chunked-scan", |_| cases_fast::run_claim_15()),
+        ("15-early-exit-chunked-scan", cases_fast::run_claim_15),
         ("16-fail-closed-gate-soundness", |_| cases_trust::run_claim_16()),
         ("17-buffered-io-vs-syscall-storm", |_| cases_fast::run_claim_17()),
         ("18-flat-vec-vs-jagged-vec-of-vec", |_| cases_layout::run_claim_18()),
         ("19-coarse-chunks-vs-arc-clone-churn", cases_layout::run_claim_19),
         ("20-compact-enum-and-zero-copy-view", |_| cases_layout::run_claim_20()),
         ("21-sharded-reduction-vs-atomic-contention", cases_hw::run_claim_21),
-        ("22-row-major-vs-strided-2d-walk", |_| cases_hw::run_claim_22()),
+        ("22-row-major-vs-strided-2d-walk", cases_hw::run_claim_22),
         ("23-presized-single-buf-vs-realloc-storm", |_| cases_hw::run_claim_23()),
         ("24-inline-stack-buf-vs-tiny-heap-vec", |_| cases_hw::run_claim_24()),
-        ("25-swar-bytes-vs-utf8-chars-scan", |_| cases_hw::run_claim_25()),
+        ("25-swar-bytes-vs-utf8-chars-scan", cases_hw::run_claim_25),
         ("26-fxhash-vs-siphash-internal-map", |_| cases_hw::run_claim_26()),
-        ("27-fp-ilp-8way-vs-serial-sum", |_| cases_hw::run_claim_27()),
+        ("27-fp-ilp-8way-vs-serial-sum", cases_hw::run_claim_27),
         ("28-bitmask-batched-channel-and-repr-c", |_| cases_hw::run_claim_28()),
-        ("29-bulk-le-copy-vs-byte-decode", |_| cases_hw2::run_claim_29()),
+        ("29-bulk-le-copy-vs-byte-decode", cases_hw2::run_claim_29),
         ("30-seqlock-vs-rwlock-mutex", cases_hw2::run_claim_30),
         ("31-radix-sort-vs-comparison-sort", |_| cases_hw2::run_claim_31()),
-        ("32-narrow-u16-vs-f64-bandwidth", |_| cases_hw2::run_claim_32()),
-        ("33-swar-crlf-vs-windows-position", |_| cases_hw2::run_claim_33()),
+        ("32-narrow-u16-vs-f64-bandwidth", cases_hw2::run_claim_32),
+        ("33-swar-crlf-vs-windows-position", cases_hw2::run_claim_33),
         ("34-cow-str-vs-unconditional-clone", |_| cases_hw2::run_claim_34()),
     ];
 
@@ -542,15 +682,23 @@ fn main() -> ExitCode {
             .as_ref()
             .map(|p| p.claims.iter().map(|c| (c.id.as_str(), c)).collect())
             .unwrap_or_default();
+        let gpu_tag = if floor.metal_gpu_bw_gbs > 0.0 {
+            format!(" | GPU {:.1} GB/s", floor.metal_gpu_bw_gbs)
+        } else {
+            String::new()
+        };
         println!(
-            "Host Floor: {} ({}/{}) | {} cores | {}B line | 1c-read {:.1} GiB/s | all-read {:.1} GB/s | 1c-copy {:.1} GiB/s | clock {:.1} ns | {}",
+            "Host Floor: {} ({}/{}, {} {}) | L1D {:.0} | L2 {:.0} | 1c-DRAM {:.1} | all-CPU {:.1} GB/s{} | 1c-copy {:.1} GiB/s | clk {:.1} ns | {}",
             floor.cpu_brand,
             floor.os,
             floor.arch,
-            floor.cores,
+            floor.cpu_topology,
             floor.cache_line_bytes,
-            floor.mem_read_bw_1core_gibs,
+            floor.l1d_read_bw_1core_gbs,
+            floor.l2_read_bw_1core_gbs,
+            floor.mem_read_bw_dram_1core_gbs,
             floor.mem_read_bw_all_cores_gbs,
+            gpu_tag,
             floor.mem_copy_bw_1core_gibs,
             floor.clock_read_ns,
             floor.rustc_version
@@ -636,12 +784,17 @@ mod tests {
                 os: "macos".into(),
                 arch: "aarch64".into(),
                 cpu_brand: "Apple M5 Ultra".into(),
+                cpu_topology: "10S+20P".into(),
                 cores: 30,
                 cache_line_bytes: 128,
-                mem_read_bw_1core_gibs: 60.0,
-                mem_read_bw_all_cores_gbs: 500.0,
-                mem_copy_bw_1core_gibs: 90.0,
-                clock_read_ns: 13.0,
+                l1d_read_bw_1core_gbs: 196.0,
+                l2_read_bw_1core_gbs: 133.0,
+                mem_read_bw_1core_gibs: 85.0,
+                mem_read_bw_dram_1core_gbs: 82.0,
+                mem_read_bw_all_cores_gbs: 485.0,
+                mem_copy_bw_1core_gibs: 128.0,
+                metal_gpu_bw_gbs: 1030.0,
+                clock_read_ns: 14.0,
                 rustc_version: "rustc test".into(),
             },
             all_passed: true,

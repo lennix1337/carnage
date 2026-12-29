@@ -320,7 +320,7 @@ pub(crate) fn run_claim_11() -> Result<ClaimResult, String> {
             black_box(msg[0]);
             u_recv.fetch_add(1, Ordering::Relaxed);
             u_received += 1;
-            if u_received.is_multiple_of(500) {
+            if u_received.is_multiple_of(100) {
                 black_box(heavy_mix(u_received as u64));
             }
         }
@@ -350,7 +350,7 @@ pub(crate) fn run_claim_11() -> Result<ClaimResult, String> {
             black_box(msg[0]);
             b_recv.fetch_add(1, Ordering::Relaxed);
             b_received += 1;
-            if b_received.is_multiple_of(500) {
+            if b_received.is_multiple_of(100) {
                 black_box(heavy_mix(b_received as u64));
             }
         }
