@@ -147,6 +147,7 @@ impl Row {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_pair(
     ws: &Path,
     carnage: &Path,
@@ -155,7 +156,7 @@ fn measure_pair(
     kind: &'static str,
     n: usize,
     max_ratio: f64,
-    mut mutate: impl FnMut(usize) -> Result<String, String>,
+    mutate: &mut dyn FnMut(usize) -> Result<String, String>,
 ) -> Result<Row, String> {
     let is_test = kind == "test";
     let mut cargo_samples = Vec::with_capacity(n);
@@ -227,7 +228,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "check",
         n,
         0.50,
-        |_| Ok(orig.clone()),
+        &mut |_| Ok(orig.clone()),
     )?);
     rows.push(measure_pair(
         ws,
@@ -237,7 +238,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "test",
         n,
         0.50,
-        |_| Ok(orig.clone()),
+        &mut |_| Ok(orig.clone()),
     )?);
 
     // 2. Concrete body-only edit
@@ -250,7 +251,13 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "check",
         n,
         0.80,
-        |i| must_replace(&orig, body_needle, &format!("base.wrapping_add({} - {})", i + 2, i + 1)),
+        &mut |i| {
+            must_replace(
+                &orig,
+                body_needle,
+                &format!("base.wrapping_add({} - {})", i + 2, i + 1),
+            )
+        },
     )?);
     rows.push(measure_pair(
         ws,
@@ -260,7 +267,13 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "test",
         n,
         0.80,
-        |i| must_replace(&orig, body_needle, &format!("base.wrapping_add({} - {})", i + 2, i + 1)),
+        &mut |i| {
+            must_replace(
+                &orig,
+                body_needle,
+                &format!("base.wrapping_add({} - {})", i + 2, i + 1),
+            )
+        },
     )?);
 
     // 3. Typical signature edit (add a new pub fn)
@@ -273,7 +286,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "check",
         n,
         1.15,
-        |i| {
+        &mut |i| {
             must_replace(
                 &orig,
                 sig_needle,
@@ -289,7 +302,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "test",
         n,
         1.15,
-        |i| {
+        &mut |i| {
             must_replace(
                 &orig,
                 sig_needle,
@@ -308,7 +321,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "check",
         n,
         1.15,
-        |i| must_replace(&orig, const_needle, &format!("(0x0001_0001 + {i} - {i})")),
+        &mut |i| must_replace(&orig, const_needle, &format!("(0x0001_0001 + {i} - {i})")),
     )?);
     rows.push(measure_pair(
         ws,
@@ -318,15 +331,15 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
         "test",
         n,
         1.15,
-        |i| must_replace(&orig, const_needle, &format!("(0x0001_0001 + {i} - {i})")),
+        &mut |i| must_replace(&orig, const_needle, &format!("(0x0001_0001 + {i} - {i})")),
     )?);
 
     println!(
         "\nCargo vs Carnage Parity Suite (fixtures/bench-ws, n={n}, p50 ms):"
     );
     println!(
-        "{:<16} {:<6} {:>10} {:>10} {:>9} {:<24} {}",
-        "Scenario", "Op", "cargo", "carnage", "speedup", "mode", "gate"
+        "{:<16} {:<6} {:>10} {:>10} {:>9} {:<24} gate",
+        "Scenario", "Op", "cargo", "carnage", "speedup", "mode"
     );
     println!("{}", "-".repeat(86));
     let mut failures = Vec::new();
