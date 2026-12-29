@@ -742,3 +742,321 @@ fn callgraph_merge_driver_edges_marks_missed_test_as_impacted() {
     assert_eq!(impacted, vec!["my-crate::tests::test_via_trait"]);
     assert_eq!(skipped, vec!["my-crate::tests::test_unrelated"]);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SeedStage {
+    None,
+    Building(u8),
+    Sanitized(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SeedTarget {
+    Empty,
+    HalfWritten,
+    Ready {
+        has_ws_fp: bool,
+        ws_ok: bool,
+        shares_inode: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DepSeedWorktree {
+    key: u8,
+    ws_valid: bool,
+    ws_older_mtime: bool,
+    target: SeedTarget,
+    stage: SeedStage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DepSeedModelState {
+    seed_published: [bool; 2],
+    seed_has_ws_fp: [bool; 2],
+    wt: [DepSeedWorktree; 2],
+    false_green: bool,
+    seed_corrupted: bool,
+    partial_observed: bool,
+    wrong_key_used: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DepSeedMutants {
+    keep_ws_fp: bool,
+    allow_seed_ws_fp_check_false_green: bool,
+    use_hardlinks: bool,
+    nonatomic_clone_crash: bool,
+    publish_unsanitized: bool,
+    ignore_toolchain_key: bool,
+}
+
+/// Exhaustive BFS model checker mirroring `docs/specs/DepSeed.tla` across 2 concurrent worktrees
+/// and 2 `(Cargo.lock, rustc, flags)` keys. Verifies all 6 safety invariants + no-deadlock on
+/// every reachable state, and falsifies 5 real bug classes via mutant baits.
+fn check_dep_seed_model(mutants: DepSeedMutants) -> Result<usize, String> {
+    let init_wt = DepSeedWorktree {
+        key: 0,
+        ws_valid: true,
+        ws_older_mtime: false,
+        target: SeedTarget::Empty,
+        stage: SeedStage::None,
+    };
+    let init = DepSeedModelState {
+        seed_published: [false, false],
+        seed_has_ws_fp: [false, false],
+        wt: [init_wt, init_wt],
+        false_green: false,
+        seed_corrupted: false,
+        partial_observed: false,
+        wrong_key_used: false,
+    };
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    while let Some(st) = queue.pop_front() {
+        if st.false_green {
+            return Err("Invariant violated: NoFalseGreen".into());
+        }
+        if st.seed_corrupted {
+            return Err("Invariant violated: NoSeedCorruption".into());
+        }
+        if st.partial_observed {
+            return Err("Invariant violated: NoPartialObservation".into());
+        }
+        if st.wrong_key_used {
+            return Err("Invariant violated: NoWrongKeyClone".into());
+        }
+        if !mutants.allow_seed_ws_fp_check_false_green {
+            for k in 0..2 {
+                if st.seed_published[k] && st.seed_has_ws_fp[k] {
+                    return Err("Invariant violated: SeedNeverHasWsFp".into());
+                }
+            }
+        }
+        for wt in &st.wt {
+            if matches!(wt.target, SeedTarget::Ready { shares_inode: true, .. }) {
+                return Err("Invariant violated: NeverSharesInode".into());
+            }
+        }
+
+        let mut nexts = Vec::with_capacity(24);
+        for w in 0..2 {
+            let cur = st.wt[w];
+
+            // 1a. EditWorkspace(w, valid): local edit advances mtime (`ws_older_mtime = false`).
+            for valid in [false, true] {
+                if valid != cur.ws_valid || cur.ws_older_mtime {
+                    let mut n = st;
+                    n.wt[w].ws_valid = valid;
+                    n.wt[w].ws_older_mtime = false;
+                    nexts.push(n);
+                }
+            }
+
+            // 1b. CheckoutOlderWorktree(w, valid): fresh worktree (`Empty`) created before seed.
+            if cur.target == SeedTarget::Empty {
+                for valid in [false, true] {
+                    if valid != cur.ws_valid || !cur.ws_older_mtime {
+                        let mut n = st;
+                        n.wt[w].ws_valid = valid;
+                        n.wt[w].ws_older_mtime = true;
+                        nexts.push(n);
+                    }
+                }
+            }
+
+            // 2. ChangeKey(w, other_key) (Cargo.lock / rust-toolchain.toml / RUSTFLAGS)
+            let other_k = 1 - cur.key;
+            {
+                let mut n = st;
+                n.wt[w].key = other_k;
+                nexts.push(n);
+            }
+
+            // 3. Staging lifecycle: StartStage -> SanitizeStage -> PublishSeed (plus CrashStage)
+            match cur.stage {
+                SeedStage::None => {
+                    let mut n = st;
+                    n.wt[w].stage = SeedStage::Building(cur.key);
+                    nexts.push(n);
+                }
+                SeedStage::Building(k) => {
+                    // Crash mid-stage: private PID staging discarded, store untouched.
+                    let mut crashed = st;
+                    crashed.wt[w].stage = SeedStage::None;
+                    nexts.push(crashed);
+
+                    // Sanitize stage
+                    let mut san = st;
+                    san.wt[w].stage = SeedStage::Sanitized(k);
+                    nexts.push(san);
+
+                    // Mutant bait: publish before sanitizing
+                    if mutants.publish_unsanitized {
+                        let mut bad = st;
+                        bad.wt[w].stage = SeedStage::None;
+                        bad.seed_published[k as usize] = true;
+                        bad.seed_has_ws_fp[k as usize] = true;
+                        nexts.push(bad);
+                    }
+                }
+                SeedStage::Sanitized(k) => {
+                    // Crash after sanitize before rename
+                    let mut crashed = st;
+                    crashed.wt[w].stage = SeedStage::None;
+                    nexts.push(crashed);
+
+                    // Atomic rename publish (discard if another worktree already published)
+                    let mut pub_st = st;
+                    pub_st.wt[w].stage = SeedStage::None;
+                    if !pub_st.seed_published[k as usize] {
+                        pub_st.seed_published[k as usize] = true;
+                        pub_st.seed_has_ws_fp[k as usize] = mutants.keep_ws_fp;
+                    }
+                    nexts.push(pub_st);
+                }
+            }
+
+            // 4. CloneSeed(w) into empty target (plus crash during clone)
+            let lookup_k = if mutants.ignore_toolchain_key { 0 } else { cur.key } as usize;
+            if cur.target == SeedTarget::Empty && st.seed_published[lookup_k] {
+                let mut cloned = st;
+                let leaked_ws = st.seed_has_ws_fp[lookup_k];
+                cloned.wt[w].target = SeedTarget::Ready {
+                    has_ws_fp: leaked_ws,
+                    ws_ok: leaked_ws,
+                    shares_inode: mutants.use_hardlinks,
+                };
+                if lookup_k != cur.key as usize {
+                    cloned.wrong_key_used = true;
+                }
+                nexts.push(cloned);
+
+                if mutants.nonatomic_clone_crash {
+                    let mut half = st;
+                    half.wt[w].target = SeedTarget::HalfWritten;
+                    nexts.push(half);
+                }
+            }
+
+            // 5. CargoCheck(w)
+            {
+                let mut n = st;
+                match cur.target {
+                    SeedTarget::HalfWritten => {
+                        n.partial_observed = true;
+                    }
+                    SeedTarget::Ready {
+                        has_ws_fp,
+                        ws_ok,
+                        shares_inode,
+                    } => {
+                        if has_ws_fp && ws_ok && cur.ws_older_mtime && !cur.ws_valid {
+                            n.false_green = true;
+                        }
+                        if shares_inode {
+                            n.seed_corrupted = true;
+                        }
+                    }
+                    SeedTarget::Empty => {}
+                }
+                n.wt[w].target = SeedTarget::Ready {
+                    has_ws_fp: true,
+                    ws_ok: cur.ws_valid,
+                    shares_inode: false,
+                };
+                n.wt[w].ws_older_mtime = false;
+                nexts.push(n);
+            }
+
+            // 6. CleanTarget(w)
+            if cur.target != SeedTarget::Empty {
+                let mut n = st;
+                n.wt[w].target = SeedTarget::Empty;
+                nexts.push(n);
+            }
+        }
+
+        assert!(!nexts.is_empty(), "DepSeed model deadlocked");
+        for n in nexts {
+            if visited.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+
+    Ok(visited.len())
+}
+
+#[test]
+fn model_check_dep_seed_invariants_and_baits() {
+    let states = check_dep_seed_model(DepSeedMutants::default())
+        .expect("DepSeed TLA+ invariants must hold across all reachable states");
+    println!("DepSeed BFS verified {states} reachable states with 0 violations");
+    assert!(states >= 1_000, "unexpectedly small state space: {states}");
+
+    // Mutant 1a: keeping workspace fingerprints violates SeedNeverHasWsFp
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            keep_ws_fp: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: SeedNeverHasWsFp"
+    );
+
+    // Mutant 1b: even bypassing SeedNeverHasWsFp, keeping workspace fingerprints causes NoFalseGreen!
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            keep_ws_fp: true,
+            allow_seed_ws_fp_check_false_green: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreen"
+    );
+
+    // Mutant 2: using hardlinks instead of CoW clones
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            use_hardlinks: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NeverSharesInode"
+    );
+
+    // Mutant 3: non-atomic clone leaving half-written target on crash
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            nonatomic_clone_crash: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoPartialObservation"
+    );
+
+    // Mutant 4: publishing staging before sanitizing
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            publish_unsanitized: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: SeedNeverHasWsFp"
+    );
+
+    // Mutant 5: ignoring target repo's rust-toolchain.toml key (regression for Bug #4)
+    assert_eq!(
+        check_dep_seed_model(DepSeedMutants {
+            ignore_toolchain_key: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoWrongKeyClone"
+    );
+}
