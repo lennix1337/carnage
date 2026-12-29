@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_inputs::diff_build_inputs;
 use crate::callgraph::{
     CallGraph, SymbolIndex, TestId, TestTarget, collect_unresolved_test_macro_crates,
     file_mod_prefix, impacted_crates_for_symbol_diff,
@@ -952,6 +953,14 @@ impl ResidentWorker {
             != self.cargo_config_hashes
     }
 
+    fn build_input_change(&self) -> Option<String> {
+        if self.cargo_config_changed() {
+            return Some("Cargo config (.cargo/config.toml) changed".into());
+        }
+        let curr = self.state.current_build_inputs();
+        diff_build_inputs(&self.state.build_inputs, &curr)
+    }
+
     /// Refresh call graph, workspace extras, and macro audit after absorbing body-only or
     /// test-only edits so newly added callees, includes, or macros are never missed on
     /// subsequent edits (NEW P0 stale call graph fix).
@@ -981,7 +990,7 @@ impl ResidentWorker {
     /// and re-parsing all unchanged workspace files. Falls back to `refresh_full()`
     /// if any manifest changed, any file disappeared, or any parse fails.
     fn refresh_after_fallback(&mut self) -> Result<Vec<String>, String> {
-        if self.cargo_config_changed() {
+        if self.build_input_change().is_some() {
             return self.refresh_full();
         }
         let mut changed_files: Vec<(PathBuf, BTreeSet<String>)> = Vec::new();
@@ -1078,13 +1087,13 @@ impl ResidentWorker {
         &self,
         scope_crates: Option<&BTreeSet<String>>,
     ) -> Result<ScanChanges, String> {
-        if self.cargo_config_changed() {
+        if let Some(reason) = self.build_input_change() {
             return Ok(ScanChanges {
                 updated_fps: Vec::new(),
                 edited_crates: Vec::new(),
                 changed_fn_details: Vec::new(),
                 changed_tests: Vec::new(),
-                fallback: Some("Cargo config (.cargo/config.toml) changed".into()),
+                fallback: Some(reason),
             });
         }
         let mut updated_fps = Vec::new();
@@ -1306,7 +1315,7 @@ impl ResidentWorker {
             // crates reference them, run scoped `cargo check -p ...` instead of `--workspace`.
             // Skip full workspace SymbolIndex rebuild on single-crate workspaces.
             let (new_symbols, scoped) =
-                if self.state.crates.len() > 1 && !self.cargo_config_changed() {
+                if self.state.crates.len() > 1 && self.build_input_change().is_none() {
                 let ns = SymbolIndex::build(&self.state);
                 let impacted = impacted_crates_for_symbol_diff(&self.symbols, &ns);
                 let mut sc: Vec<String> = edited_crates.clone();
@@ -3116,7 +3125,7 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
-        let config_changed = self.cargo_config_changed();
+        let config_changed = self.build_input_change().is_some();
         let affected = if ok && refresh_state {
             if config_changed && !self.state.rustc_invocations.is_empty() {
                 let _ = run_cargo_check_with_capture(&self.root);
@@ -3128,6 +3137,11 @@ impl ResidentWorker {
                 self.affected_crates(&changed)
             }
         } else {
+            if ok {
+                // Baseline `cargo test` may generate `Cargo.lock`; sync build inputs
+                // with the workspace state that `cargo test` just verified as green.
+                self.state.build_inputs = self.state.current_build_inputs();
+            }
             BTreeSet::new()
         };
         let is_full_for_scope = scope.package.is_some() || scoped_crates.is_empty();
@@ -5347,6 +5361,78 @@ mod tests {
             res.tests_failed.iter().any(|t| t == "tests::test_a"),
             "expected tests::test_a to fail, got {:?}",
             res.tests_failed
+        );
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn daemon_fails_closed_on_cargo_toml_build_rs_and_new_target_dirs() {
+        let uniq = format!(
+            "carnage-daemon-build-inputs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = "[package]\nname = \"demo_d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn answer() -> i32 { let unused = 1; 42 }\n",
+        )
+        .unwrap();
+
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+        let warm = harness.check().unwrap();
+        assert!(warm.ok);
+        assert_eq!(warm.mode, "daemon-no-change");
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            format!("{manifest}\n[lints.rust]\nunused_variables = \"deny\"\n"),
+        )
+        .unwrap();
+        let scan_manifest = harness.0.scan_changes_for(None).unwrap();
+        assert!(
+            scan_manifest
+                .fallback
+                .as_deref()
+                .is_some_and(|r| r.contains("Cargo.toml")),
+            "expected Cargo.toml fallback, got {:?}",
+            scan_manifest.fallback
+        );
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        harness.0.state.build_inputs = harness.0.state.current_build_inputs();
+        assert_eq!(harness.check().unwrap().mode, "daemon-no-change");
+
+        fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
+        let scan_build = harness.0.scan_changes_for(None).unwrap();
+        assert!(
+            scan_build
+                .fallback
+                .as_deref()
+                .is_some_and(|r| r.contains("build.rs")),
+            "expected build.rs fallback, got {:?}",
+            scan_build.fallback
+        );
+        fs::remove_file(ws.join("build.rs")).unwrap();
+        harness.0.state.build_inputs = harness.0.state.current_build_inputs();
+
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(ws.join("tests/new_broken.rs"), "#[test] fn t() {}\n").unwrap();
+        let scan_test = harness.0.scan_changes_for(None).unwrap();
+        assert!(
+            scan_test
+                .fallback
+                .as_deref()
+                .is_some_and(|r| r.contains("tests")),
+            "expected tests/ fallback, got {:?}",
+            scan_test.fallback
         );
 
         let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));

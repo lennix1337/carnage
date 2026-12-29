@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod build_inputs;
 pub mod callgraph;
 pub mod check;
 pub mod cli;

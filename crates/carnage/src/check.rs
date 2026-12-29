@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
+use crate::build_inputs::diff_build_inputs;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::workspace::{
     CapturedRustc, CrateInfo, WorkspaceState, ensure_cache_dir, read_file_stamp,
@@ -249,6 +250,11 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
     };
 
     let gate_t0 = Instant::now();
+    let curr_build_inputs = state.current_build_inputs();
+    if let Some(reason) = diff_build_inputs(&state.build_inputs, &curr_build_inputs) {
+        return cold_full_check(&root, &reason, total_t0, color);
+    }
+
     let mut edited_crates = Vec::new();
     let mut edited_files_by_crate: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut changed_fns = Vec::new();

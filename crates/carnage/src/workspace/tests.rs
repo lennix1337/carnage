@@ -68,6 +68,7 @@ fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
         file_to_crate: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
         stamps: BTreeMap::new(),
+        build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations,
     };
 
@@ -131,6 +132,7 @@ fn captured_rustc_for_edited_files_scopes_lib_edits_and_fails_closed() {
         file_to_crate: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
         stamps: BTreeMap::new(),
+        build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations,
     };
 
@@ -271,6 +273,7 @@ fn workspace_state_save_is_atomic_and_leaves_no_tmp_files() {
         file_to_crate: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
         stamps: BTreeMap::new(),
+        build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations: BTreeMap::new(),
     };
     state.save().unwrap();

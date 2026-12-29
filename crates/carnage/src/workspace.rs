@@ -7,6 +7,9 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 use syn::visit::Visit;
 
+use crate::build_inputs::{
+    BuildInputSnapshot, filter_build_env, tracked_file_paths, tracked_target_dirs,
+};
 use crate::gate::{FileFingerprint, fingerprint_source};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +345,8 @@ pub struct WorkspaceState {
     pub fingerprints: BTreeMap<PathBuf, FileFingerprint>,
     #[serde(default)]
     pub stamps: BTreeMap<PathBuf, FileStamp>,
+    #[serde(default)]
+    pub build_inputs: BuildInputSnapshot,
     #[serde(default)]
     pub rustc_invocations: BTreeMap<String, CapturedRustc>,
 }
@@ -731,6 +736,9 @@ impl WorkspaceState {
             }
         }
 
+        let manifest_dirs: Vec<PathBuf> = crates.values().map(|c| c.manifest_dir.clone()).collect();
+        let build_inputs = collect_build_inputs(&meta.workspace_root, &manifest_dirs);
+
         Ok(Self {
             root: meta.workspace_root,
             target_dir: meta.target_directory,
@@ -738,8 +746,16 @@ impl WorkspaceState {
             file_to_crate,
             fingerprints,
             stamps,
+            build_inputs,
             rustc_invocations,
         })
+    }
+
+    /// Collect the current build-input snapshot for this workspace.
+    pub fn current_build_inputs(&self) -> BuildInputSnapshot {
+        let manifest_dirs: Vec<PathBuf> =
+            self.crates.values().map(|c| c.manifest_dir.clone()).collect();
+        collect_build_inputs(&self.root, &manifest_dirs)
     }
 
     pub fn transitive_rdeps(&self, crate_name: &str) -> Vec<String> {
@@ -1180,6 +1196,34 @@ fn collect_rs_entries(
         }
     }
     Ok(())
+}
+
+pub fn collect_build_inputs(root: &Path, manifest_dirs: &[PathBuf]) -> BuildInputSnapshot {
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let mut files = BTreeMap::new();
+    for path in tracked_file_paths(root, manifest_dirs, cargo_home.as_deref()) {
+        files.insert(path.clone(), read_file_stamp(&path));
+    }
+
+    let mut target_dirs = BTreeMap::new();
+    for dir in tracked_target_dirs(manifest_dirs) {
+        let mut names = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+        }
+        target_dirs.insert(dir, names);
+    }
+
+    BuildInputSnapshot {
+        files,
+        target_dirs,
+        env: filter_build_env(std::env::vars()),
+    }
 }
 
 #[cfg(test)]

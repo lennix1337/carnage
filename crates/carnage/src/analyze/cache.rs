@@ -267,6 +267,7 @@ pub(super) fn try_load_meta_cache(
         file_to_crate: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
         stamps: BTreeMap::new(),
+        build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations: BTreeMap::new(),
     };
     let dep_audit = DependencyAudit {

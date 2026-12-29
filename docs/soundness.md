@@ -56,6 +56,7 @@ The workspace unit tests (`cargo test --workspace`), driver tests (`cargo +night
 | `macro_rules!` edit | Triggers `fallback-full` | Yes |
 | Nested `impl` inside private body | Triggers `fallback-full` | Yes |
 | Syntax error | Fails closed to `cargo` | Yes |
+| `Cargo.toml`, `Cargo.lock`, `.cargo/config[.toml]`, `rust-toolchain[.toml]`, `build.rs`, new `tests/` or `src/bin/` target, or `RUSTFLAGS` / `CARGO_PROFILE_DEV_*` edit | Fails closed to `fallback-full` (`build_inputs.rs`, `0.30 ms` release `gate_ms` p50; adapted from [`t3dotgg/lust-lang`](https://github.com/t3dotgg/lust-lang) §1.1 full build-input graph key) | Yes |
 
 ## 4. Current PoC Limits and Next Frontier
 
