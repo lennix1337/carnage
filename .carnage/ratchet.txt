@@ -23,6 +23,7 @@ dep clap_builder
 dep clap_lex
 dep condtype
 dep constant_time_eq
+dep cpufeatures
 dep cranelift-bforest
 dep cranelift-bitset
 dep cranelift-codegen
@@ -46,6 +47,7 @@ dep hashbrown
 dep indexmap
 dep itoa
 dep libc
+dep linux-raw-sys
 dep log
 dep mach2
 dep memchr

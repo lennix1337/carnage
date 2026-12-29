@@ -119,6 +119,13 @@ fn clone_tree_never_shares_inodes_and_isolates_mutations() {
     assert_eq!(files, 1);
     #[cfg(target_os = "macos")]
     assert_eq!(method, CloneMethod::ApfsClonefile);
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        method,
+        CloneMethod::LinuxFiclone | CloneMethod::KernelCopy
+    ));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = method;
 
     let dst_file = dst.join("debug/build/serde/abc/out.rlib");
     assert_eq!(fs::read(&dst_file).unwrap(), b"original-immutable-bytes");

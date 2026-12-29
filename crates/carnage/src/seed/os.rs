@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::{CloneMethod, measure_tree, read_seed_meta};
+use super::CloneMethod;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -57,6 +57,7 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String
 
 #[cfg(target_os = "macos")]
 fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String> {
+    use super::{measure_tree, read_seed_meta};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -104,24 +105,25 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
                 stack.push((s_path, d_path));
             } else if meta.is_file() {
                 let mut cloned = false;
-                if try_ficlone {
-                    if let (Ok(sf), Ok(df)) = (fs::File::open(&s_path), fs::File::create(&d_path)) {
-                        // SAFETY: FICLONE takes src_fd as an ioctl integer arg on valid open fds.
-                        let rc = unsafe { libc::ioctl(df.as_raw_fd(), FICLONE, sf.as_raw_fd()) };
-                        if rc == 0 {
-                            let _ = fs::set_permissions(&d_path, meta.permissions());
-                            used_ficlone = true;
-                            cloned = true;
-                        } else {
-                            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                            if errno == libc::EOPNOTSUPP
-                                || errno == libc::EXDEV
-                                || errno == libc::EINVAL
-                            {
-                                try_ficlone = false;
-                            }
-                            let _ = fs::remove_file(&d_path);
+                #[allow(clippy::disallowed_types)]
+                if try_ficlone
+                    && let (Ok(sf), Ok(df)) = (fs::File::open(&s_path), fs::File::create(&d_path))
+                {
+                    // SAFETY: FICLONE takes src_fd as an ioctl integer arg on valid open fds.
+                    let rc = unsafe { libc::ioctl(df.as_raw_fd(), FICLONE, sf.as_raw_fd()) };
+                    if rc == 0 {
+                        let _ = fs::set_permissions(&d_path, meta.permissions());
+                        used_ficlone = true;
+                        cloned = true;
+                    } else {
+                        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if errno == libc::EOPNOTSUPP
+                            || errno == libc::EXDEV
+                            || errno == libc::EINVAL
+                        {
+                            try_ficlone = false;
                         }
+                        let _ = fs::remove_file(&d_path);
                     }
                 }
                 if !cloned {
@@ -148,6 +150,7 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
     Ok((CloneMethod::KernelCopy, files))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     let mut files = 0usize;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
