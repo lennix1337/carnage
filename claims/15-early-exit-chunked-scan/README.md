@@ -2,10 +2,10 @@
 
 - **Tier:** `fast` (VectorWare / Non-Simple Loop SIMD Floor)
 - **Origin:** Non-simple early-exit loops (`find_byte`, JSON structural delimiter scanning `"`, `\`, `< 0x20`) in `#![forbid(unsafe_code)]` Rust
-- **Status:** Tracked programmatically in `claims_bench` (`15-early-exit-chunked-scan`)
+- **Status:** `claims_bench` tracks this claim programmatically as `15-early-exit-chunked-scan`.
 
 ## Hypothesis
-When a search loop returns early on the first matching byte (`if b == needle { return Some(i); }`), LLVM cannot auto-vectorize the scalar loop because each iteration has a speculative exit branch. Scanning 16-byte chunks via `as_chunks::<16>()` with a branchless chunk-hit mask (`any |= ...`) lets LLVM emit NEON vector comparisons and run **3x–4x faster** with zero `unsafe`.
+Each iteration of a scalar early-exit search loop contains a speculative exit branch (`return Some(i)`). This branch prevents LLVM from auto-vectorizing the loop. Scanning 16-byte chunks with `as_chunks::<16>()` and a branchless chunk-hit mask (`any |= ...`) removes the per-byte branch. LLVM emits NEON vector comparisons and runs **3x–4x faster** with zero `unsafe` code.
 
 ## Before / After
 ```rust
@@ -28,12 +28,14 @@ for (ci, c) in chunks.iter().enumerate() {
 ```
 
 ## Proof Method
-1. Runs both an early-exit single-byte scan (`16 MiB`, match at last byte) and an early-exit JSON delimiter scan (`"` / `\` / `< 0x20`, `16 MiB`, match at last byte) in `#![forbid(unsafe_code)]` Rust.
-2. Verifies exact index parity across empty, head, chunk-boundary (`15`/`16`/`17`), tail, and not-found inputs in unit tests.
-3. Measures real millisecond speedup for both single-byte and 3-condition JSON delimiter scans.
+1. The benchmark runs an early-exit single-byte scan on `16 MiB` with the match at the last byte.
+2. The benchmark also runs an early-exit JSON delimiter scan (`"`, `\`, `< 0x20`) on `16 MiB` with the match at the last byte.
+3. Both benchmarks compile in `#![forbid(unsafe_code)]` Rust.
+4. Unit tests verify exact index parity across empty, head, chunk-boundary (`15`/`16`/`17`), tail, and not-found inputs.
+5. The benchmark measures the millisecond speedup for both the single-byte scan and the 3-condition JSON delimiter scan.
 
-## Falsification Condition (When This Stops Holding)
-This claim fails if LLVM learns to auto-vectorize scalar early-exit loops natively so `as_chunks::<16>()` drops below 1.8x faster on both single-byte and JSON delimiter scans.
+## Falsification Condition (When This Claim Fails)
+This claim fails if LLVM auto-vectorizes scalar early-exit loops natively. Specifically, the claim fails if `as_chunks::<16>()` measures less than 1.8x faster on both the single-byte and JSON delimiter scans.
 
 ## Reproduce
 ```bash

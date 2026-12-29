@@ -7,12 +7,12 @@
 
 ## Hypothesis
 
-Runtime integer division (`x / w`, `sum / count`) inside a nested inner loop issues non-pipelined scalar `udiv` instructions and prevents LLVM auto-vectorization. Hoisting tile boundaries `[lo..hi)` outside the inner loop and replacing `/ denom` with a precomputed `u32` Granlund-Montgomery fixed-point reciprocal (`shift = 16 + d.ilog2()`, `recip = (1u32 << shift).div_ceil(d)`) removes every inner division, unlocks 32-wide safe NEON `mul.4s` + `ushr.4s` via `as_chunks::<32>()`, preserves bit-exact parity for all `n <= 32767` and `d in 1..=65535`, and delivers at least **2.5x** speedup (over **20x** on Apple M5 Ultra).
+Runtime integer division (`x / w`, `sum / count`) inside a nested inner loop issues non-pipelined scalar `udiv` instructions. These scalar divisions prevent LLVM from auto-vectorizing the loop. Precomputing tile boundaries `[lo..hi)` hoists tile index division outside the inner loop. A precomputed `u32` Granlund-Montgomery fixed-point reciprocal (`shift = 16 + d.ilog2()`, `recip = (1u32 << shift).div_ceil(d)`) replaces `/ denom`. Together, these two changes remove every division from the inner loop. With `as_chunks::<32>()`, LLVM emits 32-wide safe NEON `mul.4s` and `ushr.4s` instructions. The fixed-point multiply preserves bit-exact parity for all `n <= 32767` and `d in 1..=65535`. This optimization achieves at least a **2.5x** speedup and exceeds **20x** on Apple M5 Ultra.
 
 ## Real-World Evidence (`spacetime`)
 
-- `src/vision/metrics.rs::sharpness_grid`: Hoisting `tx = (x * 8) / w` into precomputed tile spans sped up the 4K tile sharpness pass **3.3x**.
-- `src/fast_tiff.rs::downsample_rows_u8`: Replacing per-pixel `/ count` with a precomputed fixed-point reciprocal + 24-thread scaling cut 12K→2K downsample from `18.55 ms` to `8.61 ms` (**2.15x**, bit-exact checksum `1306434`).
+- `src/vision/metrics.rs::sharpness_grid`: Hoisting `tx = (x * 8) / w` into precomputed tile spans accelerated the 4K tile sharpness pass by **3.3x**.
+- `src/fast_tiff.rs::downsample_rows_u8`: Replacing per-pixel `/ count` with a precomputed fixed-point reciprocal and 24-thread scaling reduced the 12K→2K downsample from `18.55 ms` to `8.61 ms`. This **2.15x** gain preserved the bit-exact checksum `1306434`.
 
 ## Before vs After
 
@@ -42,4 +42,4 @@ for tx in 0..tiles {
 
 ## Falsification Condition
 
-Fails if `tile_energy_and_norm_hoisted` differs from `tile_energy_and_norm_naive` on any tile bucket or pixel, or if the measured speedup drops below `2.5x`.
+This claim fails if `tile_energy_and_norm_hoisted` differs from `tile_energy_and_norm_naive` on any tile bucket or pixel. It also fails if the measured speedup is under `2.5x`.

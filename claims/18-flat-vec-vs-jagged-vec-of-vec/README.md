@@ -2,5 +2,5 @@
 
 - **Pack:** `fast` (`hot`)
 - **Rule:** `hot <file>::<item>::jagged_vec`
-- **Hardware physics:** A jagged `Vec<Vec<T>>` allocates one heap block per row and chases pointers across cache lines. A flat `data: Vec<T>` plus `offsets: Vec<u32>` uses two contiguous buffers and saturates the hardware prefetcher.
+- **Hardware physics:** A jagged `Vec<Vec<T>>` allocates one heap block for each row. Reading the rows chases pointers across separate cache lines. A flat `data: Vec<T>` buffer with an `offsets: Vec<u32>` index uses two contiguous allocations. Sequential reads across those buffers saturate the hardware prefetcher.
 - **Verification:** `cargo run --release --bin claims_bench -- --filter 18`

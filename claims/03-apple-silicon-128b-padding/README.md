@@ -3,10 +3,13 @@
 - **Tier:** `fast` (Apple Silicon Physics Floor)
 - **Rule:** `hot <file>::<item>::unpadded_shared_atomic` and `hot <file>::<fn>::unaligned_atomic_array`
 - **Origin:** Apple M-series 128-byte cache-line physics (`make-it-better` Layer 5)
-- **Status:** Tracked programmatically in `claims_bench` (`03-apple-silicon-128b-padding`)
+- **Status:** `claims_bench` verifies `03-apple-silicon-128b-padding`.
 
 ## Hypothesis
-Threads incrementing adjacent `AtomicU64` counters suffer severe cache-line bouncing. On Apple Silicon (`hw.cachelinesize = 128`), 2 threads within one cluster see 64-byte L1D coherence, whereas 8+ threads spanning core clusters hit 128-byte L2 coherence where x86 64-byte padding stalls ~3x behind `#[repr(align(128))]`.
+Threads that increment adjacent `AtomicU64` counters cause repeated cache-line transfers.
+On Apple Silicon (`hw.cachelinesize = 128`), 2 threads in one core cluster share 64-byte L1D coherence.
+When 8+ threads span multiple core clusters, the CPU enforces 128-byte L2 coherence.
+Under L2 coherence, x86 64-byte padding stalls at ~3x the latency of `#[repr(align(128))]`.
 
 ## Before / After
 ```rust
@@ -21,14 +24,17 @@ struct Separated { a: Padded128, b: Padded128 }
 ```
 
 ## Proof Method
-1. Spawns `min(8, cores)` OS threads performing 12,000,000 `fetch_add(1, Relaxed)` operations each on:
-   - Unpadded (`8B` stride)
-   - 64-byte aligned (`64B` stride, x86 assumption)
-   - 128-byte aligned (`128B` stride, Apple Silicon L2 line)
-2. Verifies exact final sums per counter and measures ns/op for all three layouts.
+1. The benchmark spawns `min(8, cores)` OS threads that each execute 12,000,000 `fetch_add(1, Relaxed)` operations.
+2. Each run tests three memory layouts:
+   - The unpadded layout (`8B` stride).
+   - The 64-byte aligned layout (`64B` stride, x86 assumption).
+   - The 128-byte aligned layout (`128B` stride, Apple Silicon L2 line).
+3. The test verifies exact final sums for every counter and measures ns/op for all three layouts.
 
-## Falsification Condition (When This Stops Holding)
-This claim fails on 128-byte cache-line hardware if `128B` is not at least 2x faster than unpadded (`8B`), or if future hardware coherence eliminates false-sharing latency between adjacent lines. On 64-byte x86 CPUs, `64B` is expected to match `128B`.
+## Falsification Condition
+This claim fails on 128-byte cache-line hardware if `128B` is less than 2x faster than unpadded (`8B`).
+This claim also fails if future hardware coherence eliminates false-sharing latency between adjacent lines.
+On 64-byte x86 CPUs, `64B` matches `128B`.
 
 ## Reproduce
 ```bash

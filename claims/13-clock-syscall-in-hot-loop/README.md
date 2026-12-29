@@ -1,11 +1,11 @@
-# Claim 13: Striding Clock Reads Eliminates Hot-Poll Time-Syscall Tax
+# Claim 13: Striding Clock Reads Eliminates the Hot-Poll Time-Syscall Tax
 
 - **Tier:** `fast` (Zero-Wait Hardware Floor)
 - **Origin:** StarLift commits `00ea8010f` (*skip GUI tick and clock reads on empty serial peek*) and `31b5b9e5f` (*pace virtual clock reads*)
-- **Status:** Tracked programmatically in `claims_bench` (`13-clock-syscall-in-hot-loop`)
+- **Status:** `claims_bench` tracks this claim programmatically as `13-clock-syscall-in-hot-loop`.
 
 ## Hypothesis
-Calling `SystemTime::now()` or `Instant::now()` on every iteration of a hot polling loop pays a timer-read/vDSO tax on every empty poll. Checking the clock every 64th poll (strided check) cuts loop overhead dramatically while keeping deadline checks sub-microsecond.
+A hot polling loop pays a timer-read or vDSO cost when it calls `SystemTime::now()` or `Instant::now()` on every empty poll. A strided check reads the clock on every 64th poll. This stride reduces the loop overhead. Each deadline check stays sub-microsecond.
 
 ## Before / After
 ```rust
@@ -22,11 +22,13 @@ for i in 0..n {
 ```
 
 ## Proof Method
-1. Runs 500,000 empty poll iterations checking `Instant::now() >= deadline` on every iteration vs striding `(i & 63) == 0`.
-2. Verifies identical completion behavior and measures ns/poll speedup against the probed host clock-read floor.
+1. The benchmark runs 500,000 empty poll iterations that check `Instant::now() >= deadline` on every iteration.
+2. The benchmark compares that loop against a strided loop that checks `(i & 63) == 0`.
+3. The test verifies identical completion behavior for both loops.
+4. The benchmark measures the `ns/poll` speedup against the probed host clock-read floor.
 
-## Falsification Condition (When This Stops Holding)
-This claim fails if `Instant::now()` drops to ~1 cycle (matching a single integer mask) so striding yields less than 3x speedup.
+## Falsification Condition (When This Claim Fails)
+This claim fails if `Instant::now()` takes ~1 cycle (matching a single integer mask) and striding yields less than a 3x speedup.
 
 ## Reproduce
 ```bash

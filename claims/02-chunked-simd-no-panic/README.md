@@ -1,13 +1,16 @@
-# Claim 02: Chunked/Striped Kernels Erase Panic Symbols and Vectorize Non-Simple Loops
+# Claim 02: Chunked and Striped Kernels Erase Panic Symbols and Vectorize Complex Loops
 
 - **Tier:** `fast` (VectorWare Hardware Floor)
 - **Origin:** VectorWare (*Beating CUDA with Ordinary Rust*)
-- **Status:** Tracked programmatically in `claims_bench` (`02-chunked-simd-no-panic`)
+- **Status:** `claims_bench` verifies `02-chunked-simd-no-panic`.
 
 ## Hypothesis
-On trivial elementwise loops (`out[i] = a[i].max(b[i])`), modern LLVM (`rustc 1.101.0`) already auto-vectorizes scalar CPU code after hoisting the bounds check — though it still emits `core::panicking::panic_bounds_check`.
+On simple elementwise loops (`out[i] = a[i].max(b[i])`), LLVM in `rustc 1.101.0` auto-vectorizes scalar CPU code after hoisting the bounds check.
+However, LLVM still emits `core::panicking::panic_bounds_check` for that scalar loop.
 
-On **non-simple** real-world loops where LLVM cannot auto-vectorize scalar code — loop-carried recurrences (Smith-Waterman DP) and early-exit delimiter scans (JSON/HTTP parsing) — structuring the loop with `as_chunks::<16>()` in `#![forbid(unsafe_code)]` Rust both **erases `panic_bounds_check` symbols (`1 -> 0`)** AND unlocks **3x–15x** SIMD speedups.
+LLVM fails to auto-vectorize scalar code on loop-carried recurrences (Smith-Waterman DP) and early-exit delimiter scans (JSON and HTTP parsing).
+Structuring these loops with `as_chunks::<16>()` in `#![forbid(unsafe_code)]` Rust erases `panic_bounds_check` symbols (`1 -> 0`).
+This chunked layout also achieves 3x to 15x SIMD speedups.
 
 ## Before / After
 ```rust
@@ -37,11 +40,15 @@ for ((ca, cb), co) in a.as_chunks::<16>().0.iter()
 ```
 
 ## Proof Method
-1. Compiles both DP kernels inside `#![forbid(unsafe_code)]` libraries with `rustc --emit=obj -C opt-level=3 -C codegen-units=1` and checks `nm -u` for `panicking` symbols (`scalar >= 1`, `striped == 0`).
-2. Benchmarks 16M-cell Smith-Waterman-style DP (verifies transposed parity) and a 16 MiB early-exit JSON delimiter scan (`"` / `\` / `< 0x20`).
+1. The benchmark compiles both DP kernels inside `#![forbid(unsafe_code)]` libraries with `rustc --emit=obj -C opt-level=3 -C codegen-units=1`.
+2. The test inspects `nm -u` output for `panicking` symbols and requires `scalar >= 1` and `striped == 0`.
+3. The benchmark runs a 16M-cell Smith-Waterman-style DP and verifies transposed parity.
+4. The benchmark runs a 16 MiB early-exit JSON delimiter scan (`"`, `\`, and `< 0x20`).
 
-## Falsification Condition (When This Stops Holding)
-This claim fails if `dp_striped_16` emits any `panicking` symbol, if striped DP drops below 5x faster than scalar DP, or if chunked JSON delimiter scanning drops below 2x faster than scalar early-exit scanning.
+## Falsification Condition
+This claim fails if `dp_striped_16` emits any `panicking` symbol.
+This claim also fails if striped DP is less than 5x faster than scalar DP.
+This claim also fails if chunked JSON delimiter scanning is less than 2x faster than scalar early-exit scanning.
 
 ## Reproduce
 ```bash

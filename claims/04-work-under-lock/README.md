@@ -1,11 +1,12 @@
 # Claim 04: Computing Outside the Lock Eliminates Multi-Core Contention Stalls
 
 - **Tier:** `fast` (Zero-Wait Execution)
-- **Origin:** StarLift D3D12/host lock-wait fixes (`098f8f333`, `6bf117f2d`) + SpacetimeDB lock contention
-- **Status:** Tracked programmatically in `claims_bench` (`04-work-under-lock`)
+- **Origin:** StarLift D3D12/host lock-wait fixes (`098f8f333`, `6bf117f2d`) and SpacetimeDB lock contention
+- **Status:** `claims_bench` verifies `04-work-under-lock`.
 
 ## Hypothesis
-Running CPU-bound preparation work (hashing, compiling, or transforming data) while holding a shared `Mutex` serializes all worker threads. Computing unlocked and acquiring the lock only for the final map insert restores parallel scaling.
+Running CPU-bound preparation work (hashing, compiling, or transforming data) inside a shared `Mutex` serializes all worker threads.
+Computing the result unlocked and acquiring the lock only for the final map insert restores parallel scaling.
 
 ## Before / After
 ```rust
@@ -20,12 +21,13 @@ shared.lock().unwrap().insert(key, digest);
 ```
 
 ## Proof Method
-1. Spawns 4 worker threads executing identical compute-and-insert workloads under both patterns.
-2. Verifies both runs produce the exact same final map contents.
-3. Measures total wall time and parallel speedup ratio.
+1. The benchmark spawns 4 worker threads that execute identical compute-and-insert workloads under both patterns.
+2. The test verifies that both runs produce identical final map contents.
+3. The benchmark measures total wall time and the parallel speedup ratio.
 
-## Falsification Condition (When This Stops Holding)
-This claim fails on multi-core hosts (`>= 4` cores) if unlocked preparation is less than 2x faster than holding the lock during compute, or on 1-core hosts where no parallel execution exists.
+## Falsification Condition
+This claim fails on multi-core hosts (`>= 4` cores) if unlocked preparation is less than 2x faster than locked compute.
+This claim does not apply to 1-core hosts because 1-core hosts lack parallel execution.
 
 ## Reproduce
 ```bash

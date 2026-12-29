@@ -1,11 +1,13 @@
 # Claim 06: Hoisted Reusable Buffers Eliminate Hot-Loop Heap Allocations
 
 - **Tier:** `fast` (Work & Memory Floor)
-- **Origin:** TigerStyle static/pre-allocated buffers + Zig explicit allocation
-- **Status:** Tracked programmatically in `claims_bench` (`06-zero-alloc-hot-loop`)
+- **Origin:** TigerStyle static/pre-allocated buffers and Zig explicit allocation
+- **Status:** `claims_bench` verifies `06-zero-alloc-hot-loop`.
 
 ## Hypothesis
-Calling `format!()` or allocating a new `String`/`Vec` inside a hot loop triggers one heap allocation and free per iteration. Hoisting a single `String::with_capacity` outside the loop and calling `.clear()` hits **0** heap allocations inside the loop and runs significantly faster.
+Calling `format!()` or creating a new `String` or `Vec` inside a hot loop triggers one heap allocation and free per iteration.
+Hoisting one `String::with_capacity` outside the loop and calling `.clear()` performs **0** heap allocations inside the loop.
+This buffer reuse reduces loop runtime.
 
 ## Before / After
 ```rust
@@ -25,12 +27,13 @@ for i in 0..n {
 ```
 
 ## Proof Method
-1. Uses a counting `#[global_allocator]` wrapper inside `claims_bench` to count exact heap allocations during 200,000 loop iterations.
-2. Verifies byte-identical checksums between both loops.
-3. Proves hoisted buffer performs **0** allocations in the loop (vs `200,000` for `format!()`) and measures speedup.
+1. A counting `#[global_allocator]` wrapper inside `claims_bench` counts exact heap allocations during 200,000 loop iterations.
+2. The test verifies byte-identical checksums between both loops.
+3. The benchmark confirms **0** loop allocations for the hoisted buffer versus `200,000` for `format!()`, and measures the speedup.
 
-## Falsification Condition (When This Stops Holding)
-This claim fails if `buf.clear()` allocates > 0 times inside the loop, or if a future Rust/LLVM escape-analysis pass promotes `format!()` buffers onto the stack and drops allocation count to 0.
+## Falsification Condition
+This claim fails if `buf.clear()` allocates `> 0` times inside the loop.
+This claim also fails if a future Rust or LLVM escape-analysis pass stack-allocates `format!()` buffers with 0 heap allocations.
 
 ## Reproduce
 ```bash

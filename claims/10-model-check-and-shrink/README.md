@@ -1,11 +1,13 @@
 # Claim 10: Exhaustive Model Checking and Shrinking Beat Sleep-Based Tests in Speed and Bug Discovery
 
 - **Tier:** `proven` (Falsification & Model Checking)
-- **Origin:** Blood `verify` + shrinking ([airlock.rs](../../examples/src/airlock.rs), [shrinking.rs](../../examples/src/shrinking.rs)) + zero `test_sleep`
-- **Status:** Tracked programmatically in `claims_bench` (`10-model-check-and-shrink`)
+- **Origin:** Blood `verify`, shrinking ([airlock.rs](../../examples/src/airlock.rs), [shrinking.rs](../../examples/src/shrinking.rs)), and zero `test_sleep`
+- **Status:** `claims_bench` verifies `10-model-check-and-shrink`.
 
 ## Hypothesis
-Running an exhaustive BFS model check on a compact TCB state machine (`Airlock`) and a seeded property fuzzer + delta-debug shrinker (`Vault`) discovers and minimizes multi-step invariant violations in microseconds — thousands of times faster than even one 10 ms `std::thread::sleep` test.
+An exhaustive BFS model check on a compact TCB state machine (`Airlock`) discovers multi-step invariant violations in microseconds.
+A seeded property fuzzer and delta-debug shrinker (`Vault`) minimizes those failures to short traces.
+Both techniques run thousands of times faster than a single 10 ms `std::thread::sleep` test.
 
 ## Before / After
 ```rust
@@ -20,12 +22,15 @@ assert_eq!(shrinking::find_and_shrink_counterexample(0xBEEF, 2000).unwrap().len(
 ```
 
 ## Proof Method
-1. Runs `blood_examples::airlock::explore` on both safe (`interlock: true`) and buggy (`interlock: false`, verifies exact 4-step shortest counterexample) models.
-2. Runs `blood_examples::shrinking::find_and_shrink_counterexample(0xBEEF, 2000)` and verifies exact 3-step minimal bug trace.
-3. Benchmarks combined model-check + shrink latency against a single 10 ms sleep-based test (`> 1,000x` speedup).
+1. The test runs `blood_examples::airlock::explore` on the safe model (`interlock: true`) and the buggy model (`interlock: false`).
+2. For the buggy `Airlock` model, the test verifies the exact 4-step shortest counterexample.
+3. The test runs `blood_examples::shrinking::find_and_shrink_counterexample(0xBEEF, 2000)` and verifies the exact 3-step minimal bug trace.
+4. The benchmark compares combined model-check and shrink latency against a single 10 ms sleep-based test (`> 1,000x` speedup).
 
-## Falsification Condition (When This Stops Holding)
-This claim fails if combined BFS + shrinking exceeds 1 ms on this finite TCB model, or if it fails to find the 4-step `Airlock` bug or 3-step `Vault` counterexample. Larger unbounded state spaces require Kani, Verus, or Shuttle instead of naive BFS.
+## Falsification Condition
+This claim fails if combined BFS and shrinking latency exceeds 1 ms on this finite TCB model.
+This claim also fails if the suite misses the 4-step `Airlock` bug or the 3-step `Vault` counterexample.
+Larger unbounded state spaces require Kani, Verus, or Shuttle instead of plain BFS.
 
 ## Reproduce
 ```bash

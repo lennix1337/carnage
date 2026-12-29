@@ -1,10 +1,10 @@
 # Falsifiable Engineering Claims (`claims/`)
 
-Every ratchet rule rests on a testable belief about compilers, hardware, or failure modes. Compilers improve, silicon changes, and beliefs expire.
+Every ratchet rule encodes a testable belief about compilers, hardware, or failure modes. Compilers change. Hardware changes. Unverified beliefs expire.
 
-This directory documents each claim alongside a programmatic proof benchmark ([claims_bench](../examples/src/bin/claims_bench/main.rs)) and an append-only time-series log ([history.jsonl](history.jsonl)). If any claim stops holding on a new `rustc` version or CPU, `claims_bench` exits non-zero, flags `FLIP!`, and names the exact falsified claim.
+This directory pairs each claim with a proof benchmark ([claims_bench](../examples/src/bin/claims_bench/main.rs)) and an append-only time-series log ([history.jsonl](history.jsonl)). When a claim fails on a new `rustc` version or CPU, `claims_bench` exits non-zero. It prints `FLIP!` and names the falsified claim.
 
-## Run & Track Over Time
+## Run and Track Over Time
 
 ```bash
 # Run all 35 claims in release mode (exit 0 = all proven, non-zero = falsified):
@@ -83,16 +83,17 @@ Targets portable vector lane width and zero-panic codegen so one Rust loop satur
 <!-- BENCH_TABLE_END -->
 
 ## Empirical Revisions Already Captured
-1. **Claim 02 (`rustc 1.101.0`):** On trivial elementwise `max(a, b)`, LLVM already auto-vectorizes scalar loops after hoisting the bounds check (leaving 1 `panic_bounds_check` symbol). On non-simple loops — loop-carried Smith-Waterman DP and early-exit JSON delimiter scans — LLVM stalls on scalar code, while `as_chunks::<16>()` erases `panic_bounds_check` (`1 -> 0`) and delivers **3x–15x** safe SIMD speedups.
-2. **Claim 03 (Apple M5 Ultra):** Two threads inside one core cluster see 64-byte L1D coherence. Eight threads spanning clusters hit 128-byte L2 coherence where x86 `64B` padding stalls **2x–4x** behind `128B`, and unpadded `8B` stalls **30x+**.
-3. **Claim 05 (Apple M5 Ultra):** A single floating-point accumulator capped SoA at `14.6 GiB/s` (Layer 4 `fadd` latency bound). Unrolling into 4 independent accumulators (`as_chunks::<4>()`) breaks the dependency chain and lifts SoA toward the host memory-bandwidth floor.
-4. **Claim 14 (Apple M5 Ultra):** One CPU core caps at `~64–89 GB/s` (~6–8% of total DRAM; `10 Super` cores hit `~85–89 GB/s` while `20 Performance` cores cap at `~60 GB/s`). Sharding across all 30 cores with dynamic 4 MiB chunk stealing reaches `~453–486 GB/s`, while saturating the full `> 1 TB/s` DRAM ceiling (`1,033–1,063 GB/s`) uses Metal GPU `MTLResourceStorageModeShared` unified memory with zero PCIe copies.
+
+1. **Claim 02 (`rustc 1.101.0`):** On elementwise `max(a, b)`, LLVM auto-vectorizes a scalar loop after hoisting the bounds check. That scalar loop still retains 1 `panic_bounds_check` symbol. On loop-carried Smith-Waterman DP and early-exit JSON delimiter scans, LLVM emits scalar code. Using `as_chunks::<16>()` removes `panic_bounds_check` (`1 -> 0`) and achieves **3x–15x** safe SIMD speedups.
+2. **Claim 03 (Apple M5 Ultra):** Two threads inside one core cluster share 64-byte L1D coherence. Eight threads across clusters hit 128-byte L2 coherence. On that L2 boundary, x86 `64B` padding runs **2x–4x** slower than `128B`, and unpadded `8B` runs **30x+** slower.
+3. **Claim 05 (Apple M5 Ultra):** A single floating-point accumulator limited SoA to `14.6 GiB/s` because of the Layer 4 `fadd` latency chain. Unrolling into 4 independent accumulators (`as_chunks::<4>()`) breaks that chain and approaches the host memory-bandwidth floor.
+4. **Claim 14 (Apple M5 Ultra):** One CPU core reaches `~64–89 GB/s`, which equals ~6–8% of total DRAM bandwidth. The `10 Super` cores reach `~85–89 GB/s` each, while the `20 Performance` cores reach `~60 GB/s` each. Sharding across all 30 cores with dynamic 4 MiB chunk stealing reaches `~453–486 GB/s`. Reaching the full `> 1 TB/s` DRAM ceiling (`1,033–1,063 GB/s`) requires Metal GPU `MTLResourceStorageModeShared` unified memory with zero PCIe copies.
 5. **Lessons from Applying Claims to `spacetime` (Apple M5 Ultra, `rustc 1.101.0`):**
-   - **Safe `as_chunks::<64>()` matches `unsafe` NEON and beats hand-written `u64` SWAR:** On byte and CRLF scans, `as_chunks::<64>()` with `hit |= u8::from(b == needle)` hits `85–110 GB/s` (matching hand-written NEON `84 GB/s` and beating 4-way `u64` SWAR `54 GB/s` by `1.6x–2.0x` with zero `unsafe`).
-   - **Register-spill trap on over-unrolled `f64` loops (`roi_blur_and_anisotropy`):** Manually unrolling 5 `[f64; 4]` accumulators with unsliced indexing regressed runtime from `3.68 ms` to `6.02 ms` (`0.61x`). Pre-slicing exact row spans and accumulating row-local `f32` sums (widened to `f64` once per row) dropped runtime to `2.61 ms` (`1.41x` faster than baseline).
-   - **Heterogeneous `10S+20P` thread caps (`fast_tiff`):** Hardcoding `.clamp(1, 8)` worker threads leaves ~70% of 30-core Apple Silicon bandwidth idle; scaling with dynamic chunk stealing closes the gap.
+   - **Safe `as_chunks::<64>()` matches `unsafe` NEON and beats hand-written `u64` SWAR:** On byte and CRLF scans, `as_chunks::<64>()` with `hit |= u8::from(b == needle)` reaches `85–110 GB/s` with zero `unsafe`. That throughput matches hand-written NEON (`84 GB/s`) and beats 4-way `u64` SWAR (`54 GB/s`) by `1.6x–2.0x`.
+   - **Register-spill trap on over-unrolled `f64` loops (`roi_blur_and_anisotropy`):** Manually unrolling 5 `[f64; 4]` accumulators with unsliced indexing increased runtime from `3.68 ms` to `6.02 ms` (`0.61x`). Pre-slicing exact row spans and summing row-local `f32` values into `f64` once per row reduced runtime to `2.61 ms` (`1.41x` faster than baseline).
+   - **Heterogeneous `10S+20P` thread caps (`fast_tiff`):** Hardcoding `.clamp(1, 8)` worker threads leaves ~70% of 30-core Apple Silicon bandwidth idle. Scaling across all cores with dynamic chunk stealing eliminates that gap.
 6. **Falsified on Apple M5 Ultra (Not Claimed):**
-   - Branching linear scan over a slice at `N = 16` did not reliably beat `HashMap` (`0.71x–1.23x`).
-   - Eytzinger BFS layout was slower than standard `partition_point` at 256 KiB (`0.80x–0.94x`).
-   - `std::sync::RwLock` was **3.1x–3.8x slower** than `std::sync::Mutex` on short 99%-read critical sections (reader-count atomic ping-pong on 128 B L2); use a Seqlock (Claim 30) for small `Copy` snapshots or `Mutex` otherwise.
-   - `#[cold] #[inline(never)]` slow-path extraction measured `0.97x–0.98x` (LLVM 21 already outlines cold paths on M5 Ultra).
+   - A branching linear scan over a slice at `N = 16` did not reliably beat `HashMap` (`0.71x–1.23x`).
+   - An Eytzinger BFS layout ran slower than standard `partition_point` at 256 KiB (`0.80x–0.94x`).
+   - `std::sync::RwLock` ran **3.1x–3.8x slower** than `std::sync::Mutex` on short 99%-read critical sections because reader-count atomics bounce on 128 B L2 lines. Use a Seqlock (Claim 30) for small `Copy` snapshots, or use `Mutex` for larger data.
+   - Extracting a slow path with `#[cold] #[inline(never)]` measured `0.97x–0.98x` because LLVM 21 already outlines cold paths on M5 Ultra.

@@ -2,10 +2,10 @@
 
 - **Tier:** `fast` (Layer 5 OS/Syscall Floor)
 - **Origin:** Physics Floor Layer 5 (1 syscall per batch vs 1 syscall per record)
-- **Status:** Tracked programmatically in `claims_bench` (`17-buffered-io-vs-syscall-storm`)
+- **Status:** `claims_bench` tracks this claim programmatically as `17-buffered-io-vs-syscall-storm`.
 
 ## Hypothesis
-Writing small records directly to a `std::fs::File` issues one `write(2)` OS syscall per record (~0.5–2 us kernel crossing each). Wrapping the file in `BufWriter::with_capacity(64 * 1024, file)` coalesces 20,000 writes into a handful of 64 KiB syscalls and runs **10x+ faster** while producing byte-identical output.
+Writing small records directly to a `std::fs::File` issues one `write(2)` OS syscall per record. Each kernel crossing costs `~0.5–2 us`. Wrapping the file in `BufWriter::with_capacity(64 * 1024, file)` coalesces 20,000 writes into about 8 syscalls of 64 KiB each. The buffered writer runs **10x+ faster**. Both writers produce byte-identical output.
 
 ## Before / After
 ```rust
@@ -23,11 +23,12 @@ w.flush()?;
 ```
 
 ## Proof Method
-1. Writes 20,000 × 24-byte records (~480 KiB) directly to a temp file (`File::write_all`) vs via `BufWriter::with_capacity(64 * 1024, file)` + `flush()`.
-2. Verifies byte-for-byte file equality between both outputs.
-3. Measures real wall-clock speedup.
+1. The benchmark writes 20,000 × 24-byte records (~480 KiB) directly to a temporary file with `File::write_all`.
+2. The benchmark writes the same records through `BufWriter::with_capacity(64 * 1024, file)` and calls `flush()`.
+3. The test verifies byte-for-byte equality between the two output files.
+4. The benchmark measures the wall-clock speedup.
 
-## Falsification Condition (When This Stops Holding)
+## Falsification Condition (When This Claim Fails)
 This claim fails if `BufWriter` is less than 5x faster than unbuffered per-record `File::write_all` on 20,000 small writes.
 
 ## Reproduce

@@ -1,11 +1,13 @@
-# Claim 07: Typed `Result` Prevents Lock-Poison Cascades and Cuts Error Cost
+# Claim 07: Typed `Result` Prevents Lock-Poison Cascades and Reduces Error Cost
 
 - **Tier:** `safe` (Crash & Lock-Poison Hygiene)
-- **Origin:** SpacetimeDB worker panic & `Mutex` poisoning (`table.rs:1790`) + Blood `fails`
-- **Status:** Tracked programmatically in `claims_bench` (`07-typed-result-vs-panic-poison`)
+- **Origin:** SpacetimeDB worker panic and `Mutex` poisoning (`table.rs:1790`) plus Blood `fails`
+- **Status:** `claims_bench` verifies `07-typed-result-vs-panic-poison`.
 
 ## Hypothesis
-Calling `.unwrap()` while holding a `std::sync::Mutex` poisons the lock on a single bad input and cascades failures to every subsequent valid request. Returning a typed `Result<T, E>` keeps the lock unpoisoned (100% survival of subsequent requests) and handles errors orders of magnitude faster than `catch_unwind`.
+Calling `.unwrap()` while holding a `std::sync::Mutex` poisons the lock on one bad input and breaks every later valid request.
+Returning a typed `Result<T, E>` keeps the lock unpoisoned so 100% of later valid requests succeed.
+A typed `Result<T, E>` also returns errors in nanoseconds instead of unwinding the stack through `catch_unwind`.
 
 ## Before / After
 ```rust
@@ -23,12 +25,15 @@ pub fn lookup_typed(t: &Mutex<BTreeMap<u32, u64>>, k: u32) -> Result<u64, Lookup
 ```
 
 ## Proof Method
-1. Triggers 1 missing-key lookup on a shared `Mutex<BTreeMap>` under `catch_unwind` (before) vs `Result` (after), followed by 100 valid lookups.
-2. Verifies the panic path poisons the lock (`0/100` subsequent `.lock().unwrap()` calls survive) while the typed path completes `100/100` valid lookups.
-3. Benchmarks error-handling latency (`catch_unwind` panic vs typed `Result::Err`).
+1. The benchmark triggers 1 missing-key lookup on a shared `Mutex<BTreeMap>` using `catch_unwind` (before) or `Result` (after).
+2. The benchmark then runs 100 valid lookups against the same mutex.
+3. The test verifies that the panic path poisons the lock (`0/100` later `.lock().unwrap()` calls survive).
+4. The test verifies that the typed path completes `100/100` valid lookups.
+5. The benchmark measures error-handling latency for `catch_unwind` panics against typed `Result::Err` returns.
 
-## Falsification Condition (When This Stops Holding)
-This claim stops holding for poisoning only if the codebase replaces `std::sync::Mutex` with a non-poisoning mutex and guarantees atomic rollback on unwind, or if stack unwinding approaches nanosecond `Result` speed.
+## Falsification Condition
+The poisoning claim fails only if the codebase replaces `std::sync::Mutex` with a non-poisoning mutex and guarantees atomic rollback on unwind.
+The latency claim fails only if stack unwinding matches nanosecond `Result` speed.
 
 ## Reproduce
 ```bash

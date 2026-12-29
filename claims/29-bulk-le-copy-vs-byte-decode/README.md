@@ -2,5 +2,5 @@
 
 - **Scope:** `general`
 - **Rule:** `hot <file>::<fn>::push_from_le_bytes`
-- **Hardware physics:** Decoding a 32 MiB sensor or wire plane one `u16::from_le_bytes` `Vec::push` at a time checks capacity and writes one element per iteration. Pre-allocating the output slice and decoding 32-element `as_chunks::<64>()` / `as_chunks_mut::<32>()` blocks hits `117–126 GB/s` traffic (~85–96% of 1-core copy floor) with zero `unsafe`.
+- **Hardware physics:** A per-element `u16::from_le_bytes` loop with `Vec::push` decodes a 32 MiB sensor or wire plane one element at a time. Each iteration checks vector capacity and writes a single element. Pre-allocating the output slice removes per-element capacity checks. A 32-element block loop over `as_chunks::<64>()` and `as_chunks_mut::<32>()` reaches `117–126 GB/s` of memory traffic with zero `unsafe` code. This rate matches ~85–96% of the 1-core copy floor.
 - **Verification:** `cargo run --release --bin claims_bench -- --filter 29`
