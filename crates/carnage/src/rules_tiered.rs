@@ -18,7 +18,8 @@ use std::fmt::Write as _;
 
 use floor_rules::{
     UseAliases, collect_use_metadata, expand_arch_path, expr_is_mpsc_channel_call,
-    expr_uses_mpsc_rx, is_vendor_simd_arch, is_vendor_simd_symbol, type_is_mpsc_receiver,
+    expr_uses_mpsc_rx, is_vendor_simd_arch, is_vendor_simd_symbol,
+    struct_has_adjacent_unpadded_sync_fields, type_is_mpsc_receiver,
     type_is_mutex_around_mpsc_receiver,
 };
 
@@ -97,96 +98,6 @@ fn policy_lint(entry: &syn::Meta) -> bool {
     )
 }
 
-fn has_repr_c_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        if !a.path().is_ident("repr") {
-            return false;
-        }
-        let s: String = a
-            .meta
-            .to_token_stream()
-            .to_string()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        s.contains("(C)") || s.contains("(C,") || s.contains(",C)") || s.contains(",C,")
-    })
-}
-
-fn type_is_cache_padded_wrapper(ty: &Type) -> bool {
-    match ty {
-        Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| {
-            let id = seg.ident.to_string();
-            matches!(
-                id.as_str(),
-                "CachePadded" | "CacheLinePadded" | "Padded" | "Aligned" | "Aligned64" | "Aligned128"
-            )
-        }),
-        Type::Group(g) => type_is_cache_padded_wrapper(&g.elem),
-        Type::Paren(p) => type_is_cache_padded_wrapper(&p.elem),
-        _ => false,
-    }
-}
-
-fn type_is_explicit_cache_pad(ty: &Type) -> bool {
-    if let Type::Array(arr) = ty {
-        let elem_bytes = match arr.elem.as_ref() {
-            Type::Path(tp) => match tp
-                .path
-                .segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .as_deref()
-            {
-                Some("u8" | "i8") => 1usize,
-                Some("u16" | "i16") => 2,
-                Some("u32" | "i32") => 4,
-                Some("u64" | "i64" | "usize" | "isize") => 8,
-                Some("u128" | "i128") => 16,
-                _ => 0,
-            },
-            _ => 0,
-        };
-        if elem_bytes > 0
-            && let Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Int(n),
-                ..
-            }) = &arr.len
-            && let Ok(count) = n.base10_parse::<usize>()
-        {
-            return count.saturating_mul(elem_bytes) >= 128;
-        }
-    }
-    false
-}
-
-fn type_contains_sync_primitive(ty: &Type) -> bool {
-    if type_is_cache_padded_wrapper(ty) {
-        return false;
-    }
-    let s = ty.to_token_stream().to_string();
-    s.contains("Atomic") || s.contains("Mutex") || s.contains("RwLock")
-}
-
-fn struct_has_adjacent_unpadded_sync_fields(node: &ItemStruct) -> bool {
-    let repr_c = has_repr_c_attr(&node.attrs);
-    let mut sync_count = 0usize;
-    let mut seen_sync_since_pad = false;
-    let mut has_unseparated_pair = false;
-    for f in &node.fields {
-        if type_contains_sync_primitive(&f.ty) {
-            sync_count += 1;
-            if seen_sync_since_pad {
-                has_unseparated_pair = true;
-            }
-            seen_sync_since_pad = true;
-        } else if repr_c && type_is_explicit_cache_pad(&f.ty) {
-            seen_sync_since_pad = false;
-        }
-    }
-    sync_count >= 2 && has_unseparated_pair
-}
-
 fn type_is_boxed_collection(ty: &Type) -> Option<(&'static str, &'static str)> {
     let compact: String = ty
         .to_token_stream()
@@ -254,6 +165,7 @@ struct TieredVisitor<'a> {
     crate_name: &'a str,
     rel_file: &'a str,
     current_fn: Option<String>,
+    in_async: bool,
     loop_depth: usize,
     spawn_loop_depth: usize,
     cold: bool,
@@ -325,6 +237,9 @@ impl<'a> TieredVisitor<'a> {
     }
 
     fn check_call(&mut self, path: &str, call: &ExprCall) {
+        if self.live() && self.in_async && floor_rules::is_blocking_in_async_call(path) {
+            self.report("live", "blocking_in_async");
+        }
         match path {
             "std::thread::sleep" | "thread::sleep" | "tokio::time::sleep"
                 if self.live() && self.loop_depth > 0 =>
@@ -408,6 +323,7 @@ impl<'a> TieredVisitor<'a> {
     fn function(&mut self, attrs: &[Attribute], sig: &syn::Signature, block: &Block) {
         let prev_test = self.in_test_scope;
         let prev_fn = self.current_fn.replace(sig.ident.to_string());
+        let outer_async = std::mem::replace(&mut self.in_async, sig.asyncness.is_some());
         self.in_test_scope |= is_test_attr(attrs);
         self.check_allow_attrs(attrs);
         if self.pure_core() {
@@ -476,6 +392,7 @@ impl<'a> TieredVisitor<'a> {
         self.cold = cold;
         self.returning = returning;
         self.current_fn = prev_fn;
+        self.in_async = outer_async;
         self.in_test_scope = prev_test;
     }
 
@@ -708,6 +625,12 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         let outer = std::mem::replace(&mut self.order_independent, false);
         syn::visit::visit_expr_closure(self, node);
         self.order_independent = outer;
+    }
+
+    fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        let outer_async = std::mem::replace(&mut self.in_async, true);
+        syn::visit::visit_expr_async(self, node);
+        self.in_async = outer_async;
     }
 
     fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
@@ -982,7 +905,12 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         }
         let outer = self.cold;
         self.cold |= tail == "Err" || tail.ends_with("::Err");
+        let outer_async = self.in_async;
+        if floor_rules::is_blocking_offload_call(&tail) {
+            self.in_async = false;
+        }
         syn::visit::visit_expr_call(self, node);
+        self.in_async = outer_async;
         self.cold = outer;
     }
 
@@ -1364,6 +1292,7 @@ pub fn audit_tiered_file(
         options,
         in_test_scope: options.test,
         current_fn: None,
+        in_async: false,
         loop_depth: 0,
         spawn_loop_depth: 0,
         cold: false,

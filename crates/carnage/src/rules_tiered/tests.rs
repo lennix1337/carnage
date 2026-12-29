@@ -1462,3 +1462,71 @@ struct Padded128 {
         "128-byte pad separates adjacent atomics cleanly: {pairs:?}"
     );
 }
+
+#[test]
+fn live_blocking_in_async_flags_sync_os_calls_and_allows_offload_and_async_apis() {
+    let src = r#"
+pub async fn bad_sleep() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+pub async fn bad_fs() -> std::io::Result<String> {
+    std::fs::read_to_string("a.txt")
+}
+
+pub fn sync_with_async_block() -> impl std::future::Future<Output = ()> {
+    async {
+        let _ = std::net::TcpStream::connect("127.0.0.1:80");
+    }
+}
+
+pub async fn ok_offloaded() {
+    let _ = tokio::task::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = std::fs::read_to_string("a.txt");
+    });
+}
+
+pub async fn ok_async_apis() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let _ = tokio::fs::read_to_string("a.txt").await;
+}
+
+pub fn ok_sync_fn() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _ = std::fs::read_to_string("a.txt");
+}
+
+#[test]
+fn ok_test_async_block() {
+    let _ = async {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+}
+"#;
+    let live = TieredOptions {
+        live: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        pack_keys(src, live),
+        BTreeSet::from([
+            "live lib.rs::bad_sleep::blocking_in_async".into(),
+            "live lib.rs::bad_fs::blocking_in_async".into(),
+            "live lib.rs::sync_with_async_block::blocking_in_async".into(),
+        ])
+    );
+
+    let ws = WorkspaceTiers {
+        disable: BTreeSet::from(["blocking_in_async".into()]),
+        ..Default::default()
+    };
+    let toggles = EffectiveToggles::for_crate(&ws, &CrateMeta::default());
+    assert!(!toggles.keep_tiered_key(
+        "live lib.rs::bad_fs::blocking_in_async",
+        false,
+        false,
+        true,
+        false
+    ));
+}

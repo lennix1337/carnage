@@ -576,6 +576,7 @@ const SAFE_RULES: &[&str] = &[
 
 const LIVE_RULES: &[&str] = &[
     "sleep_in_loop",
+    "blocking_in_async",
     "work_under_lock",
     "await_under_lock",
     "untrusted_capacity",
@@ -583,6 +584,153 @@ const LIVE_RULES: &[&str] = &[
     "unbounded_channel",
     "mutex_around_mpsc_receiver",
 ];
+
+/// Returns `true` when `path` is a synchronous OS/thread blocking call that
+/// stalls an async executor worker thread.
+///
+/// Attribution: adapted from `praveenperera/bloodlust` (`no_block`,
+/// <https://github.com/praveenperera/bloodlust>) as a zero-annotation static
+/// AST check without proc-macros or runtime dependencies.
+pub(super) fn is_blocking_in_async_call(path: &str) -> bool {
+    matches!(
+        path,
+        "std::thread::sleep"
+            | "thread::sleep"
+            | "std::thread::park"
+            | "thread::park"
+            | "File::open"
+            | "File::create"
+            | "std::fs::File::open"
+            | "std::fs::File::create"
+            | "std::net::TcpStream::connect"
+            | "TcpStream::connect"
+            | "std::net::TcpListener::bind"
+            | "TcpListener::bind"
+            | "std::net::UdpSocket::bind"
+            | "UdpSocket::bind"
+            | "std::os::unix::net::UnixStream::connect"
+            | "std::os::unix::net::UnixListener::bind"
+    ) || path.starts_with("std::fs::")
+        || matches!(
+            path,
+            "fs::read"
+                | "fs::read_to_string"
+                | "fs::write"
+                | "fs::copy"
+                | "fs::rename"
+                | "fs::remove_file"
+                | "fs::remove_dir"
+                | "fs::remove_dir_all"
+                | "fs::create_dir"
+                | "fs::create_dir_all"
+                | "fs::metadata"
+                | "fs::read_dir"
+                | "fs::canonicalize"
+        )
+}
+
+/// Returns `true` when `path` offloads its closure onto a dedicated blocking
+/// thread pool (`spawn_blocking`, `block_in_place`, `thread::spawn`).
+pub(super) fn is_blocking_offload_call(path: &str) -> bool {
+    path == "spawn_blocking"
+        || path.ends_with("::spawn_blocking")
+        || path == "block_in_place"
+        || path.ends_with("::block_in_place")
+        || path == "thread::spawn"
+        || path.ends_with("::thread::spawn")
+}
+
+fn has_repr_c_attr(attrs: &[syn::Attribute]) -> bool {
+    use quote::ToTokens;
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("repr") {
+            return false;
+        }
+        let s: String = a
+            .meta
+            .to_token_stream()
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        s.contains("(C)") || s.contains("(C,") || s.contains(",C)") || s.contains(",C,")
+    })
+}
+
+fn type_is_cache_padded_wrapper(ty: &Type) -> bool {
+    match ty {
+        Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| {
+            let id = seg.ident.to_string();
+            matches!(
+                id.as_str(),
+                "CachePadded" | "CacheLinePadded" | "Padded" | "Aligned" | "Aligned64" | "Aligned128"
+            )
+        }),
+        Type::Group(g) => type_is_cache_padded_wrapper(&g.elem),
+        Type::Paren(p) => type_is_cache_padded_wrapper(&p.elem),
+        _ => false,
+    }
+}
+
+fn type_is_explicit_cache_pad(ty: &Type) -> bool {
+    if let Type::Array(arr) = ty {
+        let elem_bytes = match arr.elem.as_ref() {
+            Type::Path(tp) => match tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .as_deref()
+            {
+                Some("u8" | "i8") => 1usize,
+                Some("u16" | "i16") => 2,
+                Some("u32" | "i32") => 4,
+                Some("u64" | "i64" | "usize" | "isize") => 8,
+                Some("u128" | "i128") => 16,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if elem_bytes > 0
+            && let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(n),
+                ..
+            }) = &arr.len
+            && let Ok(count) = n.base10_parse::<usize>()
+        {
+            return count.saturating_mul(elem_bytes) >= 128;
+        }
+    }
+    false
+}
+
+fn type_contains_sync_primitive(ty: &Type) -> bool {
+    use quote::ToTokens;
+    if type_is_cache_padded_wrapper(ty) {
+        return false;
+    }
+    let s = ty.to_token_stream().to_string();
+    s.contains("Atomic") || s.contains("Mutex") || s.contains("RwLock")
+}
+
+pub(super) fn struct_has_adjacent_unpadded_sync_fields(node: &syn::ItemStruct) -> bool {
+    let repr_c = has_repr_c_attr(&node.attrs);
+    let mut sync_count = 0usize;
+    let mut seen_sync_since_pad = false;
+    let mut has_unseparated_pair = false;
+    for f in &node.fields {
+        if type_contains_sync_primitive(&f.ty) {
+            sync_count += 1;
+            if seen_sync_since_pad {
+                has_unseparated_pair = true;
+            }
+            seen_sync_since_pad = true;
+        } else if repr_c && type_is_explicit_cache_pad(&f.ty) {
+            seen_sync_since_pad = false;
+        }
+    }
+    sync_count >= 2 && has_unseparated_pair
+}
 
 const VERIFY_RULES: &[&str] = &[
     "nondet_clock",
