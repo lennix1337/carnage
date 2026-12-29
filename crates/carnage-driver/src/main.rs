@@ -149,7 +149,7 @@ fn try_resolve_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: LocalDefId,
     callee_def_id: DefId,
-    args: ty::GenericArgs<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
 ) -> DefId {
     if tcx.dcx().has_errors().is_some()
         || args.has_non_region_infer()
@@ -158,7 +158,7 @@ fn try_resolve_callee<'tcx>(
     {
         return callee_def_id;
     }
-    let typing_env = ty::TypingEnv::post_typeck_through_borrowck(tcx, caller);
+    let typing_env = ty::TypingEnv::post_analysis(tcx, caller);
     match ty::Instance::try_resolve(tcx, typing_env, callee_def_id, args) {
         Ok(Some(inst)) => inst.def_id(),
         _ => callee_def_id,
@@ -196,12 +196,8 @@ fn extract_call_graph_and_sigs<'tcx>(
             .items()
             .into_sorted_stable_ord_by_key(|(id, _)| id)
         {
-            if let ty::FnDef(callee_def_id, args) = ty.kind() {
-                let resolved = if let Some(args) = args.no_bound_vars() {
-                    try_resolve_callee(tcx, local_def_id, callee_def_id, args)
-                } else {
-                    callee_def_id
-                };
+            if let &ty::FnDef(callee_def_id, args) = ty.kind() {
+                let resolved = try_resolve_callee(tcx, local_def_id, callee_def_id, args);
                 edges.insert((caller_path.clone(), tcx.def_path_str(resolved)));
             }
         }
@@ -308,7 +304,6 @@ impl Callbacks for BodyOnlyCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
         if let Some(v) = self.svh_override {
             OVERRIDE_SVH.store(v, Ordering::SeqCst);
-            config.opts.unstable_opts.metadata_crate_hash = false;
             config.opts.unstable_opts.cross_crate_inline_threshold =
                 rustc_session::config::InliningThreshold::Never;
             config.override_queries = Some(|_sess, providers| {
@@ -506,7 +501,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 graph_out: graph_out_c,
             };
             rustc_driver::catch_fatal_errors(|| {
-                rustc_driver::compiler_entrypoint(&args, &mut callbacks);
+                rustc_driver::run_compiler(&args, &mut callbacks);
             })
             .is_ok()
         });
