@@ -229,9 +229,6 @@ pub fn check_sig_and_body_eligibility(
     if sig.asyncness.is_some() {
         return Err("async fn");
     }
-    if sig.abi.is_some() {
-        return Err("non-Rust ABI");
-    }
     if has_non_lifetime_generics(&sig.generics) {
         return Err("generic fn");
     }
@@ -1273,6 +1270,35 @@ pub unsafe fn raw_len<'a>(s: &'a str) -> usize {
         assert_ne!(fp_base.interface_hash, fp_unsafe_removed.interface_hash);
         assert!(matches!(
             evaluate_gate(&fp_base, &fp_unsafe_removed),
+            GateDecision::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn extern_c_fn_is_eligible_for_body_isolation_and_abi_change_invalidates_interface_hash() {
+        let f_extern_c: ItemFn =
+            syn::parse_str("extern \"C\" fn cb(x: i32) -> i32 { x + 1 }").unwrap();
+        assert_eq!(check_fn_isolation_eligibility(&f_extern_c), Ok(()));
+
+        let base = "pub extern \"C\" fn cb(x: i32) -> i32 {\n    x + 1\n}\n";
+        let body_edit = "pub extern \"C\" fn cb(x: i32) -> i32 {\n    x + 2\n}\n";
+        let abi_edit = "pub extern \"system\" fn cb(x: i32) -> i32 {\n    x + 1\n}\n";
+
+        let fp_base = fingerprint_source(base).unwrap();
+        let fp_body = fingerprint_source(body_edit).unwrap();
+        let fp_abi = fingerprint_source(abi_edit).unwrap();
+
+        assert_eq!(fp_base.interface_hash, fp_body.interface_hash);
+        assert_eq!(
+            evaluate_gate(&fp_base, &fp_body),
+            GateDecision::BodyOnly {
+                changed_fns: vec!["cb".into()]
+            }
+        );
+
+        assert_ne!(fp_base.interface_hash, fp_abi.interface_hash);
+        assert!(matches!(
+            evaluate_gate(&fp_base, &fp_abi),
             GateDecision::Fallback { .. }
         ));
     }

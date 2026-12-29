@@ -176,6 +176,11 @@ fn resolve_in_items(
                         "function {qual_fn} is unsafe and not patch-eligible"
                     ));
                 }
+                if f.sig.abi.is_some() {
+                    return Err(format!(
+                        "function {qual_fn} has non-Rust ABI and is not patch-eligible"
+                    ));
+                }
                 check_fn_isolation_eligibility(f)
                     .map_err(|r| format!("function {qual_fn} is not patch-eligible: {r}"))?;
                 return Ok(f.clone());
@@ -1047,6 +1052,7 @@ fn transform_crate_lib(
         match item {
             Item::Fn(item_fn)
                 if item_fn.sig.unsafety.is_none()
+                    && item_fn.sig.abi.is_none()
                     && check_fn_isolation_eligibility(item_fn).is_ok() =>
             {
                 let fn_slot_spec = if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {

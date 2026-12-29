@@ -284,20 +284,35 @@ fn classify_io_path(segments: &[String]) -> Option<(&'static str, &'static str)>
     None
 }
 
-fn has_cross_crate_or_pub_glob(tree: &UseTree, is_pub: bool, depth: usize) -> bool {
+fn is_test_source_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("benches/")
+        || norm.contains("/benches/")
+        || file_name == "tests.rs"
+        || file_name.ends_with("_tests.rs")
+        || file_name.ends_with("_test.rs")
+        || (file_name.starts_with("test_") && file_name.ends_with(".rs"))
+}
+
+fn has_workspace_dep_glob(
+    tree: &UseTree,
+    leading: Option<&str>,
+    workspace_dep_lib_names: &BTreeSet<String>,
+) -> bool {
     match tree {
-        UseTree::Glob(_) => is_pub || depth > 0,
+        UseTree::Glob(_) => leading.is_some_and(|seg| workspace_dep_lib_names.contains(seg)),
         UseTree::Path(p) => {
             let ident = p.ident.to_string();
-            if !is_pub && depth == 0 && (ident == "super" || ident == "self" || ident == "crate") {
-                return false;
-            }
-            has_cross_crate_or_pub_glob(&p.tree, is_pub, depth + 1)
+            let next_leading = leading.unwrap_or(&ident);
+            has_workspace_dep_glob(&p.tree, Some(next_leading), workspace_dep_lib_names)
         }
         UseTree::Group(g) => g
             .items
             .iter()
-            .any(|sub| has_cross_crate_or_pub_glob(sub, is_pub, depth)),
+            .any(|sub| has_workspace_dep_glob(sub, leading, workspace_dep_lib_names)),
         _ => false,
     }
 }
@@ -359,6 +374,7 @@ struct AstAuditVisitor<'a> {
     rel_file: &'a str,
     rdeps: usize,
     skip_sans_io: bool,
+    workspace_dep_lib_names: &'a BTreeSet<String>,
     current_fn: Option<String>,
     isolated_fns: usize,
     unsafe_blocks: usize,
@@ -540,8 +556,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if is_test_attr(&node.attrs) {
             return;
         }
-        let is_pub = !matches!(node.vis, Visibility::Inherited);
-        if has_cross_crate_or_pub_glob(&node.tree, is_pub, 0) {
+        if has_workspace_dep_glob(&node.tree, None, self.workspace_dep_lib_names) {
             let line = node.span().start().line;
             self.velocity_hotspots.push(VelocityHotspot {
                 crate_name: self.crate_name.to_string(),
@@ -936,6 +951,12 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
 
     for (crate_name, info) in &state.crates {
         let rdeps = info.rdeps.len();
+        let workspace_dep_lib_names: BTreeSet<String> = state
+            .crates
+            .values()
+            .filter(|c| c.name != *crate_name)
+            .map(|c| c.lib_name.clone())
+            .collect();
         let mut crate_pub_items: usize = 0;
         let crate_root_rel = info
             .rs_files
@@ -963,10 +984,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 continue;
             };
 
-            let is_test_file = rel.ends_with("_test.rs")
-                || rel.ends_with("_tests.rs")
-                || rel.contains("/tests/");
-            if is_test_file {
+            if is_test_source_path(&rel) {
                 continue;
             }
             if src.lines().count() > MONOLITH_LINE_LIMIT {
@@ -980,6 +998,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 rel_file: &rel,
                 rdeps,
                 skip_sans_io,
+                workspace_dep_lib_names: &workspace_dep_lib_names,
                 current_fn: None,
                 isolated_fns: 0,
                 unsafe_blocks: 0,
@@ -1223,11 +1242,13 @@ mod tests {
             }
         "#;
         let parsed = syn::parse_file(src).unwrap();
+        let empty_ws_deps = BTreeSet::new();
         let mut visitor = AstAuditVisitor {
             crate_name: "demo",
             rel_file: "src/lib.rs",
             rdeps: 2,
             skip_sans_io: false,
+            workspace_dep_lib_names: &empty_ws_deps,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
@@ -1752,6 +1773,157 @@ mod tests {{
         assert_eq!(counts.get("monolith"), Some(&1));
         assert_eq!(counts.get("correctness"), Some(&2));
         assert_eq!(counts.get("perf"), Some(&1));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn glob_import_only_flags_other_workspace_crates() {
+        let ws_deps = BTreeSet::from(["other_ws_crate".to_string()]);
+        let safe_src = r#"
+            use std::arch::aarch64::*;
+            use MyEnum::*;
+            pub use types::*;
+            use external_crate::*;
+            use crate::local::*;
+            use super::parent::*;
+            use self::inner::*;
+        "#;
+        let parsed_safe = syn::parse_file(safe_src).unwrap();
+        let mut safe_visitor = AstAuditVisitor {
+            crate_name: "demo",
+            rel_file: "src/lib.rs",
+            rdeps: 1,
+            skip_sans_io: false,
+            workspace_dep_lib_names: &ws_deps,
+            current_fn: None,
+            isolated_fns: 0,
+            unsafe_blocks: 0,
+            panic_sites: 0,
+            unsafe_sites: BTreeSet::new(),
+            panic_locations: BTreeSet::new(),
+            correctness_sites: BTreeSet::new(),
+            perf_sites: BTreeSet::new(),
+            velocity_hotspots: Vec::new(),
+            io_hits: BTreeMap::new(),
+        };
+        for item in &parsed_safe.items {
+            safe_visitor.visit_item(item);
+        }
+        let safe_globs: Vec<_> = safe_visitor
+            .velocity_hotspots
+            .iter()
+            .filter(|h| h.fn_name == "<glob-import>")
+            .collect();
+        assert_eq!(
+            safe_globs.len(),
+            0,
+            "std/local/pub-local/external globs must not emit <glob-import>: {safe_globs:?}"
+        );
+
+        let ws_src = r#"
+            use other_ws_crate::*;
+        "#;
+        let parsed_ws = syn::parse_file(ws_src).unwrap();
+        let mut ws_visitor = AstAuditVisitor {
+            crate_name: "demo",
+            rel_file: "src/lib.rs",
+            rdeps: 1,
+            skip_sans_io: false,
+            workspace_dep_lib_names: &ws_deps,
+            current_fn: None,
+            isolated_fns: 0,
+            unsafe_blocks: 0,
+            panic_sites: 0,
+            unsafe_sites: BTreeSet::new(),
+            panic_locations: BTreeSet::new(),
+            correctness_sites: BTreeSet::new(),
+            perf_sites: BTreeSet::new(),
+            velocity_hotspots: Vec::new(),
+            io_hits: BTreeMap::new(),
+        };
+        for item in &parsed_ws.items {
+            ws_visitor.visit_item(item);
+        }
+        let ws_globs: Vec<_> = ws_visitor
+            .velocity_hotspots
+            .iter()
+            .filter(|h| h.fn_name == "<glob-import>")
+            .collect();
+        assert_eq!(
+            ws_globs.len(),
+            1,
+            "workspace crate glob import must emit 1 <glob-import> hotspot"
+        );
+    }
+
+    #[test]
+    fn is_test_source_path_and_analyze_skip_test_only_files() {
+        assert!(is_test_source_path("tests/integration.rs"));
+        assert!(is_test_source_path("crates/a/tests/integration.rs"));
+        assert!(is_test_source_path("benches/bench_main.rs"));
+        assert!(is_test_source_path("crates/a/benches/bench_main.rs"));
+        assert!(is_test_source_path("src/gpu/pipe/tests.rs"));
+        assert!(is_test_source_path("tests.rs"));
+        assert!(is_test_source_path("src/foo_tests.rs"));
+        assert!(is_test_source_path("src/foo_test.rs"));
+        assert!(is_test_source_path("src/test_helpers.rs"));
+
+        assert!(!is_test_source_path("src/lib.rs"));
+        assert!(!is_test_source_path("src/testing.rs"));
+        assert!(!is_test_source_path("src/attest.rs"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "carnage_test_source_path_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src/foo")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"test_skip_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub mod foo;\npub fn ok() -> usize { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/foo/mod.rs"),
+            "#[cfg(test)]\nmod tests;\npub fn bar() -> usize { 2 }\n",
+        )
+        .unwrap();
+
+        let mut test_file = String::from(
+            "use std::fs;\npub fn noisy_test_helper() { let _ = fs::read(\"x\").unwrap(); dbg!(1); }\n",
+        );
+        for _ in 0..1510 {
+            test_file.push_str("// pad\n");
+        }
+        fs::write(tmp.join("src/foo/tests.rs"), &test_file).unwrap();
+
+        let report = run_analyze(&tmp).unwrap();
+        assert!(
+            report.sans_io_hotspots.is_empty(),
+            "src/foo/tests.rs must emit 0 sans_io hotspots: {:?}",
+            report.sans_io_hotspots
+        );
+        assert!(
+            report.monolith_files.is_empty(),
+            "src/foo/tests.rs must emit 0 monolith hotspots: {:?}",
+            report.monolith_files
+        );
+        assert!(
+            report.panic_locations.is_empty(),
+            "src/foo/tests.rs must emit 0 panic hotspots: {:?}",
+            report.panic_locations
+        );
+        assert!(
+            report.correctness_sites.is_empty(),
+            "src/foo/tests.rs must emit 0 correctness::dbg hotspots: {:?}",
+            report.correctness_sites
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
