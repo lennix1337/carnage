@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use quote::ToTokens;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
@@ -25,7 +25,7 @@ use syn::{
     ExprPath, ExprWhile, File, ItemFn, ItemImpl, ItemMod, ItemStruct, Type, TypePath,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotFinding {
     pub crate_name: String,
     pub file: String,

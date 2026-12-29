@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{TokenStream, TokenTree};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use syn::parse::{ParseStream, Parser};
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Item, Meta, PathArguments, Stmt, Type, UseTree};
 
 macro_rules! inventory {
     ($($metric:ident),+ $(,)?) => {
-        #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+        #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
         pub struct UnsafeInventory {
             $(pub $metric: usize,)+
         }

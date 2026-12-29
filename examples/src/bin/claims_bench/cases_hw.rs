@@ -117,12 +117,22 @@ fn sum_col_major(grid: &[u32], rows: usize, cols: usize) -> u64 {
 }
 
 fn sum_row_major(grid: &[u32], rows: usize, cols: usize) -> u64 {
+    let mut lanes = [0u64; 16];
     let mut acc = 0u64;
     for r in 0..rows {
         let row = &grid[r * cols..(r + 1) * cols];
-        for &v in row {
+        let (chunks, rem) = row.as_chunks::<16>();
+        for c in chunks {
+            for j in 0..16 {
+                lanes[j] = lanes[j].wrapping_add(u64::from(c[j]));
+            }
+        }
+        for &v in rem {
             acc = acc.wrapping_add(u64::from(v));
         }
+    }
+    for l in lanes {
+        acc = acc.wrapping_add(l);
     }
     acc
 }

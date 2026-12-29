@@ -1649,3 +1649,67 @@ fn per_rule_toggles_work_end_to_end_in_analyze() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn analyze_cache_matches_cold_and_invalidates_on_edits() {
+    let tmp = std::env::temp_dir().join(format!(
+        "carnage_analyze_cache_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join("Cargo.toml"),
+        "[workspace]\n\
+         [workspace.metadata.carnage]\n\
+         packs = [\"fast\"]\n\
+         [package]\n\
+         name = \"cache_demo\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("src/lib.rs"), "pub fn ok(x: u32) -> u32 { x + 1 }\n").unwrap();
+
+    // 1. Cold run populates cache under ~/.cache/carnage/<ws-hash>/, never in workspace.
+    let cold = run_analyze(&tmp).unwrap();
+    assert!(!tmp.join(".carnage").exists());
+    let cache_dir = crate::workspace::ensure_cache_dir(&tmp).unwrap();
+    assert!(cache_dir.join("analyze_meta_v1.json").is_file());
+    assert!(cache_dir.join("analyze_ast_v1.json").is_file());
+
+    // 2. Warm cached run must match cold output byte-for-byte.
+    let warm = run_analyze(&tmp).unwrap();
+    assert_eq!(cold.ratchet_keys(), warm.ratchet_keys());
+    assert_eq!(cold.isolated_fns, warm.isolated_fns);
+    assert_eq!(cold.dep_count, warm.dep_count);
+
+    // 3. Editing a `.rs` file invalidates that file's AST cache entry immediately.
+    fs::write(
+        tmp.join("src/lib.rs"),
+        "pub fn ok(x: Option<u32>) -> u32 { x.unwrap() }\n",
+    )
+    .unwrap();
+    let edited = run_analyze(&tmp).unwrap();
+    assert!(
+        edited.ratchet_keys().iter().any(|k| k.starts_with("panic ")),
+        "expected panic key after edit: {:?}",
+        edited.ratchet_keys()
+    );
+
+    // 4. Adding a new `.rs` file is discovered even when Cargo.toml is unchanged.
+    fs::write(
+        tmp.join("src/extra.rs"),
+        "pub fn extra() { todo!(); }\n",
+    )
+    .unwrap();
+    let added = run_analyze(&tmp).unwrap();
+    assert!(
+        added.ratchet_keys().iter().any(|k| k.contains("extra.rs")),
+        "expected new file key: {:?}",
+        added.ratchet_keys()
+    );
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = fs::remove_dir_all(&tmp);
+}

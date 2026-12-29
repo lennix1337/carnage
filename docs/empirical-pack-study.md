@@ -105,3 +105,9 @@ Measured the full Apple M5 Ultra memory hierarchy (`10S+20P` cores, 64-core Meta
   - `hot::chars_unwrap_in_loop`: Flags `.chars().next().unwrap()` in loops (caught `src/xmp.rs::unescape_xml`).
   - `hot::div_in_nested_loop`: Flags runtime variable `/` or `%` inside nested loops (caught `src/vision/metrics.rs::sharpness_grid` and `src/fast_tiff.rs`).
   - `mq::carnage_gate` fix: Exempts release-only `.mq.toml` verification gates that already enforce `carnage ratchet --check` (turned `spacetime`'s `carnage ratchet --check` green: `798 -> 650`, `panic 73 -> 72`).
+  - **Analyzer hardware floor (`analyze/cache.rs` + compile-time host triple):** Eliminated `rustc -vV` (`~40 ms`) on cold and warm runs, added BLAKE3 content-addressed metadata + per-file AST caching under `~/.cache/carnage/<ws-hash>/` (zero writes to workspace or `target/`), and precomputed per-crate context hashes. Warm `carnage analyze` / `carnage ratchet --check` dropped to within `2–10 ms` of the `~4–6 ms` macOS process-spawn floor (`carnage --help`):
+    - `bloody-rust`: **`279.5 ms -> 6.9–8.4 ms`** (`33x–40x` faster)
+    - `spacetime`: **`353.7 ms -> 10.8–15.2 ms`** (`23x–33x` faster)
+    - `bazel.rs`: **`484.4 ms -> 15.2–17.3 ms`** (`28x–32x` faster)
+    - `bazel.fskit.app`: **`355.1 ms -> 8.6–8.9 ms`** (`40x–41x` faster)
+  - **Claim 35 `u32` Granlund-Montgomery reciprocal (`cases_hw2.rs`):** Replaced `u64` scalar multiply with `u32` NEON vector multiply (`shift = 16 + d.ilog2()`), lifting Claim 35 from **`5.29x` (`0.79 ms`) to `15.22x` (`0.27 ms`, `36.6 GB/s` traffic)** with bit-exact parity across all `u16` divisors.

@@ -479,7 +479,7 @@ impl WorkspaceState {
     }
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut entries =
         fs::read_dir(dir).map_err(|e| format!("read directory {}: {e}", dir.display()))?;
     collect_rs_entries(dir, &mut entries, out)

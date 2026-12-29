@@ -629,9 +629,10 @@ fn tile_energy_and_norm_hoisted(
     out: &mut [u16],
 ) -> [u64; 64] {
     let mut energy = [0u64; 64];
-    let d = u64::from(denom.max(1));
-    let half = denom / 2;
-    let recip = (1u64 << 32).div_ceil(d);
+    let d = denom.max(1);
+    let half = (d / 2) as u16;
+    let shift = 16 + d.ilog2();
+    let recip = (1u32 << shift).div_ceil(d);
     let x_bounds: Vec<usize> = (0..=tiles).map(|t| (t * w).div_ceil(tiles)).collect();
     for y in 0..h {
         let row_in = &luma[y * w..(y + 1) * w];
@@ -646,7 +647,7 @@ fn tile_energy_and_norm_hoisted(
             }
             let mut acc = 0u64;
             let start = if lo == 0 {
-                row_out[0] = (((u64::from(row_in[0]) + u64::from(half)) * recip) >> 32) as u16;
+                row_out[0] = ((u32::from(row_in[0] + half) * recip) >> shift) as u16;
                 1
             } else {
                 lo
@@ -654,14 +655,14 @@ fn tile_energy_and_norm_hoisted(
             let cur_s = &row_in[start..hi];
             let prev_s = &row_in[start - 1..hi - 1];
             let out_s = &mut row_out[start..hi];
-            let (cur_c, cur_t) = cur_s.as_chunks::<16>();
-            let (prev_c, prev_t) = prev_s.as_chunks::<16>();
-            let (out_c, out_t) = out_s.as_chunks_mut::<16>();
-            let mut lanes = [0u32; 16];
+            let (cur_c, cur_t) = cur_s.as_chunks::<32>();
+            let (prev_c, prev_t) = prev_s.as_chunks::<32>();
+            let (out_c, out_t) = out_s.as_chunks_mut::<32>();
+            let mut lanes = [0u32; 32];
             for ((cc, pc), oc) in cur_c.iter().zip(prev_c).zip(out_c) {
-                for j in 0..16 {
+                for j in 0..32 {
                     lanes[j] += u32::from(cc[j].abs_diff(pc[j]));
-                    oc[j] = (((u64::from(cc[j]) + u64::from(half)) * recip) >> 32) as u16;
+                    oc[j] = ((u32::from(cc[j] + half) * recip) >> shift) as u16;
                 }
             }
             for &v in &lanes {
@@ -669,7 +670,7 @@ fn tile_energy_and_norm_hoisted(
             }
             for ((&c, &p), o) in cur_t.iter().zip(prev_t).zip(out_t) {
                 acc += u64::from(c.abs_diff(p));
-                *o = (((u64::from(c) + u64::from(half)) * recip) >> 32) as u16;
+                *o = ((u32::from(c + half) * recip) >> shift) as u16;
             }
             tile_row[tx] += acc;
         }
@@ -720,19 +721,21 @@ pub(crate) fn run_claim_35() -> Result<ClaimResult, String> {
     let speedup = before_ms / after_ms.max(0.01);
     let passed = speedup >= 2.5;
 
+    let gbs = ((w * h * 4) as f64 / 1e9) / (after_ms / 1000.0).max(1e-9);
     Ok(ClaimResult {
         id: "35-hoisted-div-and-reciprocal-multiply".into(),
         tier: "fast".into(),
         passed,
         before_label: "nested /w + /denom".into(),
         before_value: round2(before_ms),
-        after_label: "hoisted spans + recip".into(),
+        after_label: "hoisted spans + u32 recip".into(),
         after_value: round2(after_ms),
         unit: "ms".into(),
         ratio: round2(speedup),
         ratio_meaning: "faster".into(),
-        evidence: "1920x1280 8x8 tile energy + norm (spacetime): zero inner udiv; bit-exact parity"
-            .into(),
+        evidence: format!(
+            "1920x1280 8x8 tile energy + norm (spacetime): {gbs:.1} GB/s traffic via u32 NEON recip; bit-exact"
+        ),
     })
 }
 
@@ -799,7 +802,14 @@ mod tests {
 
     #[test]
     fn test_35_hoisted_div_and_reciprocal_matches_naive() {
-        for (w, h, denom) in [(37usize, 29usize, 7u32), (64, 16, 3), (100, 17, 13)] {
+        for (w, h, denom) in [
+            (37usize, 29usize, 1u32),
+            (37, 29, 2),
+            (64, 16, 3),
+            (37, 29, 7),
+            (100, 17, 13),
+            (41, 19, 255),
+        ] {
             let luma: Vec<u16> = (0..w * h).map(|i| ((i * 257) & 0x3FFF) as u16).collect();
             let mut out_a = vec![0u16; w * h];
             let mut out_b = vec![0u16; w * h];

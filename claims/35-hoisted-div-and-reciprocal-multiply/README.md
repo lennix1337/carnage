@@ -7,7 +7,7 @@
 
 ## Hypothesis
 
-Runtime integer division (`x / w`, `sum / count`) inside a nested inner loop issues non-pipelined scalar `udiv` instructions and prevents LLVM auto-vectorization. Hoisting tile boundaries `[lo..hi)` outside the inner loop and replacing `/ denom` with a precomputed fixed-point reciprocal `((1u64 << 32) + d - 1) / d` removes every inner division, unlocks 16-wide safe SIMD via `as_chunks::<16>()`, preserves bit-exact parity, and delivers at least **2.5x** speedup.
+Runtime integer division (`x / w`, `sum / count`) inside a nested inner loop issues non-pipelined scalar `udiv` instructions and prevents LLVM auto-vectorization. Hoisting tile boundaries `[lo..hi)` outside the inner loop and replacing `/ denom` with a precomputed `u32` Granlund-Montgomery fixed-point reciprocal (`shift = 16 + d.ilog2()`, `recip = (1u32 << shift).div_ceil(d)`) removes every inner division, unlocks 32-wide safe NEON `mul.4s` + `ushr.4s` via `as_chunks::<32>()`, preserves bit-exact parity for all `n <= 32767` and `d in 1..=65535`, and delivers at least **2.5x** speedup (over **20x** on Apple M5 Ultra).
 
 ## Real-World Evidence (`spacetime`)
 

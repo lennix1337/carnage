@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use quote::ToTokens;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
@@ -25,7 +25,9 @@ use crate::tcb::{self, UnsafeInventory};
 use crate::workspace::WorkspaceState;
 use crate::{promises, proven};
 
-#[derive(Debug, Clone, Serialize)]
+mod cache;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VelocityHotspot {
     pub crate_name: String,
     pub file: String,
@@ -41,7 +43,7 @@ pub struct VelocityHotspot {
     pub suggestion: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SansIoHotspot {
     pub crate_name: String,
     pub file: String,
@@ -867,9 +869,47 @@ struct DependencyAudit {
     proc_macro_deps: usize,
     dep_names: BTreeSet<String>,
     proc_macro_names: BTreeSet<String>,
+    local_manifests: Vec<PathBuf>,
+}
+
+fn compile_time_host_triple() -> Option<&'static str> {
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        Some("x86_64-apple-darwin")
+    } else if cfg!(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu"
+    )) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(
+        target_arch = "aarch64",
+        target_os = "linux",
+        target_env = "gnu"
+    )) {
+        Some("aarch64-unknown-linux-gnu")
+    } else if cfg!(all(
+        target_arch = "x86_64",
+        target_os = "windows",
+        target_env = "msvc"
+    )) {
+        Some("x86_64-pc-windows-msvc")
+    } else if cfg!(all(
+        target_arch = "aarch64",
+        target_os = "windows",
+        target_env = "msvc"
+    )) {
+        Some("aarch64-pc-windows-msvc")
+    } else {
+        None
+    }
 }
 
 fn host_target_triple() -> Option<String> {
+    if let Some(triple) = compile_time_host_triple() {
+        return Some(triple.to_owned());
+    }
     let out = Command::new("rustc").arg("-vV").output().ok()?;
     if !out.status.success() {
         return None;
@@ -935,7 +975,13 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
     let mut proc_macro_deps = 0usize;
     let mut dep_names = BTreeSet::new();
     let mut proc_macro_names = BTreeSet::new();
+    let mut local_manifests = Vec::new();
     for pkg in val.get("packages")?.as_array()? {
+        if pkg.get("source").is_none_or(serde_json::Value::is_null)
+            && let Some(mp) = pkg.get("manifest_path").and_then(serde_json::Value::as_str)
+        {
+            local_manifests.push(PathBuf::from(mp));
+        }
         let id = pkg.get("id")?.as_str()?;
         if member_ids.contains(id) {
             continue;
@@ -976,6 +1022,7 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         proc_macro_deps,
         dep_names,
         proc_macro_names,
+        local_manifests,
     })
 }
 
@@ -1101,6 +1148,7 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
                 dep_names,
                 proc_macro_names: BTreeSet::new(),
                 transitive_deps: BTreeMap::new(),
+                local_manifests: Vec::new(),
             };
         }
     }
@@ -1124,6 +1172,7 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
         dep_names,
         proc_macro_names: BTreeSet::new(),
         transitive_deps: BTreeMap::new(),
+        local_manifests: Vec::new(),
     }
 }
 
@@ -1266,8 +1315,164 @@ fn audit_formal_dir(workspace: &Path, root: &str) -> std::io::Result<BTreeSet<St
     ))
 }
 
+struct CrateCtx<'a> {
+    manifest_dir: &'a Path,
+    is_core: bool,
+    audit_deps: bool,
+    name: &'a str,
+    rdeps: usize,
+    meta: crate::rules_tiered::CrateMeta,
+    dep_lib_names: BTreeSet<String>,
+    root_rel: String,
+    binary: bool,
+    root: &'a Path,
+    ctx_hash: [u8; 32],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_single_file(
+    ctx: &CrateCtx<'_>,
+    file_path: &Path,
+    rel: &str,
+    crate_rel: &str,
+    src: &str,
+    integration_test: bool,
+    check_proofs: bool,
+    ws_tiers: &crate::rules_tiered::WorkspaceTiers,
+) -> Result<cache::CachedFileResult, String> {
+    let mut out = cache::CachedFileResult::default();
+    let parsed = syn::parse_file(src).map_err(|e| format!("parse {}: {e}", file_path.display()))?;
+
+    if check_proofs {
+        let scan = proven::scan_proven_rust_file(rel, &parsed);
+        if scan.has_property_or_model_test {
+            out.has_proven_test = true;
+        }
+        out.tiered_safe_keys.extend(scan.ignored_proof_keys);
+    }
+    let is_test_src = integration_test || is_test_source_path(crate_rel);
+    if check_proofs && is_test_src {
+        return Ok(out);
+    }
+    let is_bin = ctx.binary || crate_rel.contains("/bin/") || crate_rel.ends_with("/main.rs");
+    let safe_tier = ws_tiers.safe;
+    let is_hot = ctx.meta.file_is_hot(rel);
+    let toggles = EffectiveToggles::for_crate(ws_tiers, &ctx.meta);
+    let run_safe = safe_tier || toggles.activates_safe();
+    let run_live = ws_tiers.live || toggles.activates_live();
+    let run_verify = ws_tiers.verify || toggles.activates_verify();
+    let run_hot = is_hot || toggles.activates_hot();
+    if run_safe || run_live || run_verify || ctx.meta.tcb || run_hot {
+        let (hot, safe) = audit_tiered_file(
+            ctx.name,
+            rel,
+            &parsed,
+            TieredOptions {
+                safe: run_safe,
+                live: run_live,
+                verify: run_verify,
+                tcb: ctx.meta.requires_forbid_unsafe(safe_tier),
+                allow_io: ctx.meta.file_allows_io(crate_rel),
+                test: is_test_src,
+                root: file_path == ctx.root,
+                hot: run_hot,
+                bytes: src.len(),
+                binary: is_bin,
+            },
+        );
+        out.hot_findings
+            .extend(hot.into_iter().filter(|f| toggles.keep_hot_rule(&f.rule, is_hot)));
+        out.tiered_safe_keys.extend(safe.into_iter().filter(|k| {
+            toggles.keep_tiered_key(k, safe_tier, ctx.meta.tcb, ws_tiers.live, ws_tiers.verify)
+        }));
+    }
+    if is_test_src {
+        return Ok(out);
+    }
+    if ws_tiers.live
+        || ws_tiers.promises
+        || toggles.is_enabled_key("promises high_cardinality_label")
+    {
+        out.tiered_safe_keys.extend(
+            promises::audit_metric_labels_file(rel, &parsed)
+                .into_iter()
+                .filter(|k| !toggles.is_disabled_key(k)),
+        );
+    }
+    if (!is_bin || ctx.meta.tcb) && ctx.meta.file_requires_tcb(safe_tier, crate_rel) {
+        let (inventory, keys) = tcb::audit_tcb_file(rel, &parsed);
+        out.inventory = Some(inventory);
+        out.tiered_safe_keys
+            .extend(keys.into_iter().filter(|k| !toggles.is_disabled_key(k)));
+    }
+    if src.lines().count() > MONOLITH_LINE_LIMIT
+        && !toggles.is_disabled_key(&format!("monolith {rel}"))
+    {
+        out.monolith_file = Some(rel.to_owned());
+    }
+    let skip_sans_io = is_bin || (safe_tier && ctx.meta.file_allows_io(crate_rel));
+    out.pub_count = count_pub_items(&parsed.items);
+
+    let mut visitor = AstAuditVisitor {
+        crate_name: ctx.name,
+        rel_file: rel,
+        rdeps: ctx.rdeps,
+        skip_sans_io,
+        workspace_dep_lib_names: &ctx.dep_lib_names,
+        in_loop: false,
+        cold: false,
+        current_fn: None,
+        isolated_fns: 0,
+        unsafe_blocks: 0,
+        panic_sites: 0,
+        unsafe_sites: BTreeSet::new(),
+        todo_locations: BTreeSet::new(),
+        panic_locations: BTreeSet::new(),
+        correctness_sites: BTreeSet::new(),
+        perf_sites: BTreeSet::new(),
+        velocity_hotspots: Vec::new(),
+        io_hits: BTreeMap::new(),
+    };
+    for item in &parsed.items {
+        if let Item::Mod(m) = item
+            && is_test_attr(&m.attrs)
+        {
+            continue;
+        }
+        visitor.visit_item(item);
+    }
+
+    out.isolated_fns = visitor.isolated_fns;
+    out.unsafe_blocks = visitor.unsafe_blocks;
+    out.panic_sites = visitor.panic_sites;
+    out.unsafe_sites = visitor.unsafe_sites;
+    out.todo_locations = visitor.todo_locations;
+    out.panic_locations = visitor.panic_locations;
+    out.correctness_sites = visitor.correctness_sites;
+    out.perf_sites = visitor.perf_sites;
+    out.velocity_hotspots = visitor.velocity_hotspots;
+    for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
+        out.sans_io_hotspots.push(SansIoHotspot {
+            crate_name: ctx.name.to_string(),
+            file: rel.to_owned(),
+            start_line,
+            end_line,
+            pattern: pat.to_string(),
+            count,
+            suggestion: suggestion.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
-    let state = WorkspaceState::discover_structure(workspace)?;
+    let bin_key = cache::bin_cache_key();
+    let host_triple = host_target_triple().unwrap_or_default();
+    let cached_meta = cache::try_load_meta_cache(workspace, &bin_key, &host_triple);
+    let (state, cached_dep_info) = match cached_meta {
+        Some((st, dep, c_tcb, c_all)) => (st, Some((dep, c_tcb, c_all))),
+        None => (WorkspaceState::discover_structure(workspace)?, None),
+    };
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let manifest = fs::read_to_string(workspace.join("Cargo.toml"))
         .map_err(|e| format!("read workspace manifest: {e}"))?;
@@ -1283,18 +1488,6 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         workspace_keys.extend(
             audit_formal_workspace(workspace).map_err(|e| format!("read formal artifacts: {e}"))?,
         );
-    }
-    struct CrateCtx<'a> {
-        manifest_dir: &'a Path,
-        is_core: bool,
-        audit_deps: bool,
-        name: &'a str,
-        rdeps: usize,
-        meta: crate::rules_tiered::CrateMeta,
-        dep_lib_names: BTreeSet<String>,
-        root_rel: String,
-        binary: bool,
-        root: &'a Path,
     }
 
     let mut crate_ctxs: Vec<CrateCtx<'_>> = Vec::with_capacity(state.crates.len());
@@ -1358,6 +1551,16 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             work_items.push((cidx, bytes, file_path.as_path(), integration_test));
         }
         let is_core = meta.tcb || (!info.is_bin_only && meta.is_tcb_crate(ws_tiers.safe));
+        let ctx_hash = cache::crate_context_hash(
+            crate_name.as_str(),
+            info.rdeps.len(),
+            is_core,
+            info.is_bin_only,
+            check_proofs,
+            &ws_tiers,
+            &meta,
+            &dep_lib_names,
+        );
         crate_ctxs.push(CrateCtx {
             is_core,
             manifest_dir: &info.manifest_dir,
@@ -1374,14 +1577,14 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             root_rel,
             binary: info.is_bin_only,
             root,
+            ctx_hash,
         });
     }
     work_items.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    let workers = std::thread::available_parallelism()
+    let max_workers = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(work_items.len().max(1));
+        .unwrap_or(1);
     let has_proven_test = AtomicBool::new(false);
     let next_idx = AtomicUsize::new(0);
 
@@ -1394,9 +1597,24 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         .collect();
     let has_tcb = crate_ctxs.iter().any(|ctx| ctx.audit_deps);
     let all_targets_first = crate_ctxs.iter().any(|ctx| ctx.meta.allowed_deps.is_some());
+    let reusable_dep = match cached_dep_info {
+        Some((dep, c_tcb, c_all)) if c_tcb == has_tcb && c_all == all_targets_first => Some(dep),
+        _ => None,
+    };
+    let meta_cache_miss = reusable_dep.is_none();
+    let mut ast_cache = cache::load_ast_cache(workspace, &bin_key);
+    // Avoid spawning 30 OS threads when most files are expected to hit the warm AST cache.
+    let worker_cap = if ast_cache.files.len() >= work_items.len() && !work_items.is_empty() {
+        4.min(max_workers)
+    } else {
+        max_workers
+    };
+    let workers = worker_cap.min(work_items.len().max(1));
     let (dep_audit, per_worker) = std::thread::scope(|s| {
-        let dep_handle =
-            s.spawn(|| query_dependencies(workspace, &state, has_tcb, all_targets_first));
+        let dep_handle = match reusable_dep {
+            Some(dep) => s.spawn(move || Ok(dep)),
+            None => s.spawn(|| query_dependencies(workspace, &state, has_tcb, all_targets_first)),
+        };
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let work_ref = &work_items;
@@ -1405,6 +1623,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             let ws_canon_ref = &ws_canon;
             let has_proven_test = &has_proven_test;
             let ws_tiers_ref = &ws_tiers;
+            let ast_cache_ref = &ast_cache;
             handles.push(s.spawn(move || {
                 let mut isolated_fns = 0usize;
                 let mut unsafe_blocks = 0usize;
@@ -1421,6 +1640,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 let mut velocity_hotspots = Vec::new();
                 let mut sans_io_hotspots = Vec::new();
                 let mut crate_pub_counts = vec![0usize; ctxs_ref.len()];
+                let mut seen_rels = Vec::new();
+                let mut cache_updates = Vec::new();
 
                 loop {
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -1436,146 +1657,70 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                         .unwrap_or(file_path)
                         .display()
                         .to_string();
-
-                    let parsed = syn::parse_file(&src)
-                        .map_err(|e| format!("parse {}: {e}", file_path.display()))?;
-
-                    if check_proofs {
-                        let scan = proven::scan_proven_rust_file(&rel, &parsed);
-                        if scan.has_property_or_model_test {
-                            has_proven_test.store(true, Ordering::Relaxed);
-                        }
-                        tiered_safe_keys.extend(scan.ignored_proof_keys);
-                    }
                     let crate_rel = file_path
                         .strip_prefix(ctx.manifest_dir)
                         .map_err(|e| format!("crate path {}: {e}", file_path.display()))?
                         .to_string_lossy();
-                    let is_test_src = integration_test || is_test_source_path(&crate_rel);
-                    if check_proofs && is_test_src {
-                        continue;
-                    }
-                    let is_bin = ctx.binary
-                        || crate_rel.contains("/bin/")
-                        || crate_rel.ends_with("/main.rs");
-                    let safe_tier = ws_tiers_ref.safe;
-                    let is_hot = ctx.meta.file_is_hot(&rel);
-                    let toggles = EffectiveToggles::for_crate(ws_tiers_ref, &ctx.meta);
-                    let run_safe = safe_tier || toggles.activates_safe();
-                    let run_live = ws_tiers_ref.live || toggles.activates_live();
-                    let run_verify = ws_tiers_ref.verify || toggles.activates_verify();
-                    let run_hot = is_hot || toggles.activates_hot();
-                    if run_safe || run_live || run_verify || ctx.meta.tcb || run_hot {
-                        let (hot, safe) = audit_tiered_file(
-                            ctx.name,
-                            &rel,
-                            &parsed,
-                            TieredOptions {
-                                safe: run_safe,
-                                live: run_live,
-                                verify: run_verify,
-                                tcb: ctx.meta.requires_forbid_unsafe(safe_tier),
-                                allow_io: ctx.meta.file_allows_io(&crate_rel),
-                                test: is_test_src,
-                                root: file_path == ctx.root,
-                                hot: run_hot,
-                                bytes: src.len(),
-                                binary: is_bin,
-                            },
-                        );
-                        hot_findings.extend(
-                            hot.into_iter()
-                                .filter(|f| toggles.keep_hot_rule(&f.rule, is_hot)),
-                        );
-                        tiered_safe_keys.extend(safe.into_iter().filter(|k| {
-                            toggles.keep_tiered_key(
-                                k,
-                                safe_tier,
-                                ctx.meta.tcb,
-                                ws_tiers_ref.live,
-                                ws_tiers_ref.verify,
-                            )
-                        }));
-                    }
-                    if is_test_src {
-                        continue;
-                    }
-                    if ws_tiers_ref.live
-                        || ws_tiers_ref.promises
-                        || toggles.is_enabled_key("promises high_cardinality_label")
-                    {
-                        tiered_safe_keys.extend(
-                            promises::audit_metric_labels_file(&rel, &parsed)
-                                .into_iter()
-                                .filter(|k| !toggles.is_disabled_key(k)),
-                        );
-                    }
-                    if (!is_bin || ctx.meta.tcb)
-                        && ctx.meta.file_requires_tcb(safe_tier, &crate_rel)
-                    {
-                        let (inventory, keys) = tcb::audit_tcb_file(&rel, &parsed);
-                        inventories.insert(rel.clone(), inventory);
-                        tiered_safe_keys.extend(
-                            keys.into_iter().filter(|k| !toggles.is_disabled_key(k)),
-                        );
-                    }
-                    if src.lines().count() > MONOLITH_LINE_LIMIT
-                        && !toggles.is_disabled_key(&format!("monolith {rel}"))
-                    {
-                        monolith_files.insert(rel.clone());
-                    }
-                    let skip_sans_io = is_bin || (safe_tier && ctx.meta.file_allows_io(&crate_rel));
-                    crate_pub_counts[cidx] += count_pub_items(&parsed.items);
-
-                    let mut visitor = AstAuditVisitor {
-                        crate_name: ctx.name,
-                        rel_file: &rel,
-                        rdeps: ctx.rdeps,
-                        skip_sans_io,
-                        workspace_dep_lib_names: &ctx.dep_lib_names,
-                        in_loop: false,
-                        cold: false,
-                        current_fn: None,
-                        isolated_fns: 0,
-                        unsafe_blocks: 0,
-                        panic_sites: 0,
-                        unsafe_sites: BTreeSet::new(),
-                        todo_locations: BTreeSet::new(),
-                        panic_locations: BTreeSet::new(),
-                        correctness_sites: BTreeSet::new(),
-                        perf_sites: BTreeSet::new(),
-                        velocity_hotspots: Vec::new(),
-                        io_hits: BTreeMap::new(),
-                    };
-                    for item in &parsed.items {
-                        if let Item::Mod(m) = item
-                            && is_test_attr(&m.attrs)
+                    let content_hash = cache::hash_bytes(src.as_bytes());
+                    let context_hash = cache::file_context_hash(
+                        &ctx.ctx_hash,
+                        &crate_rel,
+                        file_path == ctx.root,
+                        integration_test,
+                    );
+                    let file_res = match ast_cache_ref.files.get(&rel) {
+                        Some(entry)
+                            if entry.content_hash == content_hash
+                                && entry.context_hash == context_hash =>
                         {
-                            continue;
+                            entry.result.clone()
                         }
-                        visitor.visit_item(item);
-                    }
+                        _ => {
+                            let res = analyze_single_file(
+                                ctx,
+                                file_path,
+                                &rel,
+                                &crate_rel,
+                                &src,
+                                integration_test,
+                                check_proofs,
+                                ws_tiers_ref,
+                            )?;
+                            cache_updates.push((
+                                rel.clone(),
+                                cache::CachedFileEntry {
+                                    content_hash,
+                                    context_hash,
+                                    result: res.clone(),
+                                },
+                            ));
+                            res
+                        }
+                    };
+                    seen_rels.push(rel.clone());
 
-                    isolated_fns += visitor.isolated_fns;
-                    unsafe_blocks += visitor.unsafe_blocks;
-                    panic_sites += visitor.panic_sites;
-                    unsafe_sites.extend(visitor.unsafe_sites);
-                    todo_locations.extend(visitor.todo_locations);
-                    panic_locations.extend(visitor.panic_locations);
-                    correctness_sites.extend(visitor.correctness_sites);
-                    perf_sites.extend(visitor.perf_sites);
-                    velocity_hotspots.extend(visitor.velocity_hotspots);
-                    for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
-                        sans_io_hotspots.push(SansIoHotspot {
-                            crate_name: ctx.name.to_string(),
-                            file: rel.clone(),
-                            start_line,
-                            end_line,
-                            pattern: pat.to_string(),
-                            count,
-                            suggestion: suggestion.to_string(),
-                        });
+                    if file_res.has_proven_test {
+                        has_proven_test.store(true, Ordering::Relaxed);
                     }
+                    isolated_fns += file_res.isolated_fns;
+                    unsafe_blocks += file_res.unsafe_blocks;
+                    panic_sites += file_res.panic_sites;
+                    unsafe_sites.extend(file_res.unsafe_sites);
+                    todo_locations.extend(file_res.todo_locations);
+                    panic_locations.extend(file_res.panic_locations);
+                    if let Some(m) = file_res.monolith_file {
+                        monolith_files.insert(m);
+                    }
+                    correctness_sites.extend(file_res.correctness_sites);
+                    perf_sites.extend(file_res.perf_sites);
+                    hot_findings.extend(file_res.hot_findings);
+                    tiered_safe_keys.extend(file_res.tiered_safe_keys);
+                    if let Some(inv) = file_res.inventory {
+                        inventories.insert(rel, inv);
+                    }
+                    velocity_hotspots.extend(file_res.velocity_hotspots);
+                    sans_io_hotspots.extend(file_res.sans_io_hotspots);
+                    crate_pub_counts[cidx] += file_res.pub_count;
                 }
                 Ok::<_, String>((
                     isolated_fns,
@@ -1593,6 +1738,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     velocity_hotspots,
                     sans_io_hotspots,
                     crate_pub_counts,
+                    seen_rels,
+                    cache_updates,
                 ))
             }));
         }
@@ -1609,6 +1756,17 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         }
         Ok::<_, String>((dep??, chunks.into_iter().collect::<Result<Vec<_>, _>>()?))
     })?;
+    if meta_cache_miss {
+        cache::save_meta_cache(
+            workspace,
+            &bin_key,
+            &host_triple,
+            has_tcb,
+            all_targets_first,
+            &state,
+            &dep_audit,
+        );
+    }
 
     let mut isolated_fns = 0usize;
     let mut unsafe_blocks = 0usize;
@@ -1651,6 +1809,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
     let mut total_pub_counts = vec![0usize; crate_ctxs.len()];
+    let mut active_rels = BTreeSet::new();
+    let mut ast_dirty = false;
     for (
         iso,
         uns,
@@ -1667,6 +1827,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         vel,
         sio,
         pub_counts,
+        seen_rels,
+        cache_updates,
     ) in per_worker
     {
         isolated_fns += iso;
@@ -1686,6 +1848,20 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         for (dst, src) in total_pub_counts.iter_mut().zip(pub_counts) {
             *dst += src;
         }
+        active_rels.extend(seen_rels);
+        if !cache_updates.is_empty() {
+            ast_dirty = true;
+            for (k, v) in cache_updates {
+                ast_cache.files.insert(k, v);
+            }
+        }
+    }
+    if ast_cache.files.len() != active_rels.len() {
+        ast_cache.files.retain(|k, _| active_rels.contains(k));
+        ast_dirty = true;
+    }
+    if ast_dirty {
+        cache::save_ast_cache(workspace, &ast_cache);
     }
     for (ctx, pub_items) in crate_ctxs.iter().zip(total_pub_counts) {
         if let Some(fanout) =
