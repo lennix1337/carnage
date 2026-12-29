@@ -549,7 +549,7 @@ pub enum NoChangeTestAction {
     FullScope(&'static str),
 }
 
-/// Pure, fail-closed per-scope state machine matching `specs/TestBaseline.tla`.
+/// Pure, fail-closed per-scope state machine exhaustively verified in `nemesis_tests.rs`.
 ///
 /// No separate `pending` queue is needed: absorbing edits into `state.json` demotes every
 /// other `Verified` scope whose dependency closure intersects the absorbed crates back to

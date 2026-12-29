@@ -1,4 +1,4 @@
-//! Exhaustive BFS model checking (mirroring `specs/CarnageGate.tla`) and
+//! Exhaustive BFS model checking (CarnageGate + TestBaseline) and
 //! deterministic Jepsen-style nemesis + property tests for `carnage`.
 
 use std::collections::{HashSet, VecDeque};
@@ -82,6 +82,193 @@ fn tla_model_check_carnage_gate_invariants() {
     }
     // Exact minimal quotient: 2^3 = 8 reachable states, 0 deadlocks.
     assert_eq!(visited.len(), 8, "expected exact 2^3 = 8 minimal quotient states");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TbStatus {
+    Unverified,
+    Verified,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TestBaselineModelState {
+    // [crate A=0, crate B=1][kind fast=0, slow=1]
+    test_passes: [[bool; 2]; 2],
+    disk_dirty: [bool; 2],
+    iface_dirty: [bool; 2],
+    // Scopes: 0=(A,Fast), 1=(A,All), 2=(B,Fast), 3=(B,All)
+    baseline: [TbStatus; 4],
+    false_green: bool,
+}
+
+fn check_test_baseline_model(skip_demote_on_check: bool, skip_demote_on_test: bool) -> Result<usize, &'static str> {
+    let init = TestBaselineModelState {
+        test_passes: [[true; 2]; 2],
+        disk_dirty: [false; 2],
+        iface_dirty: [false; 2],
+        baseline: [TbStatus::Unverified; 4],
+        false_green: false,
+    };
+    let scope_crate = |s: usize| s / 2;
+    let scope_all = |s: usize| (s % 2) == 1;
+    let in_closure = |s: usize, c: usize| if scope_crate(s) == 0 { c == 0 } else { true };
+    let scope_all_pass = |st: &TestBaselineModelState, s: usize| {
+        let p = st.test_passes[scope_crate(s)];
+        if scope_all(s) { p[0] && p[1] } else { p[0] }
+    };
+    let scope_has_edit = |st: &TestBaselineModelState, s: usize| {
+        (0..2).any(|c| in_closure(s, c) && (st.disk_dirty[c] || st.iface_dirty[c]))
+    };
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    while let Some(st) = queue.pop_front() {
+        if st.false_green {
+            return Err("ZeroFalseGreen violated");
+        }
+        for s in 0..4 {
+            if st.baseline[s] == TbStatus::Verified && !scope_has_edit(&st, s) && !scope_all_pass(&st, s) {
+                return Err("VerifiedImpliesSound violated");
+            }
+        }
+
+        let mut nexts = Vec::with_capacity(32);
+
+        // EditBody / EditIface on crate A (may flip A and B) or crate B (may flip B only).
+        for c in 0..2usize {
+            let a_masks: &[u8] = if c == 0 { &[0, 1, 2, 3] } else { &[255] };
+            for &am in a_masks {
+                let pa = if am == 255 {
+                    st.test_passes[0]
+                } else {
+                    [(am & 1) != 0, (am & 2) != 0]
+                };
+                for bm in 0..4u8 {
+                    let pb = [(bm & 1) != 0, (bm & 2) != 0];
+                    let tp = [pa, pb];
+                    let mut body = st;
+                    body.test_passes = tp;
+                    body.disk_dirty[c] = true;
+                    nexts.push(body);
+                    let mut iface = body;
+                    iface.iface_dirty[c] = true;
+                    nexts.push(iface);
+                }
+            }
+        }
+
+        // CarnageCheck: absorbs concrete-body disk_dirty where !iface_dirty; demotes affected Verified scopes.
+        let absorbed = [
+            st.disk_dirty[0] && !st.iface_dirty[0],
+            st.disk_dirty[1] && !st.iface_dirty[1],
+        ];
+        if absorbed[0] || absorbed[1] {
+            let mut n = st;
+            for c in 0..2 {
+                if absorbed[c] {
+                    n.disk_dirty[c] = false;
+                }
+            }
+            if !skip_demote_on_check {
+                for (s, slot) in n.baseline.iter_mut().enumerate() {
+                    if *slot == TbStatus::Verified
+                        && (0..2).any(|c| in_closure(s, c) && absorbed[c])
+                    {
+                        *slot = TbStatus::Unverified;
+                    }
+                }
+            }
+            nexts.push(n);
+        }
+
+        // ReuseGreen / HotPatchTest / FullTest for each scope s.
+        for s in 0..4 {
+            if st.baseline[s] == TbStatus::Verified && !scope_has_edit(&st, s) {
+                let mut n = st;
+                n.false_green |= !scope_all_pass(&st, s);
+                nexts.push(n);
+            }
+            let no_iface = (0..2).all(|c| !in_closure(s, c) || !st.iface_dirty[c]);
+            let any_body = (0..2).any(|c| in_closure(s, c) && st.disk_dirty[c]);
+            if st.baseline[s] == TbStatus::Verified && no_iface && any_body {
+                let abs = [
+                    in_closure(s, 0) && st.disk_dirty[0],
+                    in_closure(s, 1) && st.disk_dirty[1],
+                ];
+                let ok = scope_all_pass(&st, s);
+                let mut n = st;
+                for c in 0..2 {
+                    if abs[c] {
+                        n.disk_dirty[c] = false;
+                    }
+                }
+                for (o, slot) in n.baseline.iter_mut().enumerate() {
+                    if o == s {
+                        *slot = if ok { TbStatus::Verified } else { TbStatus::Failed };
+                    } else if !skip_demote_on_test
+                        && *slot == TbStatus::Verified
+                        && (0..2).any(|c| in_closure(o, c) && abs[c])
+                    {
+                        *slot = TbStatus::Unverified;
+                    }
+                }
+                n.false_green |= ok && !scope_all_pass(&st, s);
+                nexts.push(n);
+            }
+            {
+                let abs = [
+                    in_closure(s, 0) && (st.disk_dirty[0] || st.iface_dirty[0]),
+                    in_closure(s, 1) && (st.disk_dirty[1] || st.iface_dirty[1]),
+                ];
+                let ok = scope_all_pass(&st, s);
+                let mut n = st;
+                for c in 0..2 {
+                    if in_closure(s, c) {
+                        n.disk_dirty[c] = false;
+                        n.iface_dirty[c] = false;
+                    }
+                }
+                for (o, slot) in n.baseline.iter_mut().enumerate() {
+                    if o == s {
+                        *slot = if ok { TbStatus::Verified } else { TbStatus::Failed };
+                    } else if !skip_demote_on_test
+                        && *slot == TbStatus::Verified
+                        && (0..2).any(|c| in_closure(o, c) && abs[c])
+                    {
+                        *slot = TbStatus::Unverified;
+                    }
+                }
+                n.false_green |= ok && !scope_all_pass(&st, s);
+                nexts.push(n);
+            }
+        }
+
+        assert!(!nexts.is_empty(), "TestBaseline deadlocked");
+        for n in nexts {
+            if visited.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    Ok(visited.len())
+}
+
+#[test]
+fn model_check_test_baseline_invariants_and_baits() {
+    let states = check_test_baseline_model(false, false).expect("TestBaseline invariants must hold");
+    assert!(states > 100, "expected full reachable state space, got {states}");
+    assert!(
+        check_test_baseline_model(true, false).is_err(),
+        "bait: skipping demote on carnage check must violate soundness"
+    );
+    assert!(
+        check_test_baseline_model(false, true).is_err(),
+        "bait: skipping demote on scoped test must violate soundness"
+    );
 }
 
 /// Property + nemesis test: 256 deterministic mutations across concrete bodies vs
