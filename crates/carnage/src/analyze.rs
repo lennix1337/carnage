@@ -379,6 +379,7 @@ fn is_test_source_path(rel_path: &str) -> bool {
     let file_name = norm.rsplit('/').next().unwrap_or(&norm);
     norm.starts_with("tests/")
         || norm.contains("/tests/")
+        || norm.contains("_tests/")
         || norm.starts_with("benches/")
         || norm.contains("/benches/")
         || file_name == "tests.rs"
@@ -472,6 +473,7 @@ struct AstAuditVisitor<'a> {
     panic_sites: usize,
     unsafe_sites: BTreeSet<String>,
     in_loop: bool,
+    cold: bool,
     todo_locations: BTreeSet<String>,
     panic_locations: BTreeSet<String>,
     correctness_sites: BTreeSet<String>,
@@ -496,7 +498,9 @@ impl<'a> AstAuditVisitor<'a> {
 
     fn visit_function_body(&mut self, block: &Block) {
         let outer = std::mem::take(&mut self.in_loop);
+        let cold = std::mem::take(&mut self.cold);
         self.visit_block(block);
+        self.cold = cold;
         self.in_loop = outer;
     }
 
@@ -699,6 +703,15 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if matches!(node, Expr::Unsafe(_)) {
             self.record_unsafe();
         }
+        let error = matches!(node, Expr::Call(call)
+            if matches!(&*call.func, Expr::Path(path)
+                if path.path.segments.last().is_some_and(|seg| seg.ident == "Err")));
+        if error || matches!(node, Expr::Return(_)) {
+            let outer = std::mem::replace(&mut self.cold, true);
+            syn::visit::visit_expr(self, node);
+            self.cold = outer;
+            return;
+        }
         let body = match node {
             Expr::ForLoop(expr) => {
                 self.visit_expr(&expr.expr);
@@ -721,7 +734,16 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if m == "unwrap" || m == "expect" {
             self.record_panic();
         }
-        syn::visit::visit_expr_method_call(self, node);
+        if matches!(m.as_str(), "map_err" | "with_context" | "ok_or_else") {
+            self.visit_expr(&node.receiver);
+            let outer = std::mem::replace(&mut self.cold, true);
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            self.cold = outer;
+        } else {
+            syn::visit::visit_expr_method_call(self, node);
+        }
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
@@ -730,7 +752,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                 self.record_dbg();
             } else if matches!(ident.as_str(), "todo" | "unimplemented") {
                 self.todo_locations.insert(self.location_key());
-            } else if ident == "format" && self.in_loop && self.current_fn.is_some() {
+            } else if ident == "format" && !self.cold && self.in_loop && self.current_fn.is_some() {
                 self.perf_sites
                     .insert(format!("{}::alloc_in_loop", self.location_key()));
             } else if ident == "panic" {
@@ -805,8 +827,11 @@ fn check_pub_fanout_hotspot(
     })
 }
 
+type DependencyResult = Result<DependencyAudit, String>;
+
 struct DependencyAudit {
     transitive_deps: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(test)]
     duplicates: BTreeSet<String>,
     dep_count: usize,
     proc_macro_deps: usize,
@@ -872,7 +897,9 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         .map(serde_json::Value::as_str)
         .collect::<Option<_>>()?;
 
+    #[cfg(test)]
     let mut versions = BTreeMap::new();
+    #[cfg(test)]
     let mut duplicates = BTreeSet::new();
     let mut dep_count = 0usize;
     let mut proc_macro_deps = 0usize;
@@ -885,6 +912,7 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         }
         dep_count += 1;
         let name = pkg.get("name")?.as_str()?;
+        #[cfg(test)]
         if let Some(version) = pkg.get("version").and_then(|v| v.as_str())
             && versions
                 .insert(name, version)
@@ -912,6 +940,7 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         } else {
             BTreeMap::new()
         },
+        #[cfg(test)]
         duplicates,
         dep_count,
         proc_macro_deps,
@@ -920,20 +949,19 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
     })
 }
 
-fn run_cargo_metadata(
-    workspace: &Path,
-    extra_args: &[&str],
-    has_tcb: bool,
-) -> Option<DependencyAudit> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version", "1"])
+fn run_cargo_metadata(workspace: &Path, extra_args: &[&str], has_tcb: bool) -> DependencyResult {
+    let out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
         .args(extra_args)
-        .current_dir(workspace);
-    let out = cmd.output().ok()?;
+        .current_dir(workspace)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        return None;
+        return Err(format!("{}: {}", out.status, stderr.trim()));
     }
     parse_cargo_metadata(&out.stdout, has_tcb)
+        .ok_or_else(|| format!("invalid dependency graph: {}", stderr.trim()))
 }
 
 fn is_dep_table_header(header: &str) -> bool {
@@ -1031,11 +1059,12 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     let member_names: BTreeSet<String> = state.crates.keys().cloned().collect();
     let lock_path = workspace.join("Cargo.lock");
     if let Ok(lock_raw) = fs::read_to_string(&lock_path) {
-        let (dep_count, dep_names, duplicates) =
+        let (dep_count, dep_names, _duplicates) =
             parse_cargo_lock_dep_names(&lock_raw, &member_names);
         if dep_count > 0 {
             return DependencyAudit {
-                duplicates,
+                #[cfg(test)]
+                duplicates: _duplicates,
                 dep_count,
                 proc_macro_deps: 0,
                 dep_names,
@@ -1057,6 +1086,7 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     dep_names.retain(|n| !member_names.contains(n));
     let dep_count = dep_names.len();
     DependencyAudit {
+        #[cfg(test)]
         duplicates: BTreeSet::new(),
         dep_count,
         proc_macro_deps: 0,
@@ -1066,51 +1096,77 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     }
 }
 
-// A host graph can omit foreign dependencies. Keep the lock and closure
-// checks intact when retrying without uncached foreign packages.
+// Explicit dependency lists cover every target. Both attempts preserve the lock and closure requirements.
 fn offline_metadata(
     has_lock: bool,
     has_tcb: bool,
-    run: &mut dyn FnMut(&[&str], bool) -> Option<DependencyAudit>,
-) -> Option<DependencyAudit> {
+    all_targets_first: bool,
+    run: &mut dyn FnMut(&[&str], bool) -> DependencyResult,
+) -> DependencyResult {
     let mut flags = vec!["--offline"];
     if has_lock {
         flags.insert(0, "--locked");
     }
-    if let Some(audit) = run(&flags, has_tcb) {
-        return Some(audit);
-    }
-    let host = host_target_triple()?;
+    let Some(host) = host_target_triple() else {
+        return run(&flags, has_tcb);
+    };
+    let unfiltered = flags.len();
     flags.extend(["--filter-platform", &host]);
-    run(&flags, has_tcb).or_else(|| {
-        if has_lock && !has_tcb {
-            run(&flags[1..], false)
-        } else {
-            None
-        }
-    })
+    let all = (&flags[..unfiltered], "all platforms");
+    let local = (flags.as_slice(), host.as_str());
+    let ((first, a), (second, b)) = if all_targets_first {
+        (all, local)
+    } else {
+        (local, all)
+    };
+    run(first, has_tcb)
+        .or_else(|err| run(second, has_tcb).map_err(|retry| format!("{a}: {err}\n{b}: {retry}")))
 }
 
 fn query_dependencies(
     workspace: &Path,
     state: &WorkspaceState,
     has_tcb: bool,
-) -> Result<DependencyAudit, String> {
+    all_targets_first: bool,
+) -> DependencyResult {
     let has_lock = workspace.join("Cargo.lock").exists();
-    if let Some(audit) = offline_metadata(has_lock, has_tcb, &mut |args, strict| {
+    match offline_metadata(has_lock, has_tcb, all_targets_first, &mut |args, strict| {
         run_cargo_metadata(workspace, args, strict)
     }) {
-        return Ok(audit);
+        Ok(audit) => Ok(audit),
+        Err(err) if has_tcb => Err(format!(
+            "cargo metadata failed for workspace containing a TCB crate: {err}"
+        )),
+        Err(_) => Ok(parse_dependencies_fallback(workspace, state)),
     }
-    if has_tcb {
-        return Err("cargo metadata failed for workspace containing a TCB crate".into());
-    }
-    Ok(parse_dependencies_fallback(workspace, state))
 }
 
 fn audit_formal_workspace(workspace: &Path) -> std::io::Result<BTreeSet<String>> {
-    use std::io::{Error, ErrorKind};
+    use std::io::ErrorKind;
 
+    let formal = workspace.join("formal");
+    match fs::metadata(&formal) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Ok(BTreeSet::new()),
+        Ok(_) => return audit_formal_dir(workspace, "formal"),
+    }
+    let mut findings = BTreeSet::new();
+    for &root in &proven::FORMAL_TLA_DIRS[1..] {
+        let dir = workspace.join(root);
+        match fs::metadata(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_dir() => continue,
+            Ok(_) => {}
+        }
+        findings.extend(audit_formal_dir(workspace, root)?);
+    }
+    Ok(findings)
+}
+
+fn audit_formal_dir(workspace: &Path, root: &str) -> std::io::Result<BTreeSet<String>> {
+    use std::io::{Error, ErrorKind};
     fn optional_text(path: &Path) -> std::io::Result<Option<String>> {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -1119,25 +1175,26 @@ fn audit_formal_workspace(workspace: &Path) -> std::io::Result<BTreeSet<String>>
         }
     }
 
-    let formal = workspace.join("formal");
-    match fs::metadata(&formal) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e),
-        Ok(meta) if !meta.is_dir() => return Ok(BTreeSet::new()),
-        Ok(_) => {}
-    }
-    let tla_dir = formal.join("tla");
+    let formal = workspace.join(root);
+    let canonical = root == "formal";
+    let tla_dir = if canonical {
+        formal.join("tla")
+    } else {
+        formal.to_owned()
+    };
     let mut tla = BTreeSet::new();
     let mut cfg = BTreeSet::new();
     let mut lean = Vec::new();
-    let mut pending = vec![formal.clone()];
+    let mut pending = vec![formal.to_owned()];
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                pending.push(path);
+                if canonical {
+                    pending.push(path);
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -1146,7 +1203,7 @@ fn audit_formal_workspace(workspace: &Path) -> std::io::Result<BTreeSet<String>>
                 ));
             }
             match path.extension().and_then(|ext| ext.to_str()) {
-                Some("lean") => {
+                Some("lean") if canonical => {
                     let rel = path
                         .strip_prefix(workspace)
                         .ok()
@@ -1168,7 +1225,8 @@ fn audit_formal_workspace(workspace: &Path) -> std::io::Result<BTreeSet<String>>
     }
     let verify = optional_text(&formal.join("verify.sh"))?;
     let mq = optional_text(&workspace.join(".mq.toml"))?;
-    Ok(proven::audit_formal_artifacts(
+    Ok(proven::audit_formal_artifacts_in(
+        root,
         &tla,
         &cfg,
         verify.as_deref(),
@@ -1189,15 +1247,16 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         let names = state.crates.keys().cloned().collect::<Vec<_>>();
         workspace_keys = promises::audit_workspace_promises(&specs, &names);
     }
-    if ws_tiers.proven {
+    let check_proofs = ws_tiers.verify || ws_tiers.proven;
+    if check_proofs {
         workspace_keys.extend(
             audit_formal_workspace(workspace).map_err(|e| format!("read formal artifacts: {e}"))?,
         );
     }
     struct CrateCtx<'a> {
         manifest_dir: &'a Path,
+        is_core: bool,
         audit_deps: bool,
-        has_proven_test: AtomicBool,
         name: &'a str,
         rdeps: usize,
         meta: crate::rules_tiered::CrateMeta,
@@ -1257,7 +1316,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         let integration = info
             .integration_test_files
             .iter()
-            .filter(|path| ws_tiers.proven && info.rs_files.binary_search(path).is_err());
+            .filter(|path| check_proofs && info.rs_files.binary_search(path).is_err());
         for (file_path, integration_test) in info
             .rs_files
             .iter()
@@ -1267,10 +1326,16 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             let bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
             work_items.push((cidx, bytes, file_path.as_path(), integration_test));
         }
+        let is_core = meta.tcb || (!info.is_bin_only && meta.is_tcb_crate(ws_tiers.safe));
         crate_ctxs.push(CrateCtx {
+            is_core,
             manifest_dir: &info.manifest_dir,
-            audit_deps: meta.tcb || (ws_tiers.safe && !meta.allow_ffi.is_all()),
-            has_proven_test: AtomicBool::new(false),
+            audit_deps: meta.allowed_deps.is_some()
+                || is_core
+                || (ws_tiers.safe
+                    && !info.is_bin_only
+                    && !meta.allow_ffi.is_all()
+                    && !meta.allow_io.is_all()),
             name: crate_name.as_str(),
             rdeps: info.rdeps.len(),
             meta,
@@ -1286,24 +1351,28 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .min(work_items.len().max(1));
+    let has_proven_test = AtomicBool::new(false);
     let next_idx = AtomicUsize::new(0);
 
     // Overlap `query_dependencies` (`cargo metadata`) with the work-stealing AST workers.
     // Crate contexts preserve the workspace BTreeMap's name order.
     let tcb_crates: Vec<_> = crate_ctxs
         .iter()
-        .filter(|ctx| ctx.meta.is_tcb_crate(ws_tiers.safe))
+        .filter(|ctx| ctx.is_core)
         .map(|ctx| ctx.name.to_owned())
         .collect();
     let has_tcb = crate_ctxs.iter().any(|ctx| ctx.audit_deps);
+    let all_targets_first = crate_ctxs.iter().any(|ctx| ctx.meta.allowed_deps.is_some());
     let (dep_audit, per_worker) = std::thread::scope(|s| {
-        let dep_handle = s.spawn(|| query_dependencies(workspace, &state, has_tcb));
+        let dep_handle =
+            s.spawn(|| query_dependencies(workspace, &state, has_tcb, all_targets_first));
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let work_ref = &work_items;
             let ctxs_ref = &crate_ctxs;
             let next_ref = &next_idx;
             let ws_canon_ref = &ws_canon;
+            let has_proven_test = &has_proven_test;
             let ws_tiers_ref = &ws_tiers;
             handles.push(s.spawn(move || {
                 let mut isolated_fns = 0usize;
@@ -1340,10 +1409,10 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     let parsed = syn::parse_file(&src)
                         .map_err(|e| format!("parse {}: {e}", file_path.display()))?;
 
-                    if ws_tiers_ref.proven {
+                    if check_proofs {
                         let scan = proven::scan_proven_rust_file(&rel, &parsed);
                         if scan.has_property_or_model_test {
-                            ctx.has_proven_test.store(true, Ordering::Relaxed);
+                            has_proven_test.store(true, Ordering::Relaxed);
                         }
                         tiered_safe_keys.extend(scan.ignored_proof_keys);
                     }
@@ -1352,34 +1421,44 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                         .map_err(|e| format!("crate path {}: {e}", file_path.display()))?
                         .to_string_lossy();
                     let is_test_src = integration_test || is_test_source_path(&crate_rel);
-                    if ws_tiers_ref.proven && is_test_src {
+                    if check_proofs && is_test_src {
                         continue;
                     }
                     let is_bin = ctx.binary
                         || crate_rel.contains("/bin/")
                         || crate_rel.ends_with("/main.rs");
                     let safe_tier = ws_tiers_ref.safe;
-                    let (hot, safe) = audit_tiered_file(
-                        ctx.name,
-                        &rel,
-                        &parsed,
-                        TieredOptions {
-                            safe: safe_tier,
-                            tcb: ctx.meta.is_tcb_crate(safe_tier),
-                            allow_io: !ctx.meta.file_requires_sans_io(safe_tier, &crate_rel),
-                            test: is_test_src,
-                            root: file_path == ctx.root,
-                            hot: ctx.meta.file_is_hot(&rel),
-                            bytes: src.len(),
-                            binary: is_bin,
-                        },
-                    );
-                    hot_findings.extend(hot);
-                    tiered_safe_keys.extend(safe);
+                    let is_hot = ctx.meta.file_is_hot(&rel);
+                    if safe_tier
+                        || ws_tiers_ref.live
+                        || ws_tiers_ref.verify
+                        || ctx.meta.tcb
+                        || is_hot
+                    {
+                        let (hot, safe) = audit_tiered_file(
+                            ctx.name,
+                            &rel,
+                            &parsed,
+                            TieredOptions {
+                                safe: safe_tier,
+                                live: ws_tiers_ref.live,
+                                verify: ws_tiers_ref.verify,
+                                tcb: ctx.meta.requires_forbid_unsafe(safe_tier),
+                                allow_io: ctx.meta.file_allows_io(&crate_rel),
+                                test: is_test_src,
+                                root: file_path == ctx.root,
+                                hot: is_hot,
+                                bytes: src.len(),
+                                binary: is_bin,
+                            },
+                        );
+                        hot_findings.extend(hot);
+                        tiered_safe_keys.extend(safe);
+                    }
                     if is_test_src {
                         continue;
                     }
-                    if ws_tiers_ref.promises {
+                    if ws_tiers_ref.live || ws_tiers_ref.promises {
                         tiered_safe_keys.extend(promises::audit_metric_labels_file(&rel, &parsed));
                     }
                     if (!is_bin || ctx.meta.tcb)
@@ -1402,6 +1481,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                         skip_sans_io,
                         workspace_dep_lib_names: &ctx.dep_lib_names,
                         in_loop: false,
+                        cold: false,
                         current_fn: None,
                         isolated_fns: 0,
                         unsafe_blocks: 0,
@@ -1489,32 +1569,32 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut hot_findings = Vec::new();
     let mut tiered_safe_keys = workspace_keys;
     let mut tcb_unsafe_inventory = BTreeMap::new();
-    for ctx in crate_ctxs.iter().filter(|ctx| ctx.audit_deps) {
-        if ws_tiers.proven && !ctx.has_proven_test.load(Ordering::Relaxed) {
+    if check_proofs && !has_proven_test.load(Ordering::Relaxed) {
+        // Preserve the legacy single-crate safety audit key.
+        let scope = match crate_ctxs.as_slice() {
+            [ctx] if ctx.audit_deps => ctx.name,
+            _ => "workspace",
+        };
+        tiered_safe_keys.insert(format!("proven {scope}::missing_property_or_model_test"));
+        for ctx in crate_ctxs.iter().filter(|ctx| ctx.meta.tcb) {
             tiered_safe_keys.insert(format!(
                 "proven {}::missing_property_or_model_test",
                 ctx.name
             ));
         }
+    }
+    for ctx in crate_ctxs.iter().filter(|ctx| ctx.audit_deps) {
         let deps = dep_audit
             .transitive_deps
             .get(ctx.name)
             .ok_or_else(|| format!("cargo metadata missing TCB crate {}", ctx.name))?;
-        tiered_safe_keys.extend(tcb::audit_tcb_deps(
+        tiered_safe_keys.extend(tcb::audit_tcb_deps_with_native(
             ctx.name,
             deps,
             ctx.meta.allowed_deps.as_deref(),
+            &ctx.meta.allow_native,
         ));
     }
-    if ws_tiers.safe || has_tcb {
-        tiered_safe_keys.extend(
-            dep_audit
-                .duplicates
-                .iter()
-                .map(|name| format!("dup_dep {name}")),
-        );
-    }
-
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
     let mut total_pub_counts = vec![0usize; crate_ctxs.len()];
@@ -1809,7 +1889,26 @@ run = "echo ok""#,
     }
 
     #[test]
-    fn tcb_retries_host_metadata_without_relaxing_lock_or_closure() {
+    fn explicit_deps_try_all_targets_before_host_with_same_lock() {
+        let host = host_target_triple().expect("rustc host");
+        let mut calls = Vec::new();
+        let result = offline_metadata(true, true, true, &mut |args, strict| {
+            assert!(strict);
+            calls.push(args.join(" "));
+            Err("unavailable".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            calls,
+            [
+                "--locked --offline".to_string(),
+                format!("--locked --offline --filter-platform {host}")
+            ]
+        );
+    }
+
+    #[test]
+    fn tcb_prefers_host_metadata_without_relaxing_lock_or_closure() {
         let host = host_target_triple().expect("rustc host");
         for locked in [false, true] {
             let mut expected = vec!["--offline"];
@@ -1817,31 +1916,34 @@ run = "echo ok""#,
                 expected.insert(0, "--locked");
             }
             let mut calls = 0;
-            let audit = offline_metadata(locked, true, &mut |args, strict| {
+            let audit = offline_metadata(locked, true, false, &mut |args, strict| {
                 calls += 1;
                 assert!(strict);
                 if calls == 1 {
-                    assert_eq!(args, expected);
-                    expected.extend(["--filter-platform", &host]);
-                    return None;
+                    assert_eq!(
+                        args,
+                        [expected.as_slice(), &["--filter-platform", &host]].concat()
+                    );
+                    return Err("filtered".into());
                 }
                 assert_eq!(args, expected);
                 parse_cargo_metadata(
                     br#"{"workspace_members":[],"packages":[],"resolve":{"nodes":[]}}"#,
                     strict,
                 )
+                .ok_or_else(|| "invalid".into())
             });
-            assert!(audit.is_some());
+            assert!(audit.is_ok());
             assert_eq!(calls, 2);
             let mut failures = 0;
-            assert!(
-                offline_metadata(locked, true, &mut |_, strict| {
-                    assert!(strict);
-                    failures += 1;
-                    None
-                })
-                .is_none()
-            );
+            let err = offline_metadata(locked, true, false, &mut |_, strict| {
+                assert!(strict);
+                failures += 1;
+                Err(format!("failure {failures}"))
+            })
+            .err()
+            .expect("metadata must fail");
+            assert!(err.contains("failure 1") && err.contains("failure 2"));
             assert_eq!(failures, 2);
         }
     }
@@ -1853,9 +1955,14 @@ run = "echo ok""#,
         fs::create_dir_all(ws.join("src")).unwrap();
         let manifest = "[workspace]\n[workspace.metadata.carnage]\ntiers=['safe','proven']\n[package]\nname='app'\nversion='0.1.0'\n[package.metadata.carnage]\ntcb=true";
         fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(ws.join("Cargo.toml"), manifest.trim_end_matches("tcb=true")).unwrap();
+        let implicit = run_analyze(&ws).unwrap();
+        assert!(implicit.tcb_crates.is_empty());
+        assert!(implicit.tcb_unsafe_inventory.is_empty());
         for target in ["", "\n[[test]]\nname='shared'\npath='src/main.rs'"] {
             fs::write(ws.join("Cargo.toml"), format!("{manifest}{target}")).unwrap();
             let report = run_analyze(&ws).unwrap();
+            assert_eq!(report.tcb_crates, ["app"]);
             assert!(
                 report.tcb_unsafe_inventory.contains_key("src/main.rs"),
                 "{target}"
@@ -1910,6 +2017,20 @@ allow_ffi = ["engine"]
                 "tcb src/core.rs::unsafe_blocks#1".into(),
             ])
         );
+        fs::write(
+            ws.join("Cargo.toml"),
+            manifest
+                .replace("allow_ffi = [\"engine\"]", "")
+                .replace("allow_io = [\"engine\"]", "allow_io = true"),
+        )
+        .unwrap();
+        let io_only = run_analyze(&ws).unwrap();
+        assert!(io_only.tcb_crates.is_empty());
+        assert!(
+            io_only
+                .tiered_safe_keys
+                .contains("tcb src/lib.rs::missing_forbid_unsafe")
+        );
         fs::write(ws.join("Cargo.toml"), format!("{manifest}tcb = true")).unwrap();
         let report = run_analyze(&ws).unwrap();
         assert_eq!(report.tcb_crates, ["scoped"]);
@@ -1958,6 +2079,135 @@ allow_ffi = ["engine"]
         fs::remove_dir_all(ws).unwrap();
     }
 
+    fn pack_workspace(pack: &str) -> std::path::PathBuf {
+        let ws = std::env::temp_dir().join(format!("carnage_pack_{pack}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("Cargo.toml"), format!("[workspace]\n[workspace.metadata.carnage]\npacks=['{pack}']\n[package]\nname='app'\nversion='0.1.0'\n[package.metadata.carnage]\nallow_io=['transport']")).unwrap();
+        ws
+    }
+
+    #[test]
+    fn live_pack_checks_production_without_requiring_promises() {
+        let ws = pack_workspace("live");
+        fs::write(
+            ws.join("src/lib.rs"),
+            r#"
+            fn emit() {
+                mpsc::channel();
+                Vec::with_capacity(n);
+                metrics::counter!("hits", "user_id" => id);
+                while busy { std::thread::sleep(d); }
+                let g = m.lock();
+                format!("{g}");
+            }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from([
+                "unbounded_channel src/lib.rs::emit".into(),
+                "live src/lib.rs::emit::untrusted_capacity".into(),
+                "live src/lib.rs::emit::prod_sleep_in_loop".into(),
+                "live src/lib.rs::emit::work_under_lock".into(),
+                "promise src/lib.rs::emit::high_cardinality_label::user_id".into(),
+            ])
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn verify_pack_respects_io_scope() {
+        let ws = pack_workspace("verify");
+        fs::write(ws.join("src/lib.rs"), "mod engine; mod transport;").unwrap();
+        for module in ["engine", "transport"] {
+            fs::write(
+                ws.join(format!("src/{module}.rs")),
+                "fn f() { HashMap::new(); Instant::now(); rand::thread_rng(); }",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from([
+                "verify src/engine.rs::f::nondet_clock".into(),
+                "verify src/engine.rs::f::nondet_rng".into(),
+                "proven workspace::missing_property_or_model_test".into(),
+            ])
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn staticlib_core_accepts_a_sibling_model_test() {
+        let ws = pack_workspace("safe");
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers=['ffi','nemesis']\n[workspace.metadata.carnage]\npacks=['safe','verify']").unwrap();
+        for name in ["ffi", "nemesis"] {
+            let dir = ws.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            let extra = if name == "ffi" {
+                "[lib]\ncrate-type=['staticlib']\n[package.metadata.carnage]\ncore=true"
+            } else {
+                ""
+            };
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\n{extra}"),
+            )
+            .unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        fs::write(ws.join("ffi/src/lib.rs"), "fn f() { unsafe {} }").unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_crates, ["ffi", "nemesis"]);
+        assert_eq!(
+            report.tiered_safe_keys,
+            BTreeSet::from([
+                "tcb ffi/src/lib.rs::unsafe_blocks#1".into(),
+                "tcb ffi/src/lib.rs::missing_forbid_unsafe".into(),
+                "tcb nemesis/src/lib.rs::missing_forbid_unsafe".into(),
+                "proven workspace::missing_property_or_model_test".into(),
+                "proven ffi::missing_property_or_model_test".into(),
+            ])
+        );
+        fs::create_dir_all(ws.join("nemesis/tests")).unwrap();
+        fs::write(
+            ws.join("nemesis/tests/model.rs"),
+            "#[test] fn p() { shuttle::check_random(|| {}, 10); }",
+        )
+        .unwrap();
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from([
+                "tcb ffi/src/lib.rs::unsafe_blocks#1".into(),
+                "tcb ffi/src/lib.rs::missing_forbid_unsafe".into(),
+                "tcb nemesis/src/lib.rs::missing_forbid_unsafe".into()
+            ])
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn formal_root_takes_precedence_over_optional_spec_directories() {
+        let ws = pack_workspace("formal");
+        assert!(audit_formal_workspace(&ws).unwrap().is_empty());
+        for root in ["tla", "spec"] {
+            let dir = ws.join(root);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Model.tla"), "").unwrap();
+            fs::write(dir.join("verify.sh"), format!("tlc {root}/Model.tla")).unwrap();
+        }
+        fs::write(ws.join("spec/Model.cfg"), "").unwrap();
+        assert_eq!(
+            audit_formal_workspace(&ws).unwrap(),
+            BTreeSet::from(["proven tla/Model.tla::missing_cfg".into()])
+        );
+        fs::create_dir_all(ws.join("formal")).unwrap();
+        assert!(audit_formal_workspace(&ws).unwrap().is_empty());
+        fs::remove_dir_all(ws).unwrap();
+    }
+
     #[test]
     fn proven_checks_integration_witnesses_and_formal_artifacts() {
         let ws = std::env::temp_dir().join(format!("carnage_proven_{}", std::process::id()));
@@ -1971,7 +2221,7 @@ allow_ffi = ["engine"]
         let verify = ws.join("formal/verify.sh");
         let lean = ws.join("formal/lean/nested/Proof.lean");
         let mq = ws.join(".mq.toml");
-        fs::write(&witness, "#[test] #[ignore] fn skipped() {}").unwrap();
+        fs::write(&witness, "#[kani::proof] #[ignore] fn skipped() {}").unwrap();
         fs::write(ws.join("formal/tla/Model.tla"), "").unwrap();
         fs::write(&verify, "tlc formal/tla/Ghost.tla").unwrap();
         fs::write(&lean, "theorem t : True := by sorry").unwrap();
@@ -2115,7 +2365,7 @@ saturation = "1 core"
         for (name, config) in [
             (
                 "trusted",
-                "[package.metadata.carnage]\ntcb=true\nallowed_deps=['helper']\n[dependencies]\nalias={package='helper',path='../helper'}",
+                "[package.metadata.carnage]\ntcb=true\nallowed_deps=['helper']\n[dependencies]\nalias={package='helper',path='../helper'}\n[target.'cfg(any())'.dependencies]\nother-ffi={path='../other-ffi'}",
             ),
             ("helper", "[dependencies]\nos-sys={path='../os-sys'}"),
             ("os-sys", ""),
@@ -2144,6 +2394,8 @@ saturation = "1 core"
         assert_eq!(
             report.tiered_safe_keys,
             BTreeSet::from([
+                "tcb trusted::disallowed_dep::other-ffi".into(),
+                "tcb trusted::native_dep::other-ffi".into(),
                 "tcb trusted::disallowed_dep::os-sys".into(),
                 "tcb trusted::native_dep::os-sys".into(),
                 "tcb trusted/src/lib.rs::unsafe_blocks#1".into(),
@@ -2151,6 +2403,16 @@ saturation = "1 core"
                 "tcb trusted/src/lib.rs::f::unsafe_op::assume_init".into(),
             ])
         );
+        let manifest = ws.join("trusted/Cargo.toml");
+        let config = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            manifest,
+            config.replace("tcb=true", "tcb=true\nallow_native=['os-sys']"),
+        )
+        .unwrap();
+        let mut expected = report.tiered_safe_keys;
+        assert!(expected.remove("tcb trusted::native_dep::os-sys"));
+        assert_eq!(run_analyze(&ws).unwrap().tiered_safe_keys, expected);
         fs::remove_dir_all(ws).unwrap();
     }
 
@@ -2178,7 +2440,9 @@ saturation = "1 core"
         );
         let missing = "[dependencies]\ncarnage_missing_fixture_abc = \"1\"\n";
         fs::write(ws.join("Cargo.toml"), format!("{manifest}{missing}")).unwrap();
-        assert!(run_analyze(&ws).unwrap_err().contains("cargo metadata"));
+        let err = run_analyze(&ws).unwrap_err();
+        assert!(err.contains("cargo metadata"), "{err}");
+        assert!(err.contains("carnage_missing_fixture_abc"), "{err}");
         fs::remove_dir_all(ws).unwrap();
     }
 
@@ -2225,6 +2489,7 @@ saturation = "1 core"
             skip_sans_io: false,
             workspace_dep_lib_names: &empty_ws_deps,
             in_loop: false,
+            cold: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
@@ -2663,6 +2928,18 @@ saturation = "1 core"
             fn each() { for i in 0..2 { let _ = format!("{i}"); } }
             fn repeat() { while true { format!("x"); } }
             fn forever() { loop { std::format!("x"); } }
+            fn cold() { loop {
+                Err(format!("bad"));
+                Result::Err(format!("bad"));
+                x.map_err(|_| format!("bad"));
+                x.with_context(|| format!("bad"));
+                x.ok_or_else(|| format!("bad"));
+                bail!(format!("bad"));
+                anyhow!(format!("bad"));
+                return format!("bad");
+            } }
+            fn receiver() { loop { parse(format!("hot")).map_err(f); } }
+            fn sibling() { loop { Err(format!("bad")); format!("hot"); } }
             #[cfg(test)] mod fixtures { fn test() { loop { format!("x"); todo!(); } } }
         "#;
         fs::write(tmp.join("src/lib.rs"), source).unwrap();
@@ -2680,7 +2957,9 @@ saturation = "1 core"
                 "panic src/lib.rs::crash",
                 "perf src/lib.rs::each::alloc_in_loop",
                 "perf src/lib.rs::forever::alloc_in_loop",
+                "perf src/lib.rs::receiver::alloc_in_loop",
                 "perf src/lib.rs::repeat::alloc_in_loop",
+                "perf src/lib.rs::sibling::alloc_in_loop",
                 "todo src/lib.rs::pending",
                 "todo src/lib.rs::stub",
             ]
@@ -2919,6 +3198,7 @@ mod tests {{
             skip_sans_io: false,
             workspace_dep_lib_names: &ws_deps,
             in_loop: false,
+            cold: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
@@ -2956,6 +3236,7 @@ mod tests {{
             skip_sans_io: false,
             workspace_dep_lib_names: &ws_deps,
             in_loop: false,
+            cold: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
@@ -2993,6 +3274,12 @@ mod tests {{
         assert!(is_test_source_path("tests.rs"));
         assert!(is_test_source_path("src/foo_tests.rs"));
         assert!(is_test_source_path("src/foo_test.rs"));
+        assert!(is_test_source_path("src/arena_tests/dispatch.rs"));
+        assert!(!is_test_source_path(r"src\upload\bench.rs"));
+        assert!(!is_test_source_path("src/thread_scale_bench.rs"));
+        assert!(!is_test_source_path("examples/src/bin/bench.rs"));
+        assert!(!is_test_source_path("examples/src/bin/oss_bench.rs"));
+        assert!(!is_test_source_path("src/test_helper.rs"));
         assert!(!is_test_source_path("src/test_helpers.rs"));
         assert!(is_test_source_path("crates/a/examples/demo.rs"));
         assert!(!is_test_source_path("examples/src/lib.rs"));

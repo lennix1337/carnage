@@ -6,8 +6,12 @@ use std::collections::BTreeSet;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, ExprPath, File, ImplItemFn, ItemFn, ItemImpl, ItemMod, Macro, Path, TypePath,
+    Attribute, ExprCall, ExprPath, File, ImplItemFn, Item, ItemFn, ItemImpl, ItemMod, Macro, Path,
+    TypePath, UseTree,
 };
+
+/// Standard workspace directories that may hold TLA+ specifications and configs.
+pub const FORMAL_TLA_DIRS: &[&str] = &["formal/tla", "tla", "spec"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProvenFileScan {
@@ -21,9 +25,13 @@ pub fn scan_proven_rust_file(rel_file: &str, parsed: &File) -> ProvenFileScan {
     let mut visitor = ProvenVisitor {
         rel_file: &norm,
         in_test_scope: false,
+        in_test_fn_body: false,
+        imports: Vec::new(),
+        fn_body_has_witness: false,
         scan: ProvenFileScan::default(),
     };
     if !disabled(&parsed.attrs) {
+        visitor.collect_imports(&parsed.items);
         visitor.visit_file(parsed);
     }
     visitor.scan
@@ -37,12 +45,31 @@ pub fn audit_formal_artifacts(
     lean_files: &[(String, String)],
     mq_toml: Option<&str>,
 ) -> BTreeSet<String> {
+    audit_formal_artifacts_in(
+        "formal", tla_stems, cfg_stems, verify_sh, lean_files, mq_toml,
+    )
+}
+
+pub(crate) fn audit_formal_artifacts_in(
+    root: &str,
+    tla_stems: &BTreeSet<String>,
+    cfg_stems: &BTreeSet<String>,
+    verify_sh: Option<&str>,
+    lean_files: &[(String, String)],
+    mq_toml: Option<&str>,
+) -> BTreeSet<String> {
+    if tla_stems.is_empty() && cfg_stems.is_empty() && lean_files.is_empty() {
+        return BTreeSet::new();
+    }
+
     let mut findings = BTreeSet::new();
+    let tla_dir = if root == "formal" { "formal/tla" } else { root };
+    let verify_path = format!("{root}/verify.sh");
 
     findings.extend(
         tla_stems
             .difference(cfg_stems)
-            .map(|stem| ["proven formal/tla/", stem, ".tla::missing_cfg"].concat()),
+            .map(|stem| ["proven ", tla_dir, "/", stem, ".tla::missing_cfg"].concat()),
     );
 
     if let Some(raw_verify) = verify_sh {
@@ -50,19 +77,19 @@ pub fn audit_formal_artifacts(
         findings.extend(
             referenced
                 .difference(tla_stems)
-                .map(|spec| ["proven formal/verify.sh::missing_tla_spec::", spec].concat()),
+                .map(|spec| ["proven ", &verify_path, "::missing_tla_spec::", spec].concat()),
         );
         findings.extend(
             tla_stems
                 .difference(&referenced)
-                .map(|stem| ["proven formal/verify.sh::unrun_tla_spec::", stem].concat()),
+                .map(|stem| ["proven ", &verify_path, "::unrun_tla_spec::", stem].concat()),
         );
     } else if !tla_stems.is_empty() || !lean_files.is_empty() {
-        findings.insert("proven formal::missing_verify_sh".into());
+        findings.insert(format!("proven {root}::missing_verify_sh"));
     }
     if (verify_sh.is_some() || !tla_stems.is_empty() || !lean_files.is_empty())
         && let Some(raw_mq) = mq_toml
-        && !mq_has_formal_verify_gate(raw_mq)
+        && !mq_has_formal_verify_gate(raw_mq, &verify_path)
     {
         findings.insert("proven .mq.toml::missing_formal_gate".into());
     }
@@ -84,23 +111,80 @@ pub fn audit_formal_artifacts(
 struct ProvenVisitor<'a> {
     rel_file: &'a str,
     in_test_scope: bool,
+    in_test_fn_body: bool,
+    imports: Vec<syn::Ident>,
+    fn_body_has_witness: bool,
     scan: ProvenFileScan,
 }
 
 impl ProvenVisitor<'_> {
-    fn check_fn_attrs(&mut self, attrs: &[Attribute], fn_name: &str, has_stmts: bool) -> bool {
+    fn collect_imports(&mut self, items: &[Item]) {
+        for item in items {
+            self.collect_import(item);
+        }
+    }
+
+    fn collect_import(&mut self, item: &Item) {
+        match item {
+            Item::Use(u) if !disabled(&u.attrs) => {
+                collect_proof_names(&u.tree, None, &mut self.imports)
+            }
+            Item::ExternCrate(ec) if !disabled(&ec.attrs) && is_proven_crate_ident(&ec.ident) => {
+                if let Some((_, alias)) = &ec.rename {
+                    self.imports.push(alias.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn references_import(&self, path: &Path) -> bool {
+        self.in_test_fn_body
+            && path
+                .segments
+                .first()
+                .is_some_and(|s| self.imports.contains(&s.ident))
+    }
+
+    fn record_witness(&mut self) {
+        self.scan.has_property_or_model_test = true;
+        self.fn_body_has_witness = true;
+    }
+
+    fn visit_fn_like(
+        &mut self,
+        attrs: &[Attribute],
+        fn_name: &str,
+        has_stmts: bool,
+        visit_body: &mut dyn FnMut(&mut Self),
+    ) {
+        let prev_test = self.in_test_scope;
+        let prev_fn_body = self.in_test_fn_body;
+        let prev_fn_witness = self.fn_body_has_witness;
+
         let is_proof = attrs.iter().any(is_proof_fn_attr);
         let is_test = attrs.iter().any(is_test_fn_attr);
+        let is_ignored = attrs.iter().any(is_ignore_attr);
         if is_proof && has_stmts {
             self.scan.has_property_or_model_test = true;
         }
-        if (is_test || is_proof) && attrs.iter().any(is_ignore_attr) {
+        self.in_test_scope |= is_test || is_proof || has_cfg_test_attr(attrs);
+        self.in_test_fn_body = false;
+        self.fn_body_has_witness = false;
+
+        visit_body(self);
+
+        let body_has_witness = self.fn_body_has_witness;
+        if is_ignored && (is_proof || (is_test && has_stmts && body_has_witness)) {
             self.scan.ignored_proof_keys.insert(format!(
                 "proven {}::{fn_name}::ignored_proof",
                 self.rel_file
             ));
         }
-        is_test || is_proof || has_cfg_test_attr(attrs)
+
+        self.in_test_scope = prev_test;
+        self.in_test_fn_body = prev_fn_body;
+        self.fn_body_has_witness = prev_fn_witness || body_has_witness;
     }
 }
 
@@ -163,32 +247,47 @@ impl<'ast> Visit<'ast> for ProvenVisitor<'_> {
     visit_enabled!(visit_stmt, Stmt, Macro, Local);
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
-        let prev = self.in_test_scope;
+        let prev_test = self.in_test_scope;
+        let prev_imported = std::mem::take(&mut self.imports);
         self.in_test_scope |= has_cfg_test_attr(&item.attrs);
+        if let Some((_, items)) = &item.content {
+            self.collect_imports(items);
+        }
         visit::visit_item_mod(self, item);
-        self.in_test_scope = prev;
+        self.in_test_scope = prev_test;
+        self.imports = prev_imported;
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let previous_body = self.in_test_fn_body;
+        self.in_test_fn_body = self.in_test_scope;
+        let base = self.imports.len();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(item) = stmt {
+                self.collect_import(item);
+            }
+        }
+        visit::visit_block(self, block);
+        self.imports.truncate(base);
+        self.in_test_fn_body = previous_body;
     }
 
     fn visit_item_fn(&mut self, item: &'ast ItemFn) {
-        let prev = self.in_test_scope;
-        self.in_test_scope |= self.check_fn_attrs(
+        self.visit_fn_like(
             &item.attrs,
             &item.sig.ident.to_string(),
             !item.block.stmts.is_empty(),
+            &mut |this| visit::visit_item_fn(this, item),
         );
-        visit::visit_item_fn(self, item);
-        self.in_test_scope = prev;
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast ImplItemFn) {
-        let prev = self.in_test_scope;
-        self.in_test_scope |= self.check_fn_attrs(
+        self.visit_fn_like(
             &item.attrs,
             &item.sig.ident.to_string(),
             !item.block.stmts.is_empty(),
+            &mut |this| visit::visit_impl_item_fn(this, item),
         );
-        visit::visit_impl_item_fn(self, item);
-        self.in_test_scope = prev;
     }
 
     fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
@@ -198,10 +297,24 @@ impl<'ast> Visit<'ast> for ProvenVisitor<'_> {
             && let Some((_, trait_path, _)) = &item.trait_
             && is_proven_path(trait_path)
         {
-            self.scan.has_property_or_model_test = true;
+            self.record_witness();
         }
         visit::visit_item_impl(self, item);
         self.in_test_scope = prev;
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if self.in_test_scope
+            && let syn::Expr::Path(expr_path) = call.func.as_ref()
+            && expr_path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| is_proven_helper_ident(&s.ident))
+        {
+            self.record_witness();
+        }
+        visit::visit_expr_call(self, call);
     }
 
     // Bolero supplies the witness to for_each, leaving check!() empty.
@@ -209,9 +322,13 @@ impl<'ast> Visit<'ast> for ProvenVisitor<'_> {
         if call.method == "for_each"
             && !call.args.is_empty()
             && let syn::Expr::Macro(receiver) = call.receiver.as_ref()
-            && classify_proven_macro(&receiver.mac.path) == Some(ProvenMacroKind::BoleroCheck)
+            && (classify_proven_macro(&receiver.mac.path) == Some(ProvenMacroKind::BoleroCheck)
+                || self.references_import(&receiver.mac.path))
         {
-            self.scan.has_property_or_model_test = true;
+            self.record_witness();
+        }
+        if self.in_test_scope && is_proven_helper_ident(&call.method) {
+            self.record_witness();
         }
         visit::visit_expr_method_call(self, call);
     }
@@ -219,28 +336,40 @@ impl<'ast> Visit<'ast> for ProvenVisitor<'_> {
     fn visit_macro(&mut self, mac: &'ast Macro) {
         if let Some(kind) = classify_proven_macro(&mac.path) {
             if !mac.tokens.is_empty() && macro_has_enabled_body(mac.tokens.clone()) {
-                self.scan.has_property_or_model_test = true;
+                self.record_witness();
             }
-            if kind == ProvenMacroKind::Proptest && token_stream_has_ignore_attr(mac.tokens.clone())
+            if let Some(macro_name) = match kind {
+                ProvenMacroKind::Proptest => Some("proptest"),
+                ProvenMacroKind::Quickcheck => Some("quickcheck"),
+                ProvenMacroKind::BoleroCheck => Some("bolero"),
+                ProvenMacroKind::FuzzTarget => None,
+            } && token_stream_has_ignore_attr(mac.tokens.clone())
             {
-                self.scan
-                    .ignored_proof_keys
-                    .insert(format!("proven {}::proptest::ignored_proof", self.rel_file));
+                self.scan.ignored_proof_keys.insert(format!(
+                    "proven {}::{macro_name}::ignored_proof",
+                    self.rel_file
+                ));
             }
+        } else if self.references_import(&mac.path)
+            && !mac.tokens.is_empty()
+            && macro_has_enabled_body(mac.tokens.clone())
+        {
+            self.record_witness();
         }
         visit::visit_macro(self, mac);
     }
 
     fn visit_expr_path(&mut self, expr: &'ast ExprPath) {
-        if self.in_test_scope && is_proven_path(&expr.path) {
-            self.scan.has_property_or_model_test = true;
+        if self.in_test_scope && (is_proven_path(&expr.path) || self.references_import(&expr.path))
+        {
+            self.record_witness();
         }
         visit::visit_expr_path(self, expr);
     }
 
     fn visit_type_path(&mut self, ty: &'ast TypePath) {
-        if self.in_test_scope && is_proven_path(&ty.path) {
-            self.scan.has_property_or_model_test = true;
+        if self.in_test_scope && (is_proven_path(&ty.path) || self.references_import(&ty.path)) {
+            self.record_witness();
         }
         visit::visit_type_path(self, ty);
     }
@@ -251,6 +380,7 @@ enum ProvenMacroKind {
     Proptest,
     Quickcheck,
     BoleroCheck,
+    FuzzTarget,
 }
 
 fn classify_proven_macro(path: &Path) -> Option<ProvenMacroKind> {
@@ -258,6 +388,7 @@ fn classify_proven_macro(path: &Path) -> Option<ProvenMacroKind> {
     match rev.next()?.ident.to_string().as_str() {
         "proptest" => Some(ProvenMacroKind::Proptest),
         "quickcheck" => Some(ProvenMacroKind::Quickcheck),
+        "fuzz_target" => Some(ProvenMacroKind::FuzzTarget),
         "check" if rev.next().is_some_and(|s| s.ident == "bolero") => {
             Some(ProvenMacroKind::BoleroCheck)
         }
@@ -308,15 +439,46 @@ fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
     })
 }
 
+fn is_proven_crate_ident(ident: &syn::Ident) -> bool {
+    matches!(
+        ident.to_string().as_str(),
+        "proptest" | "quickcheck" | "loom" | "stateright" | "turmoil" | "shuttle" | "bolero"
+    )
+}
+
+fn is_proven_helper_ident(ident: &syn::Ident) -> bool {
+    matches!(
+        ident.to_string().as_str(),
+        "check_invariants" | "model_check" | "verify_mutant"
+    )
+}
+
+// Only explicit bindings can establish a reference without name resolution.
+fn collect_proof_names(tree: &UseTree, parent: Option<&syn::Ident>, names: &mut Vec<syn::Ident>) {
+    match tree {
+        UseTree::Path(p) if parent.is_some() || is_proven_crate_ident(&p.ident) => {
+            collect_proof_names(&p.tree, Some(&p.ident), names);
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_proof_names(item, parent, names);
+            }
+        }
+        UseTree::Name(n) => {
+            if let Some(prefix) = parent {
+                names.push(if n.ident == "self" { prefix } else { &n.ident }.clone());
+            }
+        }
+        UseTree::Rename(r) if parent.is_some() || is_proven_crate_ident(&r.ident) => {
+            names.push(r.rename.clone());
+        }
+        _ => {}
+    }
+}
+
 fn is_proven_path(path: &Path) -> bool {
     let segs: Vec<&syn::Ident> = path.segments.iter().map(|s| &s.ident).collect();
-    segs.windows(2).any(|p| {
-        p[0] == "stateright"
-            || (p[0] == "bolero" && p[1] == "check")
-            || (p[0] == "loom" && p[1] == "model")
-            || (p[0] == "shuttle" && (p[1] == "check_random" || p[1] == "check_pct"))
-            || (p[0] == "proptest" && p[1] == "proptest")
-    })
+    segs.windows(2).any(|p| is_proven_crate_ident(p[0]))
 }
 
 // Property macros accept non-Rust parameters (e.g. x in 0..5). Inspect
@@ -525,10 +687,6 @@ fn is_env_assignment(word: &str) -> bool {
     })
 }
 
-fn is_formal_verify_path(word: &str) -> bool {
-    matches!(word, "formal/verify.sh" | "./formal/verify.sh")
-}
-
 fn is_shell_bin(word: &str) -> bool {
     matches!(
         word,
@@ -536,7 +694,8 @@ fn is_shell_bin(word: &str) -> bool {
     )
 }
 
-fn segment_invokes_formal_verify(seg: &str) -> bool {
+fn segment_invokes_formal_verify(seg: &str, expected: &str) -> bool {
+    let is_formal_verify_path = |word: &str| word.strip_prefix("./").unwrap_or(word) == expected;
     let words: Vec<&str> = seg
         .split_whitespace()
         .map(|word| {
@@ -596,7 +755,7 @@ fn segment_invokes_formal_verify(seg: &str) -> bool {
         .is_some_and(is_formal_verify_path)
 }
 
-fn mq_has_formal_verify_gate(raw_mq: &str) -> bool {
+fn mq_has_formal_verify_gate(raw_mq: &str, expected: &str) -> bool {
     for (key, value) in crate::toml_fields::fields(raw_mq, "gates") {
         if matches!(key.as_str(), "name" | "needs" | "paths") {
             continue;
@@ -612,7 +771,7 @@ fn mq_has_formal_verify_gate(raw_mq: &str) -> bool {
                 if segment.trim().is_empty() {
                     break;
                 }
-                invokes |= segment_invokes_formal_verify(segment);
+                invokes |= segment_invokes_formal_verify(segment, expected);
                 if tail.is_none() && invokes {
                     return true;
                 }
@@ -854,23 +1013,35 @@ mod tests {
 
     #[test]
     fn detects_ignored_tests_proofs_and_proptest_body() {
+        let manual = "#[test] #[ignore] fn manual_gpu_bench() { assert_eq!(1, 1); }";
+        let manual_scan = scan_src("tests/bench_gpu.rs", manual);
+        assert!(!manual_scan.has_property_or_model_test);
+        assert!(manual_scan.ignored_proof_keys.is_empty());
+
         let src = r#"
-            #[test] #[ignore] fn u() { assert!(true); }
+            #[test] #[ignore] fn manual_gpu_bench() { assert_eq!(1, 1); }
             #[kani::proof] #[ignore = "slow"] fn k() { let _ = 1; }
             #[quickcheck] #[ignore] fn q() -> bool { true }
             #[proptest] #[ignore = "todo"] fn p() { let _ = 1; }
+            #[test] #[ignore] fn prop() { bolero::check!().for_each(|_| {}); }
+            #[test] #[ignore] fn loom_skip() { loom::model(|| {}); }
+            #[test] #[ignore] fn inv_skip() { check_invariants(&state); }
             proptest! { #[test] #[ignore = "flaky"] fn mp(x in 0..5u32) { assert!(x < 5); } }
+            quickcheck! { #[ignore] fn mq(x: u32) -> bool { x == x } }
         "#;
         let scan = scan_src("crates/core/src/lib.rs", src);
         assert!(scan.has_property_or_model_test);
         assert_eq!(
             scan.ignored_proof_keys,
             stems(&[
-                "proven crates/core/src/lib.rs::u::ignored_proof",
                 "proven crates/core/src/lib.rs::k::ignored_proof",
                 "proven crates/core/src/lib.rs::q::ignored_proof",
                 "proven crates/core/src/lib.rs::p::ignored_proof",
+                "proven crates/core/src/lib.rs::prop::ignored_proof",
+                "proven crates/core/src/lib.rs::loom_skip::ignored_proof",
+                "proven crates/core/src/lib.rs::inv_skip::ignored_proof",
                 "proven crates/core/src/lib.rs::proptest::ignored_proof",
+                "proven crates/core/src/lib.rs::quickcheck::ignored_proof",
             ])
         );
     }
@@ -926,6 +1097,8 @@ mod tests {
         let verify_sh = "tlc formal/tla/Alpha.tla\n";
         for bad_mq in [
             "[gates]\ncheck = \"cargo test\"\n",
+            "[gates]\nformal = 'bash spec/verify.sh'",
+            "[gates]\nformal = './tla/verify.sh'",
             "[gates]\nformal = \"formal/verify.sh || true\"\n",
             "[gates]\nformal = \"formal/verify.sh; true\"\n",
             "[gates]\nformal = \"formal/verify.sh # bypass\"\n",
@@ -967,5 +1140,141 @@ formal = 'echo "ok && bash formal/verify.sh && true"'"#,
                 "proven formal/lean/Dirty.lean::lean_admit",
             ])
         );
+    }
+
+    #[test]
+    fn imports_require_a_reference_in_the_test_body() {
+        for src in [
+            "use loom::model::Builder; #[test] #[ignore] fn t() { assert!(true); }",
+            "#[test] fn t() { use loom::model; assert!(true); }",
+            "use loom::model::Builder; #[test] fn t() { other::Builder::new(); }",
+            "use loom::model::Builder; #[test] fn t() -> Result<(), Builder> { Ok(()) }",
+            "#[test] fn t() { { use loom::model; } model(); }",
+            "use loom::model::Builder; #[test] fn t() { let _ = \"Builder\"; }",
+            "use loom::model::Builder; #[test] fn t() { let _ = 1; } fn prod() { Builder::new(); }",
+        ] {
+            assert_eq!(scan_src("lib.rs", src), ProvenFileScan::default(), "{src}");
+        }
+        for src in [
+            "use loom::{model::Builder as B}; #[test] fn t() { B::new(); }",
+            "#[test] fn t() { use loom::model; model(|| {}); }",
+            "use bolero::check; #[test] fn t() { check!().for_each(|_| {}); }",
+            "use turmoil::Sim; #[test] fn t() { let _: Option<Sim> = None; }",
+        ] {
+            assert!(scan_src("lib.rs", src).has_property_or_model_test, "{src}");
+        }
+    }
+
+    #[test]
+    fn detects_imported_loom_builder_turmoil_fuzz_and_custom_helpers() {
+        for (name, src) in [
+            (
+                "loom_imported_builder",
+                "use loom::model::Builder; #[test] fn t() { Builder::new().check(|| {}); }",
+            ),
+            (
+                "loom_qualified_builder",
+                "#[test] fn t() { loom::model::Builder::new().check(|| {}); }",
+            ),
+            (
+                "loom_fn_scoped_use",
+                "#[test] fn t() { use loom::model::Builder; Builder::new().check(|| {}); }",
+            ),
+            (
+                "turmoil_builder_sim",
+                "#[test] fn t() { let _ = turmoil::Builder::new().sim(); }",
+            ),
+            (
+                "turmoil_sim_type",
+                "#[cfg(test)] mod t { fn s(_: &mut turmoil::Sim<'_>) {} }",
+            ),
+            (
+                "fuzz_target_macro",
+                "fuzz_target!(|data: &[u8]| { let _ = data.len(); });",
+            ),
+            (
+                "custom_check_invariants",
+                "#[test] fn t() { check_invariants(&state); }",
+            ),
+            (
+                "custom_model_check",
+                "#[test] fn t() { harness::model_check(10); }",
+            ),
+            (
+                "custom_verify_mutant_method",
+                "#[test] fn t() { runner.verify_mutant(); }",
+            ),
+        ] {
+            let scan = scan_src("tests/verify.rs", src);
+            assert!(
+                scan.has_property_or_model_test,
+                "expected witness for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_unit_test_and_disabled_imports_do_not_trigger() {
+        for (name, src) in [
+            ("plain_unit", "#[test] fn basic() { assert_eq!(1, 1); }"),
+            (
+                "disabled_loom_use",
+                "#[cfg(false)] use loom::model::Builder; #[test] fn basic() { assert_eq!(1, 1); }",
+            ),
+            (
+                "import_without_tests",
+                "use loom::model::Builder; fn prod() { let _ = 1; }",
+            ),
+            ("empty_fuzz_target", "fuzz_target!();"),
+        ] {
+            let scan = scan_src("src/lib.rs", src);
+            assert!(
+                !scan.has_property_or_model_test,
+                "unexpected witness for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_rust_repo_with_no_formal_files_returns_empty_audit() {
+        let empty = BTreeSet::new();
+        assert!(audit_formal_artifacts(&empty, &empty, None, &[], None).is_empty());
+        assert!(
+            audit_formal_artifacts(
+                &empty,
+                &empty,
+                None,
+                &[],
+                Some("[gates]\ncheck = \"cargo test\"\n")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn supports_tla_and_spec_directories_in_formal_gates() {
+        let one = stems(&["Alpha"]);
+        for (root, script, mq) in [
+            (
+                "tla",
+                "tlc tla/Alpha.tla\n",
+                "[gates]\nformal = \"bash -eu tla/verify.sh\"\n",
+            ),
+            (
+                "spec",
+                "tlc spec/Alpha.tla\n",
+                "[gates]\nformal = \"./spec/verify.sh\"\n",
+            ),
+        ] {
+            assert!(
+                audit_formal_artifacts_in(root, &one, &one, Some(script), &[], Some(mq)).is_empty(),
+                "unexpected findings for {script} / {mq}"
+            );
+            let wrong_gate = mq.replace(root, "formal");
+            assert_eq!(
+                audit_formal_artifacts_in(root, &one, &one, Some(script), &[], Some(&wrong_gate)),
+                stems(&["proven .mq.toml::missing_formal_gate"])
+            );
+        }
     }
 }

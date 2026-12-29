@@ -46,6 +46,15 @@ pub fn audit_tcb_deps(
     deps: &BTreeSet<String>,
     allowed_deps: Option<&[String]>,
 ) -> BTreeSet<String> {
+    audit_tcb_deps_with_native(name, deps, allowed_deps, &[])
+}
+
+pub fn audit_tcb_deps_with_native(
+    name: &str,
+    deps: &BTreeSet<String>,
+    allowed_deps: Option<&[String]>,
+    allow_native: &[String],
+) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for dep in deps {
         if allowed_deps.is_some_and(|allowed| allowed.contains(dep)) {
@@ -54,9 +63,10 @@ pub fn audit_tcb_deps(
         if allowed_deps.is_some() {
             keys.insert(format!("tcb {name}::disallowed_dep::{dep}"));
         }
-        if dep.ends_with("-sys")
-            || dep.ends_with("-ffi")
-            || matches!(dep.as_str(), "libc" | "mach2" | "winapi")
+        if !allow_native.contains(dep)
+            && (dep.ends_with("-sys")
+                || dep.ends_with("-ffi")
+                || matches!(dep.as_str(), "libc" | "mach2" | "winapi"))
         {
             keys.insert(format!("tcb {name}::native_dep::{dep}"));
         }
@@ -599,6 +609,25 @@ mod tests {
                 "tcb lib.rs::dynamic_include".into(),
             ])
         );
+    }
+
+    #[test]
+    fn native_grants_do_not_enable_or_override_allowed_deps() {
+        let meta = parse_crate_meta(
+            r#"[package.metadata.carnage]
+allow_native = ["libc", "mach2"]"#,
+        );
+        assert_eq!(meta.allow_native, ["libc", "mach2"]);
+        assert_eq!(meta.allowed_deps, None);
+        let deps = ["libc", "mach2", "other", "libc-sys"]
+            .map(String::from)
+            .into();
+        let audit = |allowed| audit_tcb_deps_with_native("x", &deps, allowed, &meta.allow_native);
+        assert_eq!(
+            audit(None),
+            BTreeSet::from(["tcb x::native_dep::libc-sys".into()])
+        );
+        assert!(audit(Some(&[])).contains("tcb x::disallowed_dep::libc"));
     }
 
     #[test]

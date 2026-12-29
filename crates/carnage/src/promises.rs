@@ -129,7 +129,47 @@ pub fn audit_workspace_promises(
     findings
 }
 
+#[derive(Default)]
+struct MetricReferences(bool);
+
+impl<'ast> Visit<'ast> for MetricReferences {
+    fn visit_ident(&mut self, id: &'ast syn::Ident) {
+        self.0 |= id == "metrics" || id == "prometheus";
+    }
+}
+
+fn metric_receiver(expr: &syn::Expr) -> bool {
+    let mentions_metric = |id: &syn::Ident| {
+        let name = id.to_string().to_ascii_lowercase();
+        ["counter", "gauge", "histogram", "metric"]
+            .iter()
+            .any(|word| name.contains(word))
+    };
+    match expr {
+        syn::Expr::Path(p) => p.path.segments.iter().any(|s| mentions_metric(&s.ident)),
+        syn::Expr::Call(c) => metric_receiver(&c.func),
+        syn::Expr::MethodCall(m) => mentions_metric(&m.method) || metric_receiver(&m.receiver),
+        syn::Expr::Field(f) => {
+            matches!(&f.member, syn::Member::Named(id) if mentions_metric(id))
+                || metric_receiver(&f.base)
+        }
+        syn::Expr::Paren(p) => metric_receiver(&p.expr),
+        syn::Expr::Reference(r) => metric_receiver(&r.expr),
+        syn::Expr::Try(t) => metric_receiver(&t.expr),
+        syn::Expr::Await(a) => metric_receiver(&a.base),
+        syn::Expr::Macro(m) => m
+            .mac
+            .path
+            .segments
+            .iter()
+            .any(|s| mentions_metric(&s.ident)),
+        _ => false,
+    }
+}
+
 struct MetricAudit<'a> {
+    parsed: &'a syn::File,
+    references_metrics: Option<bool>,
     file: &'a str,
     function: String,
     findings: BTreeSet<String>,
@@ -286,7 +326,14 @@ impl<'ast> Visit<'ast> for MetricAudit<'_> {
         }
         if !self.function.is_empty()
             && (call.method == "with_label_values"
-                || (call.method == "label" && call.args.len() >= 2))
+                || (call.method == "label"
+                    && call.args.len() == 2
+                    && (metric_receiver(&call.receiver)
+                        || *self.references_metrics.get_or_insert_with(|| {
+                            let mut refs = MetricReferences::default();
+                            refs.visit_file(self.parsed);
+                            refs.0
+                        }))))
         {
             for (i, arg) in call.args.iter().enumerate() {
                 self.labels(arg.to_token_stream(), i == 0);
@@ -298,6 +345,8 @@ impl<'ast> Visit<'ast> for MetricAudit<'_> {
 
 pub fn audit_metric_labels_file(rel_file: &str, parsed: &syn::File) -> BTreeSet<String> {
     let mut audit = MetricAudit {
+        parsed,
+        references_metrics: None,
         file: rel_file,
         function: String::new(),
         findings: BTreeSet::new(),
@@ -468,5 +517,35 @@ saturation = '50%'
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn labels_need_metric_context() {
+        for (receiver, suffix, count) in [
+            ("workspace", "", 0),
+            ("workspace", "use metrics::Counter;", 1),
+            ("m", "use prometheus::Registry;", 1),
+            ("self.request_counter", "", 1),
+            ("registry.gauge().clone()", "", 1),
+            ("Histogram::new()", "", 1),
+            ("my_metric", "", 1),
+        ] {
+            let src =
+                format!(r#"fn f() {{ {receiver}.label("name", format!("{{id}}")); }} {suffix}"#);
+            assert_eq!(metrics(&src).len(), count * 2, "{src}");
+        }
+    }
+
+    #[test]
+    fn explicit_metrics_need_no_import() {
+        let keys = metrics(
+            r#"fn emit() {
+            counter!("hits","name" => id);
+            gauge!("size","email" => id);
+            histogram!("time","token" => id);
+            m.with_label_values(&[&format!("{id}")]);
+        }"#,
+        );
+        assert_eq!(keys.len(), 4);
     }
 }

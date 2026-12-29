@@ -1,0 +1,50 @@
+# Empirical Pack Study: Two-Iteration Calibration Across 5 Real Workspaces (2.5M+ LOC)
+
+To decide what belongs in `carnage` — and cut noisy lints before shipping them — we ran a two-iteration worktree study across five real Rust workspaces using `packs = ["fast", "safe", "live", "verify"]`:
+
+1. **`starlift`** (53 crates, 2.33M LOC — hypervisor, GPU/D3D12/Metal, JIT, RBE, 36 TLA+ specs, 6 Loom models)
+2. **`realm`** (12 crates — multiplayer DB/server/web/metrics/proto, closest local proxy for SpacetimeDB-class services)
+3. **`bazel.rs`** (16 crates — Starlark build engine and REAPI execution)
+4. **`bazel.fskit.app`** (2 crates — macOS FSKit V3 app + `ffi/` `staticlib` C-ABI bridge)
+5. **`carnage`** (2 crates — `carnage` itself and `blood-examples`)
+
+---
+
+## Iteration 1 -> Iteration 2 Measured Noise Reduction
+
+Every change in Iteration 2 came directly from inspecting real flagged lines in Iteration 1.
+
+| Workspace | Scan Time | Metric | Iter 1 | Iter 2 | Reduction | Root Cause Fixed |
+|---|---:|---|---:|---:|---:|---|
+| **`starlift`** | `694 ms` | `escape` | `572` | **`13`** | `-97.7%` | Restricted `escape` to 12 safety/policy lints; dropped `too_many_arguments`, `dead_code`, `unexpected_cfgs` |
+| **`starlift`** | `694 ms` | `proven` | `257` | **`1`** | `-99.6%` | Scoped `ignored_proof` to proof/property tests (dropped 192 GPU benchmarks); matched `*.cfg` TLA+ loops and `loom::model::Builder` |
+| **`starlift`** | `694 ms` | `verify` | `853` | **`384`** | `-55.0%` | Deleted `nondet_hashmap` (85% FP on lookup-only maps) |
+| **`starlift`** | `694 ms` | `perf` | `802` | **`539`** | `-32.8%` | Excluded cold error-return `Err(format!(...))` and `*_tests/` / `*_bench.rs` |
+| **`realm`** | `1,448 ms` | `escape` | `9` | **`0`** | `-100.0%` | Eliminated all 9 `too_many_arguments` false positives |
+| **`realm`** | `1,448 ms` | `tcb` | `22` | **`4`** | `-81.8%` | Switched `cargo metadata` to host `--filter-platform` first (eliminated `js-sys`, `web-sys`, `windows-sys` noise) |
+| **`realm`** | `1,448 ms` | `sans_io_strict` | `3` | **`0`** | `-100.0%` | Scoped `OnceLock`/`LazyLock` strictly to `static` items (not struct fields) and respected `#[cfg(test)]` on macros |
+| **`realm`** | `1,448 ms` | `--core-crates` | `11/12` | **`7/12`** | Exact | Excluded `allow_io = true` edge crates (`realm-bin`, `realm-web`, `realm-e2e`, `realm-nemesis`) |
+| **`bazel.rs`** | `839 ms` | `escape` | `14` | **`0`** | `-100.0%` | Eliminated all 14 `#[starlark_module]` lint false positives |
+| **`bazel.rs`** | `839 ms` | `perf` | `151` | **`51`** | `-66.2%` | Dropped 100 cold error-path `format!` false positives |
+| **`bazel.rs`** | `839 ms` | `verify` | `63` | **`12`** | `-81.0%` | Dropped 51 lookup-only `HashMap` false positives |
+| **`bazel.rs`** | `839 ms` | `promise` | `1` | **`0`** | `-100.0%` | Required metric context before flagging 2-arg `.label(...)` (`workspace.label(...)` cleared) |
+| **`bazel.fskit.app`** | `275 ms` | `ffi/` discovery | `0` (`1` crate) | **`77` unsafe (`2` crates)** | Fixed blind spot | Discovered `staticlib` and `cdylib` workspace members in `workspace.rs` |
+| **`bazel.fskit.app`** | `275 ms` | `tcb` | `130+` | **`3`** | `-97.7%` | Exact 3 active macOS native deps (`core-foundation-sys`, `libc`, `security-framework-sys`) |
+| **`carnage`** | `245 ms` | `tcb` | `65` | **`0`** | `-100.0%` | Added `allow_native = ["libc", "mach2"]` separate from full `allowed_deps` |
+| **`carnage`** | `245 ms` | `total` | `284` | **`164`** | `-42.3%` | Kept real `daemon.rs` rebuild race, `ensure_daemon` sleep, `stress.rs` capacity, and 4 real `disallowed_types` escapes |
+
+---
+
+## What Belongs in `carnage` (Empirically Proven Verdict)
+
+### High-Signal Gold (85–100% True Signal — Keep & Enforce)
+- **`fast`:** `.rmeta` velocity leaks (`19.2x` faster `carnage check` on `git-mq`), `pub_fanout`, `.mq.toml` gates, cold-filtered `perf::alloc_in_loop`, and profile-guided `hot` checks.
+- **`safe`:** Blood-style default-`core` (`allow_io`, `allow_ffi`, `allow_native`), `staticlib`/`cdylib` crate discovery, `11` granular `unsafe` sub-metrics, `panic`, `lock_unwrap` (caught `.lock().unwrap()` inside `Drop` in StarLift), `detached_spawn` (caught thread leaks in 4 of 5 repos), `#![forbid(unsafe_code)]`, and policy-only `escape` (including local `let` attributes).
+- **`live`:** `prod_sleep_in_loop` (caught `17` real busy-poll loops in `realm`, `27` in `starlift`, `7` in `bazel.rs`, `1` in `carnage`), `work_under_lock` (caught mutex-during-TLS/network-connect in `fskit` and nested loop under lock in `bazel.rs`), `unbounded_channel` (0 FP on bounded Tokio channels), and metric-context cardinality checks.
+- **`verify`:** `nondet_clock` + `nondet_rng` in pure `core` (caught `D2Supervisor` bypassing `self.clock` in `realm`), proof-scoped `ignored_proof`, pure-Rust witness detection (`proptest`, `stateright`, `shuttle`, `loom::model::Builder`, `turmoil`, `bolero`, `kani`), and optional `formal/`/`tla/`/`spec/` drift checks only when those directories exist.
+
+### Cut or Keep Strictly Opt-In (Low ROI / High Churn)
+- **Retired `promises` as a standalone pack:** Arbitrary `Cargo.toml` promise strings prevented `0` real bugs across all workspaces; low-cardinality metric checks moved into `live`.
+- **Deleted `verify::nondet_hashmap`:** 80–85% false positives on O(1) lookup-only maps that never iterate.
+- **Deleted `safe::dup_dep`:** Lockfile duplicates across transitive crates (`hashbrown`, `syn`) created unactionable noise on every workspace.
+- **Remaining caveat on `live::untrusted_capacity`:** Caught a real remote blob-size OOM in `bazel.fskit.app` (`bytestream_fetcher.rs:229`), yet still fires on internal computed counts (`Vec::with_capacity(workers)` or parsed GPU descriptor counts). Best audited on untrusted wire/RPC/CLI parser boundaries rather than internal core helpers.

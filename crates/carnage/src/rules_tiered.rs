@@ -1,4 +1,4 @@
-//! Pure sans-IO tiered ratchet rules (`hot = true`, `tcb = true`, `escape`, `test_sleep`,
+//! Pure sans-IO tiered ratchet rules (`hot = true`, `core = true`, `escape`, `test_sleep`,
 //! `unbounded_channel`) and `< 2 KB` agent dispatch card formatting.
 
 use std::collections::BTreeSet;
@@ -18,6 +18,8 @@ pub struct WorkspaceTiers {
     pub explicit: bool,
     pub fast: bool,
     pub safe: bool,
+    pub live: bool,
+    pub verify: bool,
     pub promises: bool,
     pub proven: bool,
 }
@@ -108,6 +110,7 @@ pub struct CrateMeta {
     pub hot: bool,
     pub hot_modules: Vec<String>,
     pub tcb: bool,
+    pub allow_native: Vec<String>,
     pub allowed_deps: Option<Vec<String>>,
     pub allow_io: CapabilityScope,
     pub allow_ffi: CapabilityScope,
@@ -116,6 +119,10 @@ pub struct CrateMeta {
 
 impl CrateMeta {
     pub fn is_tcb_crate(&self, safe_tier: bool) -> bool {
+        self.tcb || (safe_tier && self.allow_ffi.is_none() && self.allow_io.is_none())
+    }
+
+    pub fn requires_forbid_unsafe(&self, safe_tier: bool) -> bool {
         self.tcb || (safe_tier && self.allow_ffi.is_none())
     }
 
@@ -190,18 +197,27 @@ pub fn parse_workspace_tiers(cargo_toml: &str) -> WorkspaceTiers {
                     explicit: true,
                     fast: true,
                     safe: true,
+                    live: true,
+                    verify: true,
                     promises: true,
                     proven: true,
                 };
             }
-            "tiers" if value.starts_with('[') => {
+            "packs" | "tiers" if value.starts_with('[') => {
                 out.explicit = true;
                 for tier in crate::toml_fields::strings(&value) {
                     match tier.as_str() {
                         "fast" => out.fast = true,
                         "safe" => out.safe = true,
-                        "promises" => out.promises = true,
-                        "proven" => out.proven = true,
+                        "live" => out.live = true,
+                        "promises" => {
+                            out.promises = true;
+                            out.live = true;
+                        }
+                        "verify" | "proven" => {
+                            out.verify = true;
+                            out.proven = true;
+                        }
                         _ => {}
                     }
                 }
@@ -216,7 +232,7 @@ pub fn parse_crate_meta(cargo_toml: &str) -> CrateMeta {
     let mut meta = CrateMeta::default();
     for (key, value) in crate::toml_fields::fields(cargo_toml, "package.metadata.carnage") {
         match key.as_str() {
-            "tcb" => meta.tcb = value == "true",
+            "core" | "tcb" => meta.tcb |= value == "true",
             "allow_io" | "allow_ffi" => {
                 let scope = CapabilityScope::parse(&value);
                 meta.invalid_grant |= scope.is_none();
@@ -230,6 +246,7 @@ pub fn parse_crate_meta(cargo_toml: &str) -> CrateMeta {
             "hot" if value.starts_with('[') => {
                 meta.hot_modules = crate::toml_fields::strings(&value)
             }
+            "allow_native" => meta.allow_native = crate::toml_fields::strings(&value),
             "allowed_deps" => meta.allowed_deps = Some(crate::toml_fields::strings(&value)),
             _ => {}
         }
@@ -261,6 +278,27 @@ fn is_test_attr(attrs: &[Attribute]) -> bool {
         }
     }
     false
+}
+
+fn policy_lint(entry: &syn::Meta) -> bool {
+    let syn::Meta::Path(path) = entry else {
+        return false;
+    };
+    matches!(
+        path_tail(path).as_str(),
+        "unsafe_code"
+            | "warnings"
+            | "clippy::disallowed_types"
+            | "clippy::disallowed_methods"
+            | "clippy::unwrap_used"
+            | "clippy::expect_used"
+            | "clippy::panic"
+            | "clippy::indexing_slicing"
+            | "clippy::await_holding_lock"
+            | "clippy::undocumented_unsafe_blocks"
+            | "clippy::cast_possible_truncation"
+            | "clippy::all"
+    )
 }
 
 fn has_align_attr(attrs: &[Attribute]) -> bool {
@@ -314,6 +352,8 @@ fn path_tail(path: &syn::Path) -> String {
 pub struct TieredOptions {
     pub hot: bool,
     pub safe: bool,
+    pub live: bool,
+    pub verify: bool,
     pub tcb: bool,
     pub test: bool,
     pub root: bool,
@@ -339,6 +379,67 @@ fn buffer_kind(expr: &Expr) -> Option<&'static str> {
     }
 }
 
+fn bounded_capacity(expr: &Expr) -> bool {
+    use syn::BinOp;
+    match expr {
+        Expr::Paren(p) => bounded_capacity(&p.expr),
+        Expr::Lit(lit) => matches!(lit.lit, syn::Lit::Int(_)),
+        Expr::Path(p) => p.path.segments.last().is_some_and(|seg| {
+            let name = seg.ident.to_string();
+            name.bytes().any(|b| b.is_ascii_uppercase())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        }),
+        Expr::Binary(b) => {
+            matches!(
+                b.op,
+                BinOp::Add(_)
+                    | BinOp::Sub(_)
+                    | BinOp::Mul(_)
+                    | BinOp::Div(_)
+                    | BinOp::Shl(_)
+                    | BinOp::Shr(_)
+            ) && bounded_capacity(&b.left)
+                && bounded_capacity(&b.right)
+        }
+        Expr::MethodCall(m) => {
+            (m.method == "len" && m.args.is_empty())
+                || (m.args.len() == 1 && (m.method == "min" || m.method == "saturating_sub"))
+                || (m.args.len() == 2 && m.method == "clamp")
+        }
+        _ => false,
+    }
+}
+
+// Follow guard-producing operations only. A chained read of a value need not retain the guard.
+fn guard_initializer(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(p) => guard_initializer(&p.expr),
+        Expr::Try(t) => guard_initializer(&t.expr),
+        Expr::Await(a) => guard_initializer(&a.base),
+        Expr::MethodCall(m) if m.method == "lock" || m.method == "read" || m.method == "write" => {
+            if let Expr::Call(call) = m.receiver.as_ref()
+                && let Expr::Path(func) = call.func.as_ref()
+                && func
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "stdin")
+            {
+                return false;
+            }
+            m.args.is_empty()
+        }
+        Expr::MethodCall(m)
+            if m.method == "unwrap" || m.method == "expect" || m.method == "unwrap_or_else" =>
+        {
+            guard_initializer(&m.receiver)
+        }
+        _ => false,
+    }
+}
+
 struct TieredVisitor<'a> {
     options: TieredOptions,
     in_test_scope: bool,
@@ -348,7 +449,9 @@ struct TieredVisitor<'a> {
     rel_file: &'a str,
     current_fn: Option<String>,
     loop_depth: usize,
-    lock_seen: bool,
+    cold: bool,
+    returning: bool,
+    guards: Vec<Option<syn::Ident>>,
     findings: Vec<HotFinding>,
     seen: BTreeSet<(String, String)>,
 }
@@ -385,8 +488,86 @@ impl<'a> TieredVisitor<'a> {
         self.options.safe && !self.in_test_scope
     }
 
+    fn live(&self) -> bool {
+        self.options.live && !self.in_test_scope
+    }
+
+    fn verify(&self) -> bool {
+        self.options.verify && !self.in_test_scope
+    }
+
+    fn report(&mut self, pack: &str, rule: &str) {
+        self.keys.insert(format!(
+            "{pack} {}::{}::{rule}",
+            self.rel_file,
+            self.fn_label()
+        ));
+    }
+
+    fn check_call(&mut self, path: &str, call: &ExprCall) {
+        match path {
+            "std::thread::sleep" | "thread::sleep" | "tokio::time::sleep"
+                if self.live() && self.loop_depth > 0 =>
+            {
+                self.report("live", "prod_sleep_in_loop");
+            }
+            "serde_json::to_string" | "serde_json::to_vec" | "File::open" | "File::create" => {
+                self.work(call.span().start().line)
+            }
+            _ if path.starts_with("std::fs::")
+                || path.starts_with("fs::")
+                || path.starts_with("tokio::fs::")
+                || path.ends_with("::connect") =>
+            {
+                self.work(call.span().start().line)
+            }
+            "drop" | "std::mem::drop" | "core::mem::drop" => {
+                if let Some(Expr::Path(arg)) = call.args.first()
+                    && let Some(id) = arg.path.get_ident()
+                    && let Some(guard) = self
+                        .guards
+                        .iter_mut()
+                        .rev()
+                        .find(|guard| guard.as_ref() == Some(id))
+                {
+                    *guard = None;
+                }
+            }
+            _ => {
+                if self.live()
+                    && let Some(ty) = path.strip_suffix("::with_capacity")
+                    && matches!(
+                        ty.rsplit("::").next(),
+                        Some("Vec" | "String" | "HashMap" | "HashSet")
+                    )
+                    && let Some(arg) = call.args.first()
+                    && !bounded_capacity(arg)
+                {
+                    self.report("live", "untrusted_capacity");
+                }
+            }
+        }
+    }
+
+    fn verify_call(&mut self, path: &str) {
+        if matches!(path, "rand::thread_rng" | "rand::random") || path.starts_with("fastrand::") {
+            self.report("verify", "nondet_rng");
+            return;
+        }
+        let mut parts = path.rsplit("::");
+        if let (Some("now"), Some("SystemTime" | "Instant")) = (parts.next(), parts.next()) {
+            self.report("verify", "nondet_clock");
+        }
+    }
+
     fn work(&mut self, line: usize) {
-        if self.hot() && self.lock_seen {
+        if self.cold || !self.guards.iter().any(Option::is_some) {
+            return;
+        }
+        if self.live() {
+            self.report("live", "work_under_lock");
+        }
+        if self.hot() {
             self.push(line, &self.fn_label(), "work_under_lock", 5,
                 "Compute or format outside the lock guard; hold lock only for the final state update");
         }
@@ -397,7 +578,9 @@ impl<'a> TieredVisitor<'a> {
         let prev_fn = self.current_fn.replace(sig.ident.to_string());
         self.in_test_scope |= is_test_attr(attrs);
         self.check_allow_attrs(attrs);
-        let prev_lock = std::mem::take(&mut self.lock_seen);
+        let outer_guards = std::mem::take(&mut self.guards);
+        let cold = std::mem::take(&mut self.cold);
+        let returning = std::mem::take(&mut self.returning);
         let depth = std::mem::take(&mut self.loop_depth);
         let outer = std::mem::take(&mut self.buffers);
         syn::visit::visit_signature(self, sig);
@@ -411,7 +594,9 @@ impl<'a> TieredVisitor<'a> {
         self.visit_block(block);
         self.buffers = outer;
         self.loop_depth = depth;
-        self.lock_seen = prev_lock;
+        self.guards = outer_guards;
+        self.cold = cold;
+        self.returning = returning;
         self.current_fn = prev_fn;
         self.in_test_scope = prev_test;
     }
@@ -474,7 +659,13 @@ impl<'a> TieredVisitor<'a> {
             return;
         }
         for attr in attrs {
-            if attr.path().is_ident("allow") {
+            if attr.path().is_ident("allow")
+                && attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|entries| entries.iter().any(policy_lint))
+            {
                 self.keys.insert(format!("escape {}::allow", self.loc()));
             }
         }
@@ -517,10 +708,18 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         }
     }
 
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        if !is_test_attr(&node.attrs) {
+            self.check_allow_attrs(&node.attrs);
+            syn::visit::visit_item_enum(self, node);
+        }
+    }
+
     fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
         if is_test_attr(&node.attrs) {
             return;
         }
+        self.check_allow_attrs(&node.attrs);
         if !self.hot() {
             return syn::visit::visit_item_struct(self, node);
         }
@@ -572,14 +771,11 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_block(&mut self, node: &'ast Block) {
-        if !self.hot() {
-            return syn::visit::visit_block(self, node);
-        }
+        let guard_mark = self.guards.len();
         let mark = self.buffers.len();
-        let outer_lock = self.lock_seen;
         syn::visit::visit_block(self, node);
-        self.lock_seen = outer_lock;
         self.buffers.truncate(mark);
+        self.guards.truncate(guard_mark);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
@@ -597,6 +793,7 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_expr_loop(&mut self, node: &'ast ExprLoop) {
+        self.work(node.span().start().line);
         self.loop_depth += 1;
         syn::visit::visit_expr_loop(self, node);
         self.loop_depth -= 1;
@@ -617,7 +814,7 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                     "Wrap the stream in BufReader or BufWriter before the loop",
                 );
             }
-            if m == "to_string" || m == "to_owned" {
+            if !self.cold && !self.returning && (m == "to_string" || m == "to_owned") {
                 let item = self.fn_label();
                 self.push(
                     node.span().start().line,
@@ -636,17 +833,36 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         {
             self.keys.insert(format!("lock_unwrap {}", self.loc()));
         }
-        if self.hot() {
-            if node.method == "to_string" {
-                self.work(node.span().start().line);
-            }
-            if node.args.is_empty()
-                && (node.method == "lock" || node.method == "read" || node.method == "write")
-            {
-                self.lock_seen = true;
-            }
+        if !self.guards.is_empty()
+            && (node.method == "block_on"
+                || node.method == "connect"
+                || node.method == "read_exact"
+                || node.method == "write_all"
+                || node.method == "to_string"
+                || node.method == "read_to_end"
+                || node.method == "read_to_string"
+                || (!node.args.is_empty() && (node.method == "write" || node.method == "read")))
+        {
+            self.work(node.span().start().line);
         }
-        syn::visit::visit_expr_method_call(self, node);
+        if node.method == "map_err" || node.method == "with_context" || node.method == "ok_or_else"
+        {
+            // The receiver executes even on success.
+            self.visit_expr(&node.receiver);
+            let outer = std::mem::replace(&mut self.cold, true);
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            self.cold = outer;
+        } else {
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+
+    fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+        let outer = std::mem::replace(&mut self.returning, true);
+        syn::visit::visit_expr_return(self, node);
+        self.returning = outer;
     }
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
@@ -654,7 +870,12 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
             return syn::visit::visit_expr_call(self, node);
         };
         let in_hot_loop = self.hot() && self.loop_depth > 0;
-        if !self.options.safe && !in_hot_loop {
+        if !self.options.safe
+            && !in_hot_loop
+            && self.guards.is_empty()
+            && !self.live()
+            && !self.verify()
+        {
             return syn::visit::visit_expr_call(self, node);
         }
         let tail = path_tail(path);
@@ -668,10 +889,12 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                     1,
                     "Stride clock reads (`(i & 63) == 0`) instead of calling `Instant::now()` on every iteration",
                 );
-            } else if tail == "Vec::new"
-                || tail == "String::new"
-                || tail == "Box::new"
-                || tail == "Arc::new"
+            } else if !self.cold
+                && !self.returning
+                && matches!(
+                    tail.as_str(),
+                    "Vec::new" | "String::new" | "Box::new" | "Arc::new"
+                )
             {
                 self.push(
                     node.span().start().line,
@@ -682,20 +905,33 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 );
             }
         }
-        if self.options.safe {
-            if self.in_test_scope {
-                if tail.ends_with("thread::sleep") || tail.ends_with("time::sleep") {
-                    self.keys.insert(format!("test_sleep {}", self.loc()));
-                }
-            } else if tail.ends_with("mpsc::channel")
-                || tail.ends_with("unbounded_channel")
-                || tail.ends_with("crossbeam::channel::unbounded")
-            {
-                self.keys
-                    .insert(format!("unbounded_channel {}", self.loc()));
-            }
+        if self.options.safe
+            && self.in_test_scope
+            && (tail.ends_with("thread::sleep") || tail.ends_with("time::sleep"))
+        {
+            self.keys.insert(format!("test_sleep {}", self.loc()));
         }
+        if (self.safe() || self.live())
+            && node.args.is_empty()
+            && (tail == "mpsc::channel"
+                || tail.ends_with("::mpsc::channel")
+                || tail == "unbounded_channel"
+                || tail.ends_with("::unbounded_channel")
+                || tail == "crossbeam::channel::unbounded")
+        {
+            self.keys
+                .insert(format!("unbounded_channel {}", self.loc()));
+        }
+        if self.live() || !self.guards.is_empty() {
+            self.check_call(&tail, node);
+        }
+        if self.verify() {
+            self.verify_call(&tail);
+        }
+        let outer = self.cold;
+        self.cold |= tail == "Err" || tail.ends_with("::Err");
         syn::visit::visit_expr_call(self, node);
+        self.cold = outer;
     }
 
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
@@ -721,7 +957,23 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
+        if is_test_attr(&local.attrs) {
+            return;
+        }
+        self.check_allow_attrs(&local.attrs);
         syn::visit::visit_local(self, local);
+        if (self.live() || self.hot())
+            && let Some(init) = &local.init
+            && guard_initializer(&init.expr)
+        {
+            let pat = match &local.pat {
+                syn::Pat::Type(pat) => pat.pat.as_ref(),
+                pat => pat,
+            };
+            if let syn::Pat::Ident(name) = pat {
+                self.guards.push(Some(name.ident.clone()));
+            }
+        }
         if self.hot() {
             self.binding(
                 &local.pat,
@@ -732,13 +984,6 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if self.hot()
-            && self.lock_seen
-            && path.segments.first().is_some_and(|s| s.ident == "std")
-            && path.segments.iter().nth(1).is_some_and(|s| s.ident == "fs")
-        {
-            self.work(path.span().start().line);
-        }
         if self.safe() {
             let first = path.segments.first().map(|s| &s.ident);
             if first.is_some_and(|id| id == "tokio" || id == "rand" || id == "std") {
@@ -761,11 +1006,6 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                     }
                 }
             }
-            for seg in &path.segments {
-                if seg.ident == "OnceLock" || seg.ident == "LazyLock" {
-                    self.strict(&seg.ident.to_string());
-                }
-            }
         }
         syn::visit::visit_path(self, path);
     }
@@ -777,11 +1017,24 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         if self.safe() && matches!(node.mutability, syn::StaticMutability::Mut(_)) {
             self.strict("static mut");
         }
+        if self.safe()
+            && let Type::Path(ty) = node.ty.as_ref()
+            && let Some(seg) = ty.path.segments.last()
+            && (seg.ident == "OnceLock" || seg.ident == "LazyLock")
+        {
+            self.strict(&seg.ident.to_string());
+        }
         syn::visit::visit_item_static(self, node);
     }
 
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if !is_test_attr(&node.attrs) {
+            syn::visit::visit_item_macro(self, node);
+        }
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if self.hot()
+        if (self.hot() || self.live())
             && mac
                 .path
                 .segments
@@ -807,6 +1060,8 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
         if self.hot()
             && self.loop_depth > 0
+            && !self.cold
+            && !self.returning
             && node
                 .mac
                 .path
@@ -863,7 +1118,8 @@ pub fn audit_tiered_file(
 ) -> (Vec<HotFinding>, BTreeSet<String>) {
     options.safe |= options.tcb;
     options.test |= is_test_attr(&parsed.attrs);
-    if !options.safe && (!options.hot || options.test) {
+    options.verify &= !options.allow_io && !options.binary;
+    if !options.safe && (options.test || !(options.hot || options.live || options.verify)) {
         return Default::default();
     }
     let mut visitor = TieredVisitor {
@@ -873,7 +1129,9 @@ pub fn audit_tiered_file(
         in_test_scope: options.test,
         current_fn: None,
         loop_depth: 0,
-        lock_seen: false,
+        cold: false,
+        returning: false,
+        guards: Vec::new(),
         buffers: Vec::new(),
         findings: Vec::new(),
         seen: BTreeSet::new(),
@@ -886,11 +1144,12 @@ pub fn audit_tiered_file(
                 .keys
                 .insert(format!("tcb {rel_file}::missing_forbid_unsafe"));
         }
-        for limit in [64, 128] {
+        for limit in [128, 64] {
             if options.bytes > limit * 1024 {
                 visitor
                     .keys
                     .insert(format!("file_budget {rel_file}::{limit}KiB"));
+                break;
             }
         }
     }
@@ -973,421 +1232,4 @@ pub fn format_dispatch_card(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capability_scopes_match_complete_module_paths() {
-        let none = CapabilityScope::default();
-        assert!(none.is_none() && !none.is_all());
-        assert!(!none.matches_file("engine.rs"));
-        let all = CapabilityScope::All;
-        assert!(all.is_all() && !all.is_none());
-        assert!(all.matches_file("src/lib.rs"));
-
-        let scope = CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()]);
-        assert!(!scope.is_none() && !scope.is_all());
-        for file in [
-            "engine.rs",
-            "src/engine.rs",
-            "crates/x/src/engine/mod.rs",
-            "engine/a/b.rs",
-        ] {
-            assert!(scope.matches_file(file), "{file}");
-        }
-        for file in [
-            "src/engines.rs",
-            "src/other/engine.rs",
-            "engine/../lib.rs",
-            "engine.rs.bak",
-        ] {
-            assert!(!scope.matches_file(file), "{file}");
-        }
-        let nested = CapabilityScope::Modules(vec!["engine::dir_watch".into()]);
-        for file in [
-            "engine/dir_watch.rs",
-            "x/src/engine/dir_watch/mod.rs",
-            r"src\engine\dir_watch\os.rs",
-        ] {
-            assert!(nested.matches_file(file), "{file}");
-        }
-        for file in [
-            "engine.rs",
-            "src/dir_watch.rs",
-            "src/engine/dir_watcher.rs",
-            "engine/other.rs",
-        ] {
-            assert!(!nested.matches_file(file), "{file}");
-        }
-    }
-
-    #[test]
-    fn safe_tier_defaults_and_dotted_grants() {
-        let meta = parse_crate_meta("[package.metadata.carnage]\nallow_io = false\nallow_ffi = []");
-        assert_eq!(meta, CrateMeta::default());
-        for safe in [false, true] {
-            assert_eq!(meta.is_tcb_crate(safe), safe);
-            assert_eq!(meta.file_requires_tcb(safe, "lib.rs"), safe);
-            assert_eq!(meta.file_requires_sans_io(safe, "lib.rs"), safe);
-        }
-        let meta = parse_crate_meta(
-            "[package]\nmetadata.carnage.allow_io = true\nmetadata.carnage.allow_ffi = false",
-        );
-        assert!(meta.allow_io.is_all());
-        assert!(meta.is_tcb_crate(true));
-        assert!(!meta.file_requires_sans_io(true, "lib.rs"));
-        assert!(meta.config_conflicts("x").is_empty());
-    }
-
-    #[test]
-    fn mixed_grants_reject_every_module() {
-        for key in ["allow_io", "allow_ffi"] {
-            for value in [
-                "['native', false]",
-                "[0, 'native']",
-                "['native', ['nested']]",
-            ] {
-                let meta = parse_crate_meta(&format!("package.metadata.carnage.{key} = {value}"));
-                assert!(meta.allow_io.is_none() && meta.allow_ffi.is_none());
-                assert_eq!(
-                    meta.config_conflicts("app"),
-                    BTreeSet::from(["tcb app::invalid_grant".into()])
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_ffi_scopes_preserve_crate_checks() {
-        for value in ["'true'", "['']", "['engine::']", "['../native']", "['*']"] {
-            let meta = parse_crate_meta(&format!("package.metadata.carnage.allow_ffi = {value}"));
-            assert!(meta.is_tcb_crate(true), "{value}");
-        }
-    }
-
-    #[test]
-    fn module_grants_are_independent() {
-        let meta = parse_crate_meta(
-            r#"
-            [package.metadata.carnage]
-            allow_io = [
-                "engine", # adapter
-                'engine::dir_watch',
-            ]
-            allow_ffi = ["native"]
-        "#,
-        );
-        assert_eq!(
-            meta.allow_io,
-            CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()])
-        );
-        assert!(!meta.is_tcb_crate(true));
-        assert!(meta.file_requires_tcb(true, "src/engine.rs"));
-        assert!(!meta.file_requires_sans_io(true, "src/engine.rs"));
-        assert!(!meta.file_requires_tcb(true, "src/native.rs"));
-        assert!(meta.file_requires_sans_io(true, "src/native.rs"));
-        assert!(meta.config_conflicts("x").is_empty());
-    }
-
-    #[test]
-    fn explicit_tcb_overrides_either_grant() {
-        for grant in [
-            "allow_io = ['engine']",
-            "allow_ffi = true",
-            "allow_io = true\nallow_ffi = true",
-        ] {
-            let meta =
-                parse_crate_meta(&format!("[package.metadata.carnage]\ntcb = true\n{grant}"));
-            assert_eq!(
-                meta.config_conflicts("x"),
-                BTreeSet::from(["tcb x::conflicting_grants".into()])
-            );
-            for safe in [false, true] {
-                assert!(meta.is_tcb_crate(safe));
-                assert!(meta.file_requires_tcb(safe, "engine.rs"));
-                assert!(meta.file_requires_sans_io(safe, "engine.rs"));
-            }
-        }
-    }
-
-    #[test]
-    fn dotted_metadata_and_multiline_modules() {
-        let raw = "[workspace]\nmetadata.carnage.tiers = ['safe']\n[package]\nmetadata.carnage.tcb = true\nmetadata.carnage.hot = [\n 'codec', # comment\n 'io',\n]";
-        assert!(parse_workspace_tiers(raw).safe);
-        let meta = parse_crate_meta(raw);
-        assert!(meta.tcb);
-        assert_eq!(meta.hot_modules, ["codec", "io"]);
-    }
-
-    #[test]
-    fn io_requires_a_matching_buffer_in_scope() {
-        let file = syn::parse_file(r#"
-            fn raw() { loop { out.write(data); } }
-            fn shadow() { let w = BufWriter::new(f); for b in bytes { let w = raw; w.write_all(b); } }
-            fn mixed() { let r = BufReader::new(f); while ok { other.read(buf); } }
-            fn clean(r: &mut BufReader<File>) {
-                let w = std::io::BufWriter::with_capacity(64, f);
-                loop { w.write_all(data); r.read(data); lock.read(); }
-            }
-            fn once() { out.write(data); }
-            #[test] fn tests() { loop { f.read(buf); } }
-        "#).unwrap();
-        let hits = audit_hot_file("k", "src/lib.rs", &file);
-        assert_eq!(
-            hits.iter()
-                .filter(|h| h.rule == "hw::unbuffered_io_in_loop")
-                .map(|h| h.item.as_str())
-                .collect::<Vec<_>>(),
-            ["raw", "shadow", "mixed"]
-        );
-    }
-
-    #[test]
-    fn combined_rules_preserve_scopes_and_opt_in() {
-        let file = syn::parse_file(r#"
-            fn a() { m.lock().unwrap(); std::thread::spawn(task); }
-            fn b() { m.read().expect("ok"); let _ = thread::spawn(task); }
-            impl T { fn c() { m.write().unwrap(); tokio::spawn(task); loop { w.write(data); } } }
-            fn clean() { m.lock()?; f.read(buf).unwrap(); let h = thread::spawn(task); h.join(); other::spawn(task); }
-            #[cfg(test)] mod tests { fn ignored() { m.lock().unwrap(); thread::spawn(task); println!(); } }
-        "#).unwrap();
-        let (hot, keys) = audit_tiered_file(
-            "k",
-            "lib.rs",
-            &file,
-            TieredOptions {
-                hot: true,
-                tcb: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(hot, audit_hot_file("k", "lib.rs", &file));
-        assert_eq!(keys.len(), 6, "{keys:?}");
-        for name in ["a", "b", "c"] {
-            for rule in ["lock_unwrap", "detached_spawn"] {
-                assert!(keys.contains(&format!("{rule} lib.rs::{name}")));
-            }
-        }
-        assert_eq!(
-            audit_tiered_file("k", "lib.rs", &file, TieredOptions::default()),
-            Default::default()
-        );
-    }
-
-    #[test]
-    fn strict_patterns_are_scoped_and_deduplicated() {
-        let file = syn::parse_file(
-            r#"
-            fn f() {
-                tokio::fs::read(p); tokio::net::TcpStream::connect(p);
-                tokio::process::Command::new(p); tokio::time::sleep(d);
-                std::time::Instant::now(); rand::thread_rng(); rand::random::<u8>();
-                println!(); println!(); eprintln!();
-                static mut VALUE: u8 = 0;
-                OnceLock::new(); std::sync::LazyLock::new(f); thread_local! {}
-            }
-            fn clean() { rand::randomized(); tokio::timer(); let s = "OnceLock"; }
-        "#,
-        )
-        .unwrap();
-        let keys = audit_tiered_safe_file("lib.rs", false, false, true, &file);
-        let patterns = [
-            "tokio::fs",
-            "tokio::net",
-            "tokio::process",
-            "tokio::time",
-            "std::time::Instant",
-            "rand::thread_rng",
-            "rand::random",
-            "println!",
-            "eprintln!",
-            "static mut",
-            "OnceLock",
-            "LazyLock",
-            "thread_local!",
-        ];
-        assert_eq!(
-            keys,
-            patterns
-                .map(|p| format!("sans_io_strict lib.rs::f::{p}"))
-                .into_iter()
-                .collect()
-        );
-        assert_eq!(
-            audit_tiered_safe_file("tests/x.rs", true, false, false, &file),
-            BTreeSet::from(["test_sleep tests/x.rs::f".into()])
-        );
-        let binary = syn::parse_file("fn main() { println!(); eprintln!(); }").unwrap();
-        assert!(audit_tiered_safe_file("src/main.rs", false, false, true, &binary).is_empty());
-    }
-
-    #[test]
-    fn file_budget_uses_strict_byte_thresholds() {
-        let file = syn::parse_file("").unwrap();
-        for (bytes, count) in [(65536, 0), (65537, 1), (131072, 1), (131073, 2)] {
-            for test in [false, true] {
-                let (_, keys) = audit_tiered_file(
-                    "k",
-                    "a.rs",
-                    &file,
-                    TieredOptions {
-                        safe: true,
-                        test,
-                        bytes,
-                        ..Default::default()
-                    },
-                );
-                assert_eq!(keys.len(), if test { 0 } else { count });
-            }
-        }
-    }
-
-    #[test]
-    fn parses_workspace_tiers_and_crate_meta() {
-        let ws = r#"
-[workspace]
-members = ["a"]
-
-[workspace.metadata.carnage]
-tiers = ["fast", "safe", "promises"]
-"#;
-        let t = parse_workspace_tiers(ws);
-        assert!(t.explicit && t.fast && t.safe && t.promises && !t.proven);
-
-        assert!(
-            parse_workspace_tiers("[workspace.metadata.carnage]\ntiers = [\n'fast', 'safe',\n]")
-                .safe
-        );
-        assert!(
-            !parse_workspace_tiers("[workspace.metadata.carnage]\ntiers = ['unsafe'] # 'safe'")
-                .safe
-        );
-
-        let narrow = "[workspace.metadata.carnage]\nprofile = \"narrow\"\n";
-        let tn = parse_workspace_tiers(narrow);
-        assert!(tn.explicit && tn.fast && tn.safe && tn.promises && tn.proven);
-
-        let pkg = "[package]\nname = \"k\"\n[package.metadata.carnage]\nhot = true\ntcb = true\n";
-        let m = parse_crate_meta(pkg);
-        assert!(m.hot && m.tcb && m.file_is_hot("crates/k/src/any.rs"));
-
-        let scoped = "[package.metadata.carnage]\nhot = [\"analyze\", \"gate\"]\n";
-        let ms = parse_crate_meta(scoped);
-        assert!(!ms.hot && ms.hot_modules == vec!["analyze", "gate"]);
-        assert!(ms.file_is_hot("crates/carnage/src/analyze.rs"));
-        assert!(ms.file_is_hot("crates/carnage/src/gate/sub.rs"));
-        assert!(!ms.file_is_hot("crates/carnage/src/bin/stress.rs"));
-    }
-
-    #[test]
-    fn hot_audit_detects_all_hardware_floor_traps_and_ignores_clean_code() {
-        let bad = r#"
-use std::sync::atomic::AtomicU64;
-use std::time::Instant;
-
-struct BadCounters {
-    rx: AtomicU64,
-    tx: AtomicU64,
-}
-
-#[repr(align(128))]
-struct GoodCounters {
-    rx: AtomicU64,
-    tx: AtomicU64,
-}
-
-struct BadCatalog(Vec<Box<u64>>);
-
-pub fn hot_bad(items: &[u8], lock: &std::sync::Mutex<Vec<String>>) {
-    for i in 0..items.len() {
-        let b = items[i];
-        let _ = Instant::now();
-        let _ = format!("v={b}");
-    }
-    let mut g = lock.lock().unwrap();
-    for x in items {
-        g.push(x.to_string());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn ignored_test_loop() {
-        for i in 0..10 {
-            let _ = format!("{i}");
-        }
-    }
-}
-"#;
-        let parsed = syn::parse_file(bad).unwrap();
-        let findings = audit_hot_file("demo_hot", "src/lib.rs", &parsed);
-        let rules: BTreeSet<String> = findings
-            .iter()
-            .map(|f| format!("{}::{}", f.item, f.rule))
-            .collect();
-
-        assert!(rules.contains("BadCounters::unpadded_shared_atomic"));
-        assert!(!rules.contains("GoodCounters::unpadded_shared_atomic"));
-        assert!(rules.contains("BadCatalog::boxed_collection"));
-        assert!(rules.contains("hot_bad::clock_in_loop"));
-        assert!(rules.contains("hot_bad::alloc_in_loop"));
-        assert!(rules.contains("hot_bad::index_in_hot_loop"));
-        assert!(rules.contains("hot_bad::work_under_lock"));
-        assert!(!rules.iter().any(|r| r.contains("ignored_test_loop")));
-    }
-
-    #[test]
-    fn tiered_safe_catches_allow_escape_test_sleep_unbounded_channel_and_tcb_forbid() {
-        let prod = r#"
-#![allow(dead_code)]
-use std::sync::mpsc;
-
-#[allow(clippy::unwrap_used)]
-pub fn run() {
-    let (_tx, _rx) = mpsc::channel::<u32>();
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn flaky() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-"#;
-        let parsed = syn::parse_file(prod).unwrap();
-        let keys = audit_tiered_safe_file("crates/core/src/lib.rs", false, true, true, &parsed);
-        assert!(keys.contains("escape crates/core/src/lib.rs::allow"));
-        assert!(keys.contains("escape crates/core/src/lib.rs::run::allow"));
-        assert!(keys.contains("unbounded_channel crates/core/src/lib.rs::run"));
-        assert!(keys.contains("test_sleep crates/core/src/lib.rs::flaky"));
-        assert!(keys.contains("tcb crates/core/src/lib.rs::missing_forbid_unsafe"));
-
-        let clean_tcb = "#![forbid(unsafe_code)]\npub fn ok() -> u32 { 1 }\n";
-        let clean_parsed = syn::parse_file(clean_tcb).unwrap();
-        let clean_keys =
-            audit_tiered_safe_file("crates/core/src/lib.rs", false, true, true, &clean_parsed);
-        assert!(
-            clean_keys.is_empty(),
-            "clean TCB must emit 0 keys: {clean_keys:?}"
-        );
-    }
-
-    #[test]
-    fn dispatch_card_stays_under_2kb() {
-        let h = HotFinding {
-            crate_name: "k".into(),
-            file: "src/scan.rs".into(),
-            line: 12,
-            item: "scan".into(),
-            rule: "alloc_in_loop".into(),
-            layer: 1,
-            suggestion: "hoist".into(),
-            verify_cmd: "cargo test -p k".into(),
-        };
-        let card = format_dispatch_card(4, &[h], &[], &BTreeSet::new());
-        assert!(card.len() < 2048);
-        assert!(card.contains("HOT|L1|alloc_in_loop|src/scan.rs:12|scan|"));
-    }
-}
+mod tests;

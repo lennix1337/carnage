@@ -17,7 +17,7 @@ const CLIPPY_TOML: &str = "\
 # strip = false
 #
 # [workspace.metadata.carnage]
-# tiers = [\"fast\"] # Add \"safe\" to enable safety checks.
+# packs = [\"fast\", \"safe\", \"live\", \"verify\"]
 disallowed-types = [
     \"std::fs::File\",
     \"std::net::TcpStream\",
@@ -87,7 +87,16 @@ debug = true
 strip = false
 
 [workspace.metadata.carnage]
-tiers = [\"fast\"] # Add \"safe\" to enable safety checks.
+packs = [\"fast\", \"safe\", \"live\", \"verify\"]
+```
+
+Blood treats libraries as core by default under `safe`.
+Grant only the capabilities a member needs in its `Cargo.toml`.
+
+```toml
+[package.metadata.carnage]
+allow_io = [\"transport\"]
+allow_ffi = [\"bindings\"]
 ```
 
 ## Inner Loop

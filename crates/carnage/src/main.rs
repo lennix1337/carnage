@@ -117,7 +117,7 @@ fn main() -> ExitCode {
         package: _,
         json_out,
         card_out,
-        tcb_crates,
+        tcb_crates: core_crates,
         apply_hot,
         prune,
         unlock,
@@ -184,7 +184,7 @@ fn main() -> ExitCode {
         }
         "analyze" => match analyze::run_analyze(&ws_dir) {
             Ok(report) => {
-                if tcb_crates {
+                if core_crates {
                     if json_out {
                         println!("{}", serde_json::json!(report.tcb_crates));
                     } else {

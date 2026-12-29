@@ -302,9 +302,12 @@ impl WorkspaceState {
                 .to_path_buf();
 
             let lib_target = pkg.targets.iter().find(|t| {
-                t.kind
-                    .iter()
-                    .any(|k| k == "lib" || k == "rlib" || k == "proc-macro")
+                t.kind.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "lib" | "rlib" | "staticlib" | "cdylib" | "dylib" | "proc-macro"
+                    )
+                })
             });
             let bin_target = pkg
                 .targets
@@ -506,6 +509,38 @@ fn collect_rs_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discover_structure_includes_ffi_libraries() {
+        let root = std::env::temp_dir().join(format!("carnage-ffi-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = ['ffi', 'dynamic']",
+        )
+        .unwrap();
+        for (name, kind) in [("ffi", "staticlib"), ("dynamic", "cdylib")] {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = '{name}'\nversion = '0.1.0'\n[lib]\ncrate-type = ['{kind}']"
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        let state = WorkspaceState::discover_structure(&root);
+        fs::remove_dir_all(&root).unwrap();
+        let state = state.unwrap();
+        for name in ["ffi", "dynamic"] {
+            let info = &state.crates[name];
+            assert!(!info.is_bin_only);
+            assert_eq!(info.src_root, state.root.join(name).join("src/lib.rs"));
+            assert!(info.rs_files.contains(&info.src_root));
+        }
+    }
 
     #[test]
     fn source_walk_reports_failed_entry() {

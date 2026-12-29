@@ -1,0 +1,766 @@
+use super::*;
+
+#[test]
+fn capability_scopes_match_complete_module_paths() {
+    let none = CapabilityScope::default();
+    assert!(none.is_none() && !none.is_all());
+    assert!(!none.matches_file("engine.rs"));
+    let all = CapabilityScope::All;
+    assert!(all.is_all() && !all.is_none());
+    assert!(all.matches_file("src/lib.rs"));
+
+    let scope = CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()]);
+    assert!(!scope.is_none() && !scope.is_all());
+    for file in [
+        "engine.rs",
+        "src/engine.rs",
+        "crates/x/src/engine/mod.rs",
+        "engine/a/b.rs",
+    ] {
+        assert!(scope.matches_file(file), "{file}");
+    }
+    for file in [
+        "src/engines.rs",
+        "src/other/engine.rs",
+        "engine/../lib.rs",
+        "engine.rs.bak",
+    ] {
+        assert!(!scope.matches_file(file), "{file}");
+    }
+    let nested = CapabilityScope::Modules(vec!["engine::dir_watch".into()]);
+    for file in [
+        "engine/dir_watch.rs",
+        "x/src/engine/dir_watch/mod.rs",
+        r"src\engine\dir_watch\os.rs",
+    ] {
+        assert!(nested.matches_file(file), "{file}");
+    }
+    for file in [
+        "engine.rs",
+        "src/dir_watch.rs",
+        "src/engine/dir_watcher.rs",
+        "engine/other.rs",
+    ] {
+        assert!(!nested.matches_file(file), "{file}");
+    }
+}
+
+#[test]
+fn safe_tier_defaults_and_dotted_grants() {
+    let meta = parse_crate_meta("[package.metadata.carnage]\nallow_io = false\nallow_ffi = []");
+    assert_eq!(meta, CrateMeta::default());
+    for safe in [false, true] {
+        assert_eq!(meta.is_tcb_crate(safe), safe);
+        assert_eq!(meta.file_requires_tcb(safe, "lib.rs"), safe);
+        assert_eq!(meta.file_requires_sans_io(safe, "lib.rs"), safe);
+    }
+    let meta = parse_crate_meta(
+        "[package]\nmetadata.carnage.allow_io = true\nmetadata.carnage.allow_ffi = false",
+    );
+    assert!(meta.allow_io.is_all());
+    assert!(!meta.is_tcb_crate(true));
+    assert!(!meta.file_requires_sans_io(true, "lib.rs"));
+    assert!(meta.config_conflicts("x").is_empty());
+}
+
+#[test]
+fn mixed_grants_reject_every_module() {
+    for key in ["allow_io", "allow_ffi"] {
+        for value in [
+            "['native', false]",
+            "[0, 'native']",
+            "['native', ['nested']]",
+        ] {
+            let meta = parse_crate_meta(&format!("package.metadata.carnage.{key} = {value}"));
+            assert!(meta.allow_io.is_none() && meta.allow_ffi.is_none());
+            assert_eq!(
+                meta.config_conflicts("app"),
+                BTreeSet::from(["tcb app::invalid_grant".into()])
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_ffi_scopes_preserve_crate_checks() {
+    for value in ["'true'", "['']", "['engine::']", "['../native']", "['*']"] {
+        let meta = parse_crate_meta(&format!("package.metadata.carnage.allow_ffi = {value}"));
+        assert!(meta.is_tcb_crate(true), "{value}");
+    }
+}
+
+#[test]
+fn module_grants_are_independent() {
+    let meta = parse_crate_meta(
+        r#"
+            [package.metadata.carnage]
+            allow_io = [
+                "engine", # adapter
+                'engine::dir_watch',
+            ]
+            allow_ffi = ["native"]
+        "#,
+    );
+    assert_eq!(
+        meta.allow_io,
+        CapabilityScope::Modules(vec!["engine".into(), "engine::dir_watch".into()])
+    );
+    assert!(!meta.is_tcb_crate(true));
+    assert!(meta.file_requires_tcb(true, "src/engine.rs"));
+    assert!(!meta.file_requires_sans_io(true, "src/engine.rs"));
+    assert!(!meta.file_requires_tcb(true, "src/native.rs"));
+    assert!(meta.file_requires_sans_io(true, "src/native.rs"));
+    assert!(meta.config_conflicts("x").is_empty());
+}
+
+#[test]
+fn explicit_tcb_overrides_either_grant() {
+    for grant in [
+        "allow_io = ['engine']",
+        "allow_ffi = true",
+        "allow_io = true\nallow_ffi = true",
+    ] {
+        let meta = parse_crate_meta(&format!("[package.metadata.carnage]\ntcb = true\n{grant}"));
+        assert_eq!(
+            meta.config_conflicts("x"),
+            BTreeSet::from(["tcb x::conflicting_grants".into()])
+        );
+        for safe in [false, true] {
+            assert!(meta.is_tcb_crate(safe));
+            assert!(meta.file_requires_tcb(safe, "engine.rs"));
+            assert!(meta.file_requires_sans_io(safe, "engine.rs"));
+        }
+    }
+}
+
+#[test]
+fn dotted_metadata_and_multiline_modules() {
+    let raw = "[workspace]\nmetadata.carnage.tiers = ['safe']\n[package]\nmetadata.carnage.tcb = true\nmetadata.carnage.hot = [\n 'codec', # comment\n 'io',\n]";
+    assert!(parse_workspace_tiers(raw).safe);
+    let meta = parse_crate_meta(raw);
+    assert!(meta.tcb);
+    assert_eq!(meta.hot_modules, ["codec", "io"]);
+}
+
+#[test]
+fn io_requires_a_matching_buffer_in_scope() {
+    let file = syn::parse_file(r#"
+            fn raw() { loop { out.write(data); } }
+            fn shadow() { let w = BufWriter::new(f); for b in bytes { let w = raw; w.write_all(b); } }
+            fn mixed() { let r = BufReader::new(f); while ok { other.read(buf); } }
+            fn clean(r: &mut BufReader<File>) {
+                let w = std::io::BufWriter::with_capacity(64, f);
+                loop { w.write_all(data); r.read(data); lock.read(); }
+            }
+            fn once() { out.write(data); }
+            #[test] fn tests() { loop { f.read(buf); } }
+        "#).unwrap();
+    let hits = audit_hot_file("k", "src/lib.rs", &file);
+    assert_eq!(
+        hits.iter()
+            .filter(|h| h.rule == "hw::unbuffered_io_in_loop")
+            .map(|h| h.item.as_str())
+            .collect::<Vec<_>>(),
+        ["raw", "shadow", "mixed"]
+    );
+}
+
+#[test]
+fn combined_rules_preserve_scopes_and_opt_in() {
+    let file = syn::parse_file(r#"
+            fn a() { m.lock().unwrap(); std::thread::spawn(task); }
+            fn b() { m.read().expect("ok"); let _ = thread::spawn(task); }
+            impl T { fn c() { m.write().unwrap(); tokio::spawn(task); loop { w.write(data); } } }
+            fn clean() { m.lock()?; f.read(buf).unwrap(); let h = thread::spawn(task); h.join(); other::spawn(task); }
+            #[cfg(test)] mod tests { fn ignored() { m.lock().unwrap(); thread::spawn(task); println!(); } }
+        "#).unwrap();
+    let (hot, keys) = audit_tiered_file(
+        "k",
+        "lib.rs",
+        &file,
+        TieredOptions {
+            hot: true,
+            tcb: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(hot, audit_hot_file("k", "lib.rs", &file));
+    assert_eq!(keys.len(), 6, "{keys:?}");
+    for name in ["a", "b", "c"] {
+        for rule in ["lock_unwrap", "detached_spawn"] {
+            assert!(keys.contains(&format!("{rule} lib.rs::{name}")));
+        }
+    }
+    assert_eq!(
+        audit_tiered_file("k", "lib.rs", &file, TieredOptions::default()),
+        Default::default()
+    );
+}
+
+#[test]
+fn strict_patterns_are_scoped_and_deduplicated() {
+    let file = syn::parse_file(
+        r#"
+            fn f() {
+                tokio::fs::read(p); tokio::net::TcpStream::connect(p);
+                tokio::process::Command::new(p); tokio::time::sleep(d);
+                std::time::Instant::now(); rand::thread_rng(); rand::random::<u8>();
+                println!(); println!(); eprintln!();
+                static mut VALUE: u8 = 0;
+                static A: OnceLock<u8> = OnceLock::new(); static B: std::sync::LazyLock<u8> = std::sync::LazyLock::new(f); thread_local! {}
+            }
+            fn clean() { rand::randomized(); tokio::timer(); let s = "OnceLock"; }
+        "#,
+    )
+    .unwrap();
+    let keys = audit_tiered_safe_file("lib.rs", false, false, true, &file);
+    let patterns = [
+        "tokio::fs",
+        "tokio::net",
+        "tokio::process",
+        "tokio::time",
+        "std::time::Instant",
+        "rand::thread_rng",
+        "rand::random",
+        "println!",
+        "eprintln!",
+        "static mut",
+        "OnceLock",
+        "LazyLock",
+        "thread_local!",
+    ];
+    assert_eq!(
+        keys,
+        patterns
+            .map(|p| format!("sans_io_strict lib.rs::f::{p}"))
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        audit_tiered_safe_file("tests/x.rs", true, false, false, &file),
+        BTreeSet::from(["test_sleep tests/x.rs::f".into()])
+    );
+    let binary = syn::parse_file("fn main() { println!(); eprintln!(); }").unwrap();
+    assert!(audit_tiered_safe_file("src/main.rs", false, false, true, &binary).is_empty());
+}
+
+#[test]
+fn file_budget_uses_strict_byte_thresholds() {
+    let file = syn::parse_file("").unwrap();
+    for (bytes, count) in [(65536, 0), (65537, 1), (131072, 1), (131073, 1)] {
+        for test in [false, true] {
+            let (_, keys) = audit_tiered_file(
+                "k",
+                "a.rs",
+                &file,
+                TieredOptions {
+                    safe: true,
+                    test,
+                    bytes,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(keys.len(), if test { 0 } else { count });
+            if !test && count == 1 {
+                let limit = if bytes == 131073 { 128 } else { 64 };
+                assert!(keys.contains(&format!("file_budget a.rs::{limit}KiB")));
+            }
+        }
+    }
+}
+
+#[test]
+fn packs_and_metadata_aliases() {
+    let all = parse_workspace_tiers(
+        r#"[workspace.metadata.carnage]
+            packs = ["fast", "safe", # old name: "promises"
+                     "live", "verify"]
+        "#,
+    );
+    assert!(all.explicit && all.fast && all.safe && all.live && all.verify && all.proven);
+    assert!(!all.promises);
+    for key in ["packs", "tiers"] {
+        let parse = |list: &str| {
+            parse_workspace_tiers(&format!("workspace.metadata.carnage.{key} = [{list}]"))
+        };
+        let old = parse("'promises', 'proven'");
+        assert!(old.live && old.promises && old.verify && old.proven && !old.safe && !old.fast);
+        assert_eq!(parse("'verify'"), parse("'proven'"));
+        assert_eq!(
+            parse("'lively', 'unverified', 'unsafe'"),
+            WorkspaceTiers {
+                explicit: true,
+                ..Default::default()
+            }
+        );
+    }
+    for key in ["core", "tcb"] {
+        let meta = parse_crate_meta(&format!("package.metadata.carnage.{key} = true"));
+        assert!(meta.tcb && meta.file_requires_sans_io(false, "lib.rs"));
+        assert!(!parse_crate_meta(&format!("package.metadata.carnage.{key} = 'true'")).tcb);
+    }
+    assert!(!parse_crate_meta("[package]\ncore = true").tcb);
+}
+
+fn pack_keys(source: &str, options: TieredOptions) -> BTreeSet<String> {
+    let parsed = syn::parse_file(source).unwrap();
+    audit_tiered_file("k", "lib.rs", &parsed, options).1
+}
+
+#[test]
+fn live_capacity_checks_the_outer_expression() {
+    let live = TieredOptions {
+        live: true,
+        ..Default::default()
+    };
+    for ty in [
+        "Vec::<u8>",
+        "String",
+        "std::collections::HashMap",
+        "HashSet",
+    ] {
+        for arg in [
+            "n",
+            "input()",
+            "len.min(1024) + n",
+            "len",
+            "declared_size as usize",
+            "64 * n",
+            "items.len() * n",
+            "n + (items.len() * 2)",
+            "items.len() + (data.len() * n)",
+            "adjust(kwargs.len() + 3)",
+            "n.maximum(8)",
+        ] {
+            let src = format!("fn f() {{ {ty}::with_capacity({arg}); }}");
+            assert_eq!(
+                pack_keys(&src, live),
+                BTreeSet::from(["live lib.rs::f::untrusted_capacity".into()]),
+                "{src}"
+            );
+        }
+    }
+    assert!(
+        pack_keys(
+            r#"
+            fn ok() {
+                Vec::with_capacity(64 * 1024);
+                Vec::with_capacity((limits::MAX_BYTES + 1 - 1) / 2 << 3 >> 1);
+                Vec::with_capacity(items.len() * (data.len() + 1));
+                Vec::with_capacity(data.len() + 72);
+                Vec::with_capacity(self.ranges.len() + 1);
+                Vec::with_capacity(n.saturating_sub(1));
+                Vec::with_capacity(64); String::with_capacity((0xff_usize));
+                Vec::with_capacity(items.len()); HashSet::with_capacity(len.min(1024));
+                HashMap::with_capacity((n.clamp(1, MAX))); OtherVec::with_capacity(n);
+                let s = "Vec::with_capacity(n)";
+            }
+        "#,
+            live
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn live_sleep_and_channel_scope() {
+    let live = TieredOptions {
+        live: true,
+        ..Default::default()
+    };
+    let src = r#"
+            fn a() { loop { std::thread::sleep(d); } }
+            fn b() { while ok { thread::sleep(d); } }
+            impl T { async fn c() { for x in xs { tokio::time::sleep(d).await; } } }
+            fn ok() { thread::sleep(d); loop { other::time::sleep(d); fn nested() { thread::sleep(d); } } }
+            fn d() { mpsc::channel(); tokio::sync::mpsc::unbounded_channel(); }
+            fn clean() { mpsc::sync_channel(8); tokio::sync::mpsc::channel(8); my_mpsc::channel(); bounded_channel(); }
+        "#;
+    let mut expected = BTreeSet::from(["unbounded_channel lib.rs::d".into()]);
+    assert_eq!(
+        pack_keys(
+            "fn d(){ mpsc::channel(); }",
+            TieredOptions { safe: true, ..live }
+        ),
+        expected
+    );
+    expected.extend(["a", "b", "c"].map(|name| format!("live lib.rs::{name}::prod_sleep_in_loop")));
+    assert_eq!(pack_keys(src, live), expected);
+}
+
+#[test]
+fn live_guards_follow_bindings_blocks_and_explicit_drops() {
+    let src = r#"
+            fn a() { let g = m.lock().unwrap(); format!("{g}"); }
+            fn b() { let g = m.read()?; { serde_json::to_string(&g); } }
+            async fn c() { let _guard = m.write().await; serde_json::to_vec(&x); }
+            fn d() { let g = m.lock(); let h = n.lock(); drop(h); format!("x"); }
+            fn ok() {
+                format!("before");
+                { let g = m.lock().expect("lock"); }
+                m.read(buf); let n = m.read().unwrap().len();
+                let g = m.lock().unwrap(); std::mem::drop(g);
+                serde_json::to_vec(&x); format!("after");
+                let h = m.lock(); fn nested() { format!("nested"); }
+            }
+        "#;
+    assert_eq!(
+        pack_keys(
+            src,
+            TieredOptions {
+                live: true,
+                ..Default::default()
+            }
+        ),
+        ["a", "b", "c", "d"]
+            .map(|name| format!("live lib.rs::{name}::work_under_lock"))
+            .into()
+    );
+}
+
+#[test]
+fn verify_determinism_only_in_pure_libraries() {
+    let verify = TieredOptions {
+        verify: true,
+        ..Default::default()
+    };
+    for (rule, calls) in [
+        (
+            "nondet_clock",
+            &["std::time::Instant::now()", "SystemTime::now()"][..],
+        ),
+        (
+            "nondet_rng",
+            &[
+                "rand::thread_rng()",
+                "rand::random::<u8>()",
+                "fastrand::u32(..)",
+            ][..],
+        ),
+    ] {
+        for call in calls {
+            let src = format!("fn f() {{ {call}; {call}; }}");
+            let keys = pack_keys(&src, verify);
+            assert_eq!(
+                keys,
+                BTreeSet::from([format!("verify lib.rs::f::{rule}")]),
+                "{call}"
+            );
+            for excluded in [
+                TieredOptions {
+                    allow_io: true,
+                    ..verify
+                },
+                TieredOptions {
+                    binary: true,
+                    ..verify
+                },
+                TieredOptions::default(),
+            ] {
+                assert!(pack_keys(&src, excluded).is_empty());
+            }
+        }
+    }
+    assert!(
+        pack_keys(
+            r#"fn ok() {
+            HashMap::new(); HashSet::new(); HashMap::with_capacity(n); std::collections::HashSet::<u8>::with_capacity(4);
+            BTreeMap::new(); HashMap::with_hasher(seed); HashSet::with_capacity_and_hasher(n, seed);
+            MyHashSet::new(); FakeInstant::now(); rand::randomized(); fastrand_extra::u8(..);
+            let s = "rand::random()";
+        }"#,
+            verify
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn packs_ignore_test_files_and_nested_tests() {
+    let opts = TieredOptions {
+        live: true,
+        verify: true,
+        ..Default::default()
+    };
+    let src = "fn f() { loop { thread::sleep(d); } HashMap::with_capacity(n); rand::random(); }";
+    assert!(pack_keys(src, TieredOptions { test: true, ..opts }).is_empty());
+    for prefix in ["#![cfg(test)]", "#[test]", "#[tokio::test]"] {
+        assert!(pack_keys(&format!("{prefix} {src}"), opts).is_empty());
+    }
+    assert!(pack_keys(&format!("#[cfg(test)] mod tests {{ {src} }}"), opts).is_empty());
+    assert_eq!(pack_keys(src, opts).len(), 3);
+}
+
+#[test]
+fn parses_workspace_tiers_and_crate_meta() {
+    let ws = r#"
+[workspace]
+members = ["a"]
+
+[workspace.metadata.carnage]
+tiers = ["fast", "safe", "promises"]
+"#;
+    let t = parse_workspace_tiers(ws);
+    assert!(t.explicit && t.fast && t.safe && t.promises && !t.proven);
+
+    assert!(
+        parse_workspace_tiers("[workspace.metadata.carnage]\ntiers = [\n'fast', 'safe',\n]").safe
+    );
+    assert!(
+        !parse_workspace_tiers("[workspace.metadata.carnage]\ntiers = ['unsafe'] # 'safe'").safe
+    );
+
+    let narrow = "[workspace.metadata.carnage]\nprofile = \"narrow\"\n";
+    let tn = parse_workspace_tiers(narrow);
+    assert!(tn.explicit && tn.fast && tn.safe && tn.promises && tn.proven && tn.live && tn.verify);
+
+    let pkg = "[package]\nname = \"k\"\n[package.metadata.carnage]\nhot = true\ntcb = true\n";
+    let m = parse_crate_meta(pkg);
+    assert!(m.hot && m.tcb && m.file_is_hot("crates/k/src/any.rs"));
+
+    let scoped = "[package.metadata.carnage]\nhot = [\"analyze\", \"gate\"]\n";
+    let ms = parse_crate_meta(scoped);
+    assert!(!ms.hot && ms.hot_modules == vec!["analyze", "gate"]);
+    assert!(ms.file_is_hot("crates/carnage/src/analyze.rs"));
+    assert!(ms.file_is_hot("crates/carnage/src/gate/sub.rs"));
+    assert!(!ms.file_is_hot("crates/carnage/src/bin/stress.rs"));
+}
+
+#[test]
+fn hot_audit_detects_all_hardware_floor_traps_and_ignores_clean_code() {
+    let bad = r#"
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+
+struct BadCounters {
+    rx: AtomicU64,
+    tx: AtomicU64,
+}
+
+#[repr(align(128))]
+struct GoodCounters {
+    rx: AtomicU64,
+    tx: AtomicU64,
+}
+
+struct BadCatalog(Vec<Box<u64>>);
+
+pub fn hot_bad(items: &[u8], lock: &std::sync::Mutex<Vec<String>>) {
+    for i in 0..items.len() {
+        let b = items[i];
+        let _ = Instant::now();
+        let _ = format!("v={b}");
+    }
+    let mut g = lock.lock().unwrap();
+    for x in items {
+        g.push(x.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignored_test_loop() {
+        for i in 0..10 {
+            let _ = format!("{i}");
+        }
+    }
+}
+"#;
+    let parsed = syn::parse_file(bad).unwrap();
+    let findings = audit_hot_file("demo_hot", "src/lib.rs", &parsed);
+    let rules: BTreeSet<String> = findings
+        .iter()
+        .map(|f| format!("{}::{}", f.item, f.rule))
+        .collect();
+
+    assert!(rules.contains("BadCounters::unpadded_shared_atomic"));
+    assert!(!rules.contains("GoodCounters::unpadded_shared_atomic"));
+    assert!(rules.contains("BadCatalog::boxed_collection"));
+    assert!(rules.contains("hot_bad::clock_in_loop"));
+    assert!(rules.contains("hot_bad::alloc_in_loop"));
+    assert!(rules.contains("hot_bad::index_in_hot_loop"));
+    assert!(rules.contains("hot_bad::work_under_lock"));
+    assert!(!rules.iter().any(|r| r.contains("ignored_test_loop")));
+}
+
+#[test]
+fn tiered_safe_catches_allow_escape_test_sleep_unbounded_channel_and_tcb_forbid() {
+    let prod = r#"
+#![allow(unsafe_code)]
+use std::sync::mpsc;
+
+#[allow(clippy::unwrap_used)]
+pub fn run() {
+    let (_tx, _rx) = mpsc::channel::<u32>();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn flaky() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+"#;
+    let parsed = syn::parse_file(prod).unwrap();
+    let keys = audit_tiered_safe_file("crates/core/src/lib.rs", false, true, true, &parsed);
+    assert!(keys.contains("escape crates/core/src/lib.rs::allow"));
+    assert!(keys.contains("escape crates/core/src/lib.rs::run::allow"));
+    assert!(keys.contains("unbounded_channel crates/core/src/lib.rs::run"));
+    assert!(keys.contains("test_sleep crates/core/src/lib.rs::flaky"));
+    assert!(keys.contains("tcb crates/core/src/lib.rs::missing_forbid_unsafe"));
+
+    let clean_tcb = "#![forbid(unsafe_code)]\npub fn ok() -> u32 { 1 }\n";
+    let clean_parsed = syn::parse_file(clean_tcb).unwrap();
+    let clean_keys =
+        audit_tiered_safe_file("crates/core/src/lib.rs", false, true, true, &clean_parsed);
+    assert!(
+        clean_keys.is_empty(),
+        "clean TCB must emit 0 keys: {clean_keys:?}"
+    );
+}
+
+#[test]
+fn dispatch_card_stays_under_2kb() {
+    let h = HotFinding {
+        crate_name: "k".into(),
+        file: "src/scan.rs".into(),
+        line: 12,
+        item: "scan".into(),
+        rule: "alloc_in_loop".into(),
+        layer: 1,
+        suggestion: "hoist".into(),
+        verify_cmd: "cargo test -p k".into(),
+    };
+    let card = format_dispatch_card(4, &[h], &[], &BTreeSet::new());
+    assert!(card.len() < 2048);
+    assert!(card.contains("HOT|L1|alloc_in_loop|src/scan.rs:12|scan|"));
+}
+
+#[test]
+fn escape_requires_a_policy_lint_in_production() {
+    let safe = TieredOptions {
+        safe: true,
+        ..Default::default()
+    };
+    assert!(
+        pack_keys(
+            r#"
+        #![allow(dead_code, unexpected_cfgs, non_snake_case)]
+        #[allow(clippy::too_many_arguments, clippy::needless_lifetimes, clippy::type_complexity)]
+        fn f() { #[cfg(test)] #[allow(warnings)] let a = 0; }
+        #[allow(other::panic, clippy::panic_in_result_fn, reason="unsafe_code")] struct S;
+    "#,
+            safe
+        )
+        .is_empty()
+    );
+    for lint in [
+        "unsafe_code",
+        "warnings",
+        "clippy::disallowed_types",
+        "clippy::disallowed_methods",
+        "clippy::unwrap_used",
+        "clippy::expect_used",
+        "clippy::panic",
+        "clippy::indexing_slicing",
+        "clippy::await_holding_lock",
+        "clippy::undocumented_unsafe_blocks",
+        "clippy::cast_possible_truncation",
+        "clippy::all",
+    ] {
+        assert_eq!(
+            pack_keys(
+                &format!(r#"#![allow(dead_code, {lint}, reason="reviewed")]"#),
+                safe
+            ),
+            BTreeSet::from(["escape lib.rs::allow".into()])
+        );
+    }
+    for item in ["struct A;", "enum E {}", "mod m {}", "impl A {}"] {
+        assert_eq!(
+            pack_keys(&format!("#[allow(warnings)] {item}"), safe),
+            BTreeSet::from(["escape lib.rs::allow".into()])
+        );
+    }
+    assert_eq!(
+        pack_keys(
+            "fn f(){ #[allow(clippy::disallowed_types)] let f = File::create(p); }",
+            safe
+        ),
+        BTreeSet::from(["escape lib.rs::f::allow".into()])
+    );
+}
+
+#[test]
+fn cold_allocations_preserve_receiver_and_sibling_checks() {
+    let file = syn::parse_file(
+        r#"
+        fn cold() { loop {
+            x.map_err(|e| e.to_string()).with_context(|| format!("error"));
+            y.ok_or_else(|| Box::new(e));
+            bail!("{}", x.to_owned()); anyhow!(format!("bad")); panic!("{}", x.to_string());
+            if bad { return Err(format!("bad")); }
+            if bad { Result::Err(String::new()); }
+            return x.to_owned();
+        }}
+        fn receiver() { loop { x.to_owned().map_err(|e| e.to_string()); } }
+        fn sibling() { loop { Err(Vec::new()); let s = format!("hot"); } }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        audit_hot_file("k", "lib.rs", &file)
+            .iter()
+            .filter(|f| f.rule == "alloc_in_loop")
+            .map(|f| f.item.as_str())
+            .collect::<Vec<_>>(),
+        ["receiver", "sibling"]
+    );
+}
+
+#[test]
+fn live_work_requires_a_guard_and_expensive_work() {
+    let src = r#"
+        fn input() { let s = std::io::stdin().lock(); for l in s.lines() { format!("line"); } }
+        fn cheap() { let mut g = m.lock()?; g.insert(x.clone()); return Err(format!("bad")); }
+        fn read() { let g = m.read()?; for x in xs {} }
+        fn write() { let g = m.write()?; while ready {} }
+        fn spin() { let g = m.lock()?; loop {} }
+        fn disk() { let g = m.lock()?; std::fs::read(p); }
+        fn net() { let g = m.lock()?; client.connect(addr); }
+        fn wait() { let g = m.lock()?; rt.block_on(task); }
+    "#;
+    assert_eq!(
+        pack_keys(
+            src,
+            TieredOptions {
+                live: true,
+                ..Default::default()
+            }
+        ),
+        ["read", "write", "spin", "disk", "net", "wait"]
+            .map(|n| format!("live lib.rs::{n}::work_under_lock"))
+            .into()
+    );
+}
+
+#[test]
+fn strict_ignores_local_locks_and_test_macros() {
+    let src = r#"
+        struct Hooks { whisper_hook: OnceLock<F>, other: std::sync::LazyLock<F> }
+        fn f(){ OnceLock::new(); LazyLock::new(init); }
+        #[cfg(test)] thread_local! { static X: u8 = 0; }
+    "#;
+    assert!(
+        pack_keys(
+            src,
+            TieredOptions {
+                safe: true,
+                ..Default::default()
+            }
+        )
+        .is_empty()
+    );
+}

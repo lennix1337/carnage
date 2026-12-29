@@ -16,7 +16,7 @@ Commands:
   install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
   compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
-  analyze        Report workspace findings (--card, --json) or list --tcb-crates
+  analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
   profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
   ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check)";
 
@@ -332,7 +332,7 @@ pub fn parse_cli_args(
                 opts.json_out = true;
                 i += 1;
             }
-            "--tcb-crates" if cmd == "analyze" => {
+            "--core-crates" | "--tcb-crates" if cmd == "analyze" => {
                 opts.tcb_crates = true;
                 i += 1;
             }
@@ -745,13 +745,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_analyze_tcb_crates() {
-        let args = ["carnage", "analyze", "--tcb-crates", "--json"].map(String::from);
-        let Ok(ParsedCli::Command(opts)) = parse_cli_args(&args, PathBuf::new(), false) else {
-            panic!("expected analyze command");
-        };
-        assert_eq!(opts.cmd, "analyze");
-        assert!(opts.tcb_crates && opts.json_out);
+    fn parse_analyze_core_crates() {
+        assert!(USAGE.contains("--core-crates"));
+        for flag in ["--core-crates", "--tcb-crates"] {
+            let args = ["carnage", "analyze", flag, "--json"].map(String::from);
+            let Ok(ParsedCli::Command(opts)) = parse_cli_args(&args, PathBuf::new(), false) else {
+                panic!("expected analyze command");
+            };
+            assert_eq!(opts.cmd, "analyze");
+            assert!(opts.tcb_crates && opts.json_out);
+        }
     }
 
     #[test]
