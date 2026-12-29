@@ -1,6 +1,26 @@
 # Benchmarks & Evidence
 
-All measurements were collected on **Apple M5 Ultra** (`aarch64-apple-darwin`, 30 cores, 96 GB unified memory, macOS 27.3) using `rustc 1.101.0` (stable) and `rustc 1.103.0-nightly` (`carnage-driver`).
+The original benchmarks used **Apple M5 Ultra** (`aarch64-apple-darwin`, 30 cores, 96 GB unified memory, macOS 27.3) using `rustc 1.101.0` (stable) and `rustc 1.103.0-nightly` (`carnage-driver`).
+
+## Driver ABI fallback
+
+This run paired Rust 1.100.1 with a 1.99.0-nightly driver on macOS arm64.
+The daemon reported `abi-mismatch` and used one-shot `rustc`.
+The local `bench all` run used a running daemon and five edits.
+The `oss_bench all 3` run used three edits per workspace without a prestarted daemon.
+Both benchmarks rejected every injected fault.
+
+| Warm operation | Cargo median | Carnage median |
+|---|---:|---:|
+| Local check | 333.53 ms | 221.60 ms |
+| Local test | 1,844.41 ms | 46.82 ms |
+| ripgrep check (`496a9db`) | 338.76 ms | 476.51 ms |
+| clap check (`275db34`) | 426.16 ms | 644.08 ms |
+| ratatui check (`6db589a`) | 1,410.56 ms | 1,403.95 ms |
+| tokio check (`c7f8285`) | 700.26 ms | 477.32 ms |
+
+Without a prestarted daemon, the local check took 239.89 ms versus 216.41 ms for Cargo.
+That run failed the benchmark's speed check. Other builds overlapped these runs, so timings may vary.
 
 ## 1. Real OSS Rust Workspaces (`carnage` vs `cargo check --workspace`)
 

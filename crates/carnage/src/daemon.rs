@@ -88,6 +88,8 @@ pub struct DaemonStatus {
     pub hot_runner_error: Option<String>,
     pub driver_ready: bool,
     #[serde(default)]
+    pub driver_issue: Option<String>,
+    #[serde(default)]
     pub driver_path: Option<String>,
     pub rss_mb: f64,
     pub crates: usize,
@@ -722,6 +724,7 @@ struct ResidentWorker {
     hot_runner_error: Option<String>,
     hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
     driver: Option<DriverClient>,
+    driver_issue: Option<String>,
     edits_handled: u64,
     /// Fail-closed per-scope test baseline and failure tracker.
     test_session: TestSession,
@@ -745,7 +748,10 @@ impl ResidentWorker {
         let callgraph = CallGraph::build(&state);
         let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
-        let driver = DriverClient::spawn(&scratch_dir);
+        let (driver, driver_issue) = match DriverClient::spawn(&root, &scratch_dir) {
+            Ok(driver) => (driver, None),
+            Err(issue) => (None, Some(issue)),
+        };
 
         let mut worker = Self {
             root,
@@ -759,6 +765,7 @@ impl ResidentWorker {
             hot_runner_error: None,
             hot_runner_rx: None,
             driver,
+            driver_issue,
             edits_handled: 0,
             test_session: TestSession::default(),
         };
@@ -2503,6 +2510,7 @@ impl ResidentWorker {
             hot_runner_ready: self.hot_runner.is_some(),
             hot_runner_error: self.hot_runner_error.clone(),
             driver_ready: self.driver.is_some(),
+            driver_issue: self.driver_issue.clone(),
             driver_path: self
                 .driver
                 .as_ref()
@@ -2662,6 +2670,7 @@ impl TestDaemonHarness {
             hot_runner_error: None,
             hot_runner_rx: None,
             driver: None,
+            driver_issue: None,
             edits_handled: 0,
             test_session: TestSession::default(),
         }))

@@ -11,8 +11,8 @@ use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{
-    Attribute, Block, Expr, ExprMacro, ExprMethodCall, ExprPath, ImplItem, Item, ItemFn, ItemImpl,
-    ItemMod, ItemUse, Signature, StmtMacro, UseTree, Visibility,
+    Attribute, Block, Expr, ExprMethodCall, ExprPath, ImplItem, Item, ItemFn, ItemImpl, ItemMod,
+    ItemUse, Signature, UseTree, Visibility,
 };
 
 use crate::gate::check_sig_and_body_eligibility;
@@ -71,6 +71,8 @@ pub struct AnalyzeReport {
     #[serde(skip)]
     pub unsafe_sites: BTreeSet<String>,
     #[serde(skip)]
+    pub todo_locations: BTreeSet<String>,
+    #[serde(skip)]
     pub panic_locations: BTreeSet<String>,
     #[serde(skip)]
     pub monolith_files: BTreeSet<String>,
@@ -84,13 +86,12 @@ impl AnalyzeReport {
     pub fn ratchet_keys(&self) -> BTreeSet<String> {
         let mut keys = BTreeSet::new();
         for h in &self.velocity_hotspots {
-            let file = h.file.replace('\\', "/");
-            let sym = if h.blast_radius == "pub-fanout" {
-                "pub_fanout"
+            if h.blast_radius == "pub-fanout" {
+                keys.insert(format!("pub_fanout {}", h.crate_name));
             } else {
-                h.fn_name.as_str()
-            };
-            keys.insert(format!("velocity {file}::{sym}"));
+                let file = h.file.replace('\\', "/");
+                keys.insert(format!("velocity {file}::{}", h.fn_name));
+            }
         }
         for h in &self.sans_io_hotspots {
             let file = h.file.replace('\\', "/");
@@ -112,6 +113,10 @@ impl AnalyzeReport {
         for loc in &self.panic_locations {
             let loc = loc.replace('\\', "/");
             keys.insert(format!("panic {loc}"));
+        }
+        for loc in &self.todo_locations {
+            let loc = loc.replace('\\', "/");
+            keys.insert(format!("todo {loc}"));
         }
         for path in &self.monolith_files {
             let path = path.replace('\\', "/");
@@ -380,6 +385,8 @@ struct AstAuditVisitor<'a> {
     unsafe_blocks: usize,
     panic_sites: usize,
     unsafe_sites: BTreeSet<String>,
+    in_loop: bool,
+    todo_locations: BTreeSet<String>,
     panic_locations: BTreeSet<String>,
     correctness_sites: BTreeSet<String>,
     perf_sites: BTreeSet<String>,
@@ -399,6 +406,12 @@ impl<'a> AstAuditVisitor<'a> {
     fn record_unsafe(&mut self) {
         self.unsafe_blocks += 1;
         self.unsafe_sites.insert(self.location_key());
+    }
+
+    fn visit_function_body(&mut self, block: &Block) {
+        let outer = std::mem::take(&mut self.in_loop);
+        self.visit_block(block);
+        self.in_loop = outer;
     }
 
     fn record_panic(&mut self) {
@@ -514,7 +527,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         }
         let prev_fn = self.current_fn.replace(node.sig.ident.to_string());
         self.inspect_fn(&node.vis, &node.attrs, &node.sig, &node.block, node.span());
-        syn::visit::visit_block(self, &node.block);
+        self.visit_function_body(&node.block);
         self.current_fn = prev_fn;
     }
 
@@ -546,7 +559,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                     }
                     self.check_large_inline_always(&method.attrs, &method.sig, &method.block);
                 }
-                syn::visit::visit_block(self, &method.block);
+                self.visit_function_body(&method.block);
                 self.current_fn = prev_fn;
             }
         }
@@ -600,7 +613,21 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         if matches!(node, Expr::Unsafe(_)) {
             self.record_unsafe();
         }
-        syn::visit::visit_expr(self, node);
+        let body = match node {
+            Expr::ForLoop(expr) => {
+                self.visit_expr(&expr.expr);
+                &expr.body
+            }
+            Expr::While(expr) => {
+                self.visit_expr(&expr.cond);
+                &expr.body
+            }
+            Expr::Loop(expr) => &expr.body,
+            _ => return syn::visit::visit_expr(self, node),
+        };
+        let outer = std::mem::replace(&mut self.in_loop, true);
+        self.visit_block(body);
+        self.in_loop = outer;
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
@@ -611,27 +638,19 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
         syn::visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_stmt_macro(&mut self, node: &'ast StmtMacro) {
-        if node
-            .mac
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "dbg")
-        {
-            self.record_dbg();
-        }
-        syn::visit::visit_stmt_macro(self, node);
-    }
-
-    fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
-        if let Some(ident) = node.mac.path.segments.last().map(|s| s.ident.to_string()) {
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Some(ident) = node.path.segments.last().map(|s| s.ident.to_string()) {
             if ident.as_str() == "dbg" {
                 self.record_dbg();
-            } else if matches!(ident.as_str(), "panic" | "todo" | "unimplemented") {
+            } else if matches!(ident.as_str(), "todo" | "unimplemented") {
+                self.todo_locations.insert(self.location_key());
+            } else if ident == "format" && self.in_loop && self.current_fn.is_some() {
+                self.perf_sites
+                    .insert(format!("{}::alloc_in_loop", self.location_key()));
+            } else if ident == "panic" {
                 self.record_panic();
             } else if matches!(ident.as_str(), "include_str" | "include_bytes" | "include")
-                && node.mac.tokens.to_string().contains("\"../")
+                && node.tokens.to_string().contains("\"../")
             {
                 let line = node.span().start().line;
                 self.velocity_hotspots.push(VelocityHotspot {
@@ -650,7 +669,7 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                 });
             }
         }
-        syn::visit::visit_expr_macro(self, node);
+        syn::visit::visit_macro(self, node);
     }
 }
 
@@ -677,9 +696,7 @@ fn check_pub_fanout_hotspot(
     pub_items: usize,
     rdeps: usize,
 ) -> Option<VelocityHotspot> {
-    const MIN_FANOUT_RDEPS: usize = 3;
-    const MIN_FANOUT_PUB_ITEMS: usize = 20;
-    if rdeps < MIN_FANOUT_RDEPS || pub_items < MIN_FANOUT_PUB_ITEMS {
+    if rdeps == 0 || pub_items * rdeps < 100 {
         return None;
     }
     Some(VelocityHotspot {
@@ -942,6 +959,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut unsafe_blocks = 0usize;
     let mut panic_sites = 0usize;
     let mut unsafe_sites = BTreeSet::new();
+    let mut todo_locations = BTreeSet::new();
     let mut panic_locations = BTreeSet::new();
     let mut monolith_files = BTreeSet::new();
     let mut correctness_sites = BTreeSet::new();
@@ -999,11 +1017,13 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 rdeps,
                 skip_sans_io,
                 workspace_dep_lib_names: &workspace_dep_lib_names,
+                in_loop: false,
                 current_fn: None,
                 isolated_fns: 0,
                 unsafe_blocks: 0,
                 panic_sites: 0,
                 unsafe_sites: BTreeSet::new(),
+                todo_locations: BTreeSet::new(),
                 panic_locations: BTreeSet::new(),
                 correctness_sites: BTreeSet::new(),
                 perf_sites: BTreeSet::new(),
@@ -1023,6 +1043,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             unsafe_blocks += visitor.unsafe_blocks;
             panic_sites += visitor.panic_sites;
             unsafe_sites.extend(visitor.unsafe_sites);
+            todo_locations.extend(visitor.todo_locations);
             panic_locations.extend(visitor.panic_locations);
             correctness_sites.extend(visitor.correctness_sites);
             perf_sites.extend(visitor.perf_sites);
@@ -1074,6 +1095,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         dep_names: dep_audit.dep_names,
         proc_macro_names: dep_audit.proc_macro_names,
         unsafe_sites,
+        todo_locations,
         panic_locations,
         monolith_files,
         correctness_sites,
@@ -1249,11 +1271,13 @@ mod tests {
             rdeps: 2,
             skip_sans_io: false,
             workspace_dep_lib_names: &empty_ws_deps,
+            in_loop: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
             panic_sites: 0,
             unsafe_sites: BTreeSet::new(),
+            todo_locations: BTreeSet::new(),
             panic_locations: BTreeSet::new(),
             correctness_sites: BTreeSet::new(),
             perf_sites: BTreeSet::new(),
@@ -1328,6 +1352,7 @@ mod tests {
             dep_names: BTreeSet::from(["syn".to_string(), "anyhow".to_string()]),
             proc_macro_names: BTreeSet::from(["serde_derive".to_string()]),
             unsafe_sites: BTreeSet::from(["src/ffi.rs::call_c".to_string()]),
+            todo_locations: BTreeSet::new(),
             panic_locations: BTreeSet::from(["src/parse.rs::parse_hdr".to_string()]),
             monolith_files: BTreeSet::new(),
             correctness_sites: BTreeSet::new(),
@@ -1365,7 +1390,7 @@ mod tests {
         }
 
         assert!(entries.contains(&"velocity src/view/sre.rs::emit_sre_popover"));
-        assert!(entries.contains(&"velocity src/lib.rs::pub_fanout"));
+        assert!(entries.contains(&"pub_fanout demo"));
         assert!(entries.contains(&"sans_io src/dcp.rs::std::env"));
         assert!(entries.contains(&"build_config cargo::fast_linker"));
         assert!(entries.contains(&"dep anyhow"));
@@ -1560,6 +1585,62 @@ mod tests {
         let clean = audit_build_config(&tmp);
         let _ = fs::remove_dir_all(&tmp);
         assert!(clean.is_empty(), "expected 0 gaps, got: {clean:?}");
+    }
+
+    #[test]
+    fn pub_fanout_product_threshold() {
+        for (items, deps, expected) in [
+            (100, 0, false),
+            (33, 3, false),
+            (50, 2, true),
+            (10, 11, true),
+        ] {
+            assert_eq!(
+                check_pub_fanout_hotspot("demo", "src/lib.rs", items, deps).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn todo_and_loop_macros_in_production_only() {
+        let tmp = std::env::temp_dir().join(format!("carnage_macros_{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname='demo'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let source = r#"
+            fn pending() { todo!(); }
+            fn stub() { unimplemented!() }
+            fn crash() { panic!() }
+            fn outside() { let _ = format!("x"); }
+            fn each() { for i in 0..2 { let _ = format!("{i}"); } }
+            fn repeat() { while true { format!("x"); } }
+            fn forever() { loop { std::format!("x"); } }
+            #[cfg(test)] mod fixtures { fn test() { loop { format!("x"); todo!(); } } }
+        "#;
+        fs::write(tmp.join("src/lib.rs"), source).unwrap();
+        fs::write(tmp.join("src/tests.rs"), source).unwrap();
+        let keys = run_analyze(&tmp).unwrap().ratchet_keys();
+        fs::remove_dir_all(tmp).unwrap();
+        let actual: Vec<_> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| k.starts_with("todo ") || k.starts_with("panic ") || k.starts_with("perf "))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "panic src/lib.rs::crash",
+                "perf src/lib.rs::each::alloc_in_loop",
+                "perf src/lib.rs::forever::alloc_in_loop",
+                "perf src/lib.rs::repeat::alloc_in_loop",
+                "todo src/lib.rs::pending",
+                "todo src/lib.rs::stub",
+            ]
+        );
     }
 
     #[test]
@@ -1796,11 +1877,13 @@ mod tests {{
             rdeps: 1,
             skip_sans_io: false,
             workspace_dep_lib_names: &ws_deps,
+            in_loop: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
             panic_sites: 0,
             unsafe_sites: BTreeSet::new(),
+            todo_locations: BTreeSet::new(),
             panic_locations: BTreeSet::new(),
             correctness_sites: BTreeSet::new(),
             perf_sites: BTreeSet::new(),
@@ -1831,11 +1914,13 @@ mod tests {{
             rdeps: 1,
             skip_sans_io: false,
             workspace_dep_lib_names: &ws_deps,
+            in_loop: false,
             current_fn: None,
             isolated_fns: 0,
             unsafe_blocks: 0,
             panic_sites: 0,
             unsafe_sites: BTreeSet::new(),
+            todo_locations: BTreeSet::new(),
             panic_locations: BTreeSet::new(),
             correctness_sites: BTreeSet::new(),
             perf_sites: BTreeSet::new(),

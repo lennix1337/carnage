@@ -59,6 +59,15 @@ carnage compare -w /path/to/workspace          # side-by-side cargo vs carnage b
 carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten velocity + sans-IO
 ```
 
+The daemon uses one-shot `rustc` when the driver and workspace compiler versions differ.
+Run `carnage status` or `carnage check -v` to see both versions.
+With Rust 1.100.1 and a mismatched nightly driver, the local daemon benchmark measured 221.60 ms per check and 46.82 ms per test run (medians).
+See the [fallback measurements](docs/benchmarks.md#driver-abi-fallback) for the Cargo comparison.
+
+The ratchet tracks `todo!` and `unimplemented!` under `todo`.
+It reports `format!` in loop bodies under `perf` as `alloc_in_loop`.
+A crate receives a `pub_fanout` key when its public item count times its reverse dependency count reaches 100.
+
 > **Optional (`--release`):** If you split crates or remove `#[inline]` for faster dev builds, add `lto = "thin"` under `[profile.release]` (or `[profile.dist]`) so LLVM still inlines across crate boundaries in release builds. `carnage` does not enforce this because it adds ~10–45 s to release links.
 
 **Bazel (Bzlmod):**

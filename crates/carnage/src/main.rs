@@ -454,6 +454,14 @@ fn main() -> ExitCode {
     } = opts;
     let cmd = cmd.as_str();
 
+    if verbose
+        && matches!(cmd, "check" | "test")
+        && let Some(bin) = driver_client::locate_driver_binary()
+        && let Err(issue) = driver_client::driver_abi_check(&bin, &ws_dir)
+    {
+        eprintln!("{issue}");
+    }
+
     match cmd {
         "ratchet" => {
             if do_init
@@ -546,9 +554,22 @@ fn main() -> ExitCode {
                     if driver_client::locate_driver_binary().is_none() {
                         println!("Driver: missing -> run `carnage install-driver`");
                     }
-                    if !report.velocity_hotspots.is_empty() {
+                    for h in &report.velocity_hotspots {
+                        if h.blast_radius == "pub-fanout" {
+                            println!(
+                                "pub_fanout {} ({} pub items x {} rdeps = {})",
+                                h.crate_name, h.body_lines, h.rdeps, h.score
+                            );
+                        }
+                    }
+                    let mut hotspots = report
+                        .velocity_hotspots
+                        .iter()
+                        .filter(|h| h.blast_radius != "pub-fanout")
+                        .peekable();
+                    if hotspots.peek().is_some() {
                         println!("\nTop Velocity Refactoring Hotspots (.rmeta leaks):");
-                        for h in report.velocity_hotspots.iter().take(15) {
+                        for h in hotspots.take(15) {
                             println!(
                                 "  [score {:>3}] {}:{}-{} [{}] `{}` ({}, {} rdeps, {} stmts) -> {}",
                                 h.score,
@@ -1272,7 +1293,13 @@ fn main() -> ExitCode {
                 if json_out {
                     println!("{}", serde_json::to_string(&st).unwrap());
                 } else {
-                    let driver_state = if st.driver_ready { "ready" } else { "missing" };
+                    let driver_state = if st.driver_issue.is_some() {
+                        "abi-mismatch"
+                    } else if st.driver_ready {
+                        "ready"
+                    } else {
+                        "missing"
+                    };
                     println!(
                         "carnage daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
                         st.pid,
@@ -1285,21 +1312,23 @@ fn main() -> ExitCode {
                         driver_state,
                         st.rss_mb
                     );
-                    let driver_path = st
-                        .driver_path
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .or_else(driver_client::locate_driver_binary);
-                    println!(
-                        "{}",
-                        driver_client::format_driver_status_hint(driver_path.as_deref())
-                    );
+                    if let Some(issue) = st.driver_issue {
+                        println!("{issue}");
+                    } else {
+                        let path = st.driver_path.as_deref().map(PathBuf::from);
+                        println!(
+                            "{}",
+                            driver_client::format_driver_status_hint(path.as_deref())
+                        );
+                    }
                 }
                 return ExitCode::SUCCESS;
             }
-            let driver_hint = driver_client::format_driver_status_hint(
-                driver_client::locate_driver_binary().as_deref(),
-            );
+            let path = driver_client::locate_driver_binary();
+            let driver_hint = path
+                .as_deref()
+                .and_then(|bin| driver_client::driver_abi_check(bin, &ws_dir).err())
+                .unwrap_or_else(|| driver_client::format_driver_status_hint(path.as_deref()));
             match workspace::WorkspaceState::load_cached(&ws_dir) {
                 Some(st) => {
                     println!(

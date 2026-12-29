@@ -105,6 +105,51 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
     None
 }
 
+fn compiler_version(output: &str) -> Option<(&str, &str)> {
+    let version = output.trim().strip_prefix("rustc ")?;
+    let release = version.split_whitespace().next()?;
+    let mut parts = release.split('-').next()?.split('.');
+    for _ in 0..3 {
+        parts.next()?.parse::<u32>().ok()?;
+    }
+    parts.next().is_none().then_some((release, version))
+}
+
+fn compare_versions(driver: &str, rustc: &str) -> Result<(), String> {
+    let driver = compiler_version(driver);
+    let rustc = compiler_version(rustc);
+    if driver.is_some() && driver == rustc {
+        return Ok(());
+    }
+    let (driver, driver_build) = driver.unwrap_or(("unknown", "unknown"));
+    let (rustc, rustc_build) = rustc.unwrap_or(("unknown", "unknown"));
+    // Keep the commit IDs when two nightlies share a release number.
+    let (driver, rustc) = if driver == rustc {
+        (driver_build, rustc_build)
+    } else {
+        (driver, rustc)
+    };
+    Err(format!(
+        "driver: abi-mismatch (driver={driver}, rustc={rustc})"
+    ))
+}
+
+pub fn driver_abi_check(bin: &Path, workspace: &Path) -> Result<(), String> {
+    fn probe(command: &mut Command) -> String {
+        command
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .unwrap_or_default()
+    }
+    // The rustup proxy inherits RUSTUP_TOOLCHAIN and resolves directory overrides here.
+    let driver = probe(&mut Command::new(bin));
+    let rustc = probe(Command::new("rustc").current_dir(workspace));
+    compare_versions(&driver, &rustc)
+}
+
 /// Format a human-readable driver status line for `carnage status` / `carnage doctor`.
 pub fn format_driver_status_hint(driver_path: Option<&Path>) -> String {
     match driver_path {
@@ -335,8 +380,15 @@ fn build_driver_args(cap: &CapturedRustc, lib_name: &str, scratch_dir: &Path) ->
 }
 
 impl DriverClient {
-    pub fn spawn(scratch_dir: &Path) -> Option<Self> {
-        let bin = locate_driver_binary()?;
+    pub fn spawn(workspace: &Path, scratch_dir: &Path) -> Result<Option<Self>, String> {
+        let Some(bin) = locate_driver_binary() else {
+            return Ok(None);
+        };
+        driver_abi_check(&bin, workspace)?;
+        Ok(Self::spawn_checked(bin, scratch_dir))
+    }
+
+    fn spawn_checked(bin: PathBuf, scratch_dir: &Path) -> Option<Self> {
         let _ = fs::create_dir_all(scratch_dir);
         let stderr_log = scratch_dir.join("carnage-driver.stderr.log");
         #[allow(clippy::disallowed_types)]
@@ -448,6 +500,25 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn driver_version_match() {
+        let version = "rustc 1.99.0-nightly (3659db0d3 2026-07-05)";
+        assert_eq!(compare_versions(&format!("{version}\n"), version), Ok(()));
+        assert_eq!(compare_versions("rustc 1.93.0", "rustc 1.93.0"), Ok(()));
+    }
+
+    #[test]
+    fn driver_abi_mismatch() {
+        let driver = "rustc 1.99.0-nightly (3659db0d3 2026-07-05)";
+        assert_eq!(
+            compare_versions(driver, "rustc 1.93.0").unwrap_err(),
+            "driver: abi-mismatch (driver=1.99.0-nightly, rustc=1.93.0)"
+        );
+        assert!(compare_versions(driver, "rustc 1.99.0").is_err());
+        assert!(compare_versions(driver, "rustc 1.99.0-nightly (abcdef123 2026-07-06)").is_err());
+        assert!(compare_versions("", "").is_err());
+    }
 
     #[test]
     fn format_driver_status_hint_ready_and_missing() {
