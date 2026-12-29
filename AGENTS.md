@@ -3,11 +3,9 @@
 ## Install
 ```bash
 cargo install --git https://github.com/stefanpenner/carnage carnage
-# optional 12-15 ms nightly driver:
-rustup toolchain install nightly --profile minimal --component rustc-dev
-SYSROOT="$(rustc +nightly --print sysroot)"
-RUSTFLAGS="-L $SYSROOT/lib -C link-arg=-Wl,-rpath,$SYSROOT/lib" \
-  cargo +nightly install --path crates/carnage-driver
+# 1-command nightly driver setup (15-30 ms RAM checks + compiler call graph):
+carnage install-driver
+carnage status -w .   # confirm driver=ready
 ```
 
 ## Inner Loop (3 Commands)

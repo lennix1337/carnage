@@ -87,6 +87,8 @@ pub struct DaemonStatus {
     pub hot_runner_ready: bool,
     pub hot_runner_error: Option<String>,
     pub driver_ready: bool,
+    #[serde(default)]
+    pub driver_path: Option<String>,
     pub rss_mb: f64,
     pub crates: usize,
     pub tracked_files: usize,
@@ -2501,6 +2503,14 @@ impl ResidentWorker {
             hot_runner_ready: self.hot_runner.is_some(),
             hot_runner_error: self.hot_runner_error.clone(),
             driver_ready: self.driver.is_some(),
+            driver_path: self
+                .driver
+                .as_ref()
+                .map(|d| d.binary_path().display().to_string())
+                .or_else(|| {
+                    crate::driver_client::locate_driver_binary()
+                        .map(|p| p.display().to_string())
+                }),
             rss_mb: current_rss_mb(),
             crates: self.state.crates.len(),
             tracked_files: self.state.fingerprints.len(),

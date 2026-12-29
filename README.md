@@ -50,6 +50,8 @@ Point your coding agent at this repo (it includes [AGENTS.md](AGENTS.md)) and it
 **Cargo:**
 ```bash
 cargo install --git https://github.com/stefanpenner/carnage carnage
+carnage install-driver                         # 1-command nightly driver (15-30 ms RAM checks + call graph)
+carnage status  -w /path/to/workspace          # confirm driver=ready + inspect cache hits
 
 carnage check   -w /path/to/workspace          # fast function-body check
 carnage test    -w /path/to/workspace          # hot-patched, scoped tests (auto-starts daemon)

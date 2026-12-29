@@ -51,11 +51,15 @@ opt-level = 2
 const CARNAGE_MD: &str = "\
 # CARNAGE.md — Fast-Iteration Checklist
 
+## Setup (Optional 1-Command Nightly Driver)
+- `carnage install-driver` — install nightly `carnage-driver` for 15–30 ms RAM checks + compiler call graph
+- `carnage status -w .` — confirm `driver=ready` (and inspect cache hits)
+
 ## Inner Loop
 - `carnage daemon -w . &` — start the resident worker
 - `carnage check -w .` — run warm function-body type/borrow check
 - `carnage test -w .` — run Cranelift hot-patched, scoped tests
-- `carnage status -w .` — inspect cache hits and driver status
+- `carnage status -w .` — inspect cache hits and driver status (`driver=ready`)
 - `carnage stop -w .` — stop the resident worker
 
 ## Code Layout Rules

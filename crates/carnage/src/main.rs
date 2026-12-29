@@ -42,8 +42,8 @@ fn stderr_ends_with_error_summary(stderr: &str) -> bool {
         })
 }
 
-fn format_check_verbose_footer(report: &check::CheckReport) -> String {
-    format!(
+fn format_check_verbose_footer(report: &check::CheckReport, driver_missing: bool) -> String {
+    let mut line = format!(
         "carnage check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
         report.mode,
         report.elapsed_ms,
@@ -51,10 +51,24 @@ fn format_check_verbose_footer(report: &check::CheckReport) -> String {
         report.rustc_ms,
         report.ok,
         report.skipped_rdeps.len()
-    )
+    );
+    if driver_missing && !report.mode.contains("driver") {
+        line.push_str(" driver=missing (run 'carnage install-driver')");
+    }
+    line
 }
 
 fn format_check_output(report: &check::CheckReport, color: bool, verbose: bool) -> String {
+    let driver_missing = verbose && driver_client::locate_driver_binary().is_none();
+    format_check_output_with_driver(report, color, verbose, driver_missing)
+}
+
+fn format_check_output_with_driver(
+    report: &check::CheckReport,
+    color: bool,
+    verbose: bool,
+    driver_missing: bool,
+) -> String {
     let mut out = String::new();
     if report.mode == "fallback-full" || report.mode == "daemon-symbol-scoped" {
         out.push_str(&report.stderr);
@@ -113,7 +127,7 @@ fn format_check_output(report: &check::CheckReport, color: bool, verbose: bool) 
     }
 
     if verbose {
-        let _ = writeln!(out, "{}", format_check_verbose_footer(report));
+        let _ = writeln!(out, "{}", format_check_verbose_footer(report, driver_missing));
     }
     out
 }
@@ -158,6 +172,8 @@ fn print_usage() {
     eprintln!("  test           Hot-patched, call-graph-scoped tests (auto-starts daemon)");
     eprintln!("  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)");
     eprintln!("  clippy         Run cargo clippy with workspace sans-IO clippy.toml (-D warnings)");
+    eprintln!("  status         Show daemon cache stats and driver status (driver=ready)");
+    eprintln!("  install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)");
     eprintln!("  compare        Benchmark cargo vs carnage side-by-side on this workspace");
     eprintln!("  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`");
     eprintln!("  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update, --check)");
@@ -211,160 +227,232 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
     ))
 }
 
-fn main() -> ExitCode {
-    if let Some(code) = check::maybe_run_rustc_wrapper() {
-        return code;
-    }
-    let mut args: Vec<String> = env::args().collect();
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedCli {
+    Version,
+    Help { exit_code: u8 },
+    Header(Vec<String>),
+    Command(CliOptions),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliOptions {
+    cmd: String,
+    ws_dir: PathBuf,
+    package: Option<String>,
+    json_out: bool,
+    verbose: bool,
+    force: bool,
+    do_init: bool,
+    do_update: bool,
+    check_only: bool,
+    test_args: Vec<String>,
+    bin_name: Option<String>,
+    base_ref: String,
+    head_ref: String,
+    old_files: Vec<PathBuf>,
+    new_files: Vec<PathBuf>,
+    passthrough_args: Vec<String>,
+    cargo_extra_args: Vec<String>,
+}
+
+fn parse_cli_args(raw_args: &[String], default_ws_dir: PathBuf, default_verbose: bool) -> Result<ParsedCli, String> {
+    let mut args: Vec<String> = raw_args.to_vec();
     // Support `cargo carnage <subcommand>` invocation seamlessly.
     if args.get(1).map(String::as_str) == Some("carnage") {
         args.remove(1);
     }
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("carnage {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
+        return Ok(ParsedCli::Version);
     }
     if args.len() >= 2 && args[1] == "header" {
-        return header::run_header_wrapper(&args[2..]);
+        return Ok(ParsedCli::Header(args[2..].to_vec()));
     }
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
-        print_usage();
-        return if args.len() < 2 {
-            ExitCode::from(2)
-        } else {
-            ExitCode::SUCCESS
-        };
+        return Ok(ParsedCli::Help {
+            exit_code: if args.len() < 2 { 2 } else { 0 },
+        });
     }
 
-    let cmd = args[1].as_str();
-    let mut ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut json_out = false;
-    let mut verbose = env::var("CARNAGE_VERBOSE")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut force = false;
-    let mut do_init = false;
-    let mut do_update = false;
-    let mut check_only = false;
-    let mut test_args: Vec<String> = Vec::new();
-    let mut bin_name: Option<String> = None;
-    let mut base_ref = String::from("HEAD~1");
-    let mut head_ref = String::from("HEAD");
-    let mut old_files: Vec<PathBuf> = Vec::new();
-    let mut new_files: Vec<PathBuf> = Vec::new();
-    let mut passthrough_args: Vec<String> = Vec::new();
-    let mut cargo_extra_args: Vec<String> = Vec::new();
+    let cmd = args[1].clone();
+    let mut opts = CliOptions {
+        cmd: cmd.clone(),
+        ws_dir: default_ws_dir,
+        package: None,
+        json_out: false,
+        verbose: default_verbose,
+        force: false,
+        do_init: false,
+        do_update: false,
+        check_only: false,
+        test_args: Vec::new(),
+        bin_name: None,
+        base_ref: String::from("HEAD~1"),
+        head_ref: String::from("HEAD"),
+        old_files: Vec::new(),
+        new_files: Vec::new(),
+        passthrough_args: Vec::new(),
+        cargo_extra_args: Vec::new(),
+    };
 
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--" => {
-                test_args.extend(args[i + 1..].iter().cloned());
-                passthrough_args.extend_from_slice(&args[i + 1..]);
+                opts.test_args.extend(args[i + 1..].iter().cloned());
+                opts.passthrough_args.extend_from_slice(&args[i + 1..]);
                 break;
             }
             "--old" => {
                 if let Some(p) = args.get(i + 1) {
-                    old_files.push(PathBuf::from(p));
+                    opts.old_files.push(PathBuf::from(p));
                     i += 2;
                 } else {
-                    eprintln!("missing path for --old");
-                    return ExitCode::from(2);
+                    return Err("missing path for --old".into());
                 }
             }
             "--new" => {
                 if let Some(p) = args.get(i + 1) {
-                    new_files.push(PathBuf::from(p));
+                    opts.new_files.push(PathBuf::from(p));
                     i += 2;
                 } else {
-                    eprintln!("missing path for --new");
-                    return ExitCode::from(2);
+                    return Err("missing path for --new".into());
                 }
             }
             "--head" => {
                 if let Some(h) = args.get(i + 1) {
-                    head_ref = h.clone();
+                    opts.head_ref = h.clone();
                     i += 2;
                 } else {
-                    eprintln!("missing git ref for --head");
-                    return ExitCode::from(2);
+                    return Err("missing git ref for --head".into());
                 }
             }
             "--base" => {
                 if let Some(b) = args.get(i + 1) {
-                    base_ref = b.clone();
+                    opts.base_ref = b.clone();
                     i += 2;
                 } else {
-                    eprintln!("missing git ref for --base");
-                    return ExitCode::from(2);
+                    return Err("missing git ref for --base".into());
                 }
             }
             "--bin" => {
                 if let Some(b) = args.get(i + 1) {
-                    bin_name = Some(b.clone());
+                    opts.bin_name = Some(b.clone());
                     i += 2;
                 } else {
-                    eprintln!("missing name for --bin");
-                    return ExitCode::from(2);
+                    return Err("missing name for --bin".into());
                 }
             }
             "--workspace" | "-w" => {
                 if let Some(p) = args.get(i + 1) {
-                    ws_dir = PathBuf::from(p);
+                    opts.ws_dir = PathBuf::from(p);
                     i += 2;
                 } else {
-                    eprintln!("missing path for --workspace");
-                    return ExitCode::from(2);
+                    return Err("missing path for --workspace".into());
                 }
             }
             "--package" | "-p" => {
                 if let Some(pkg) = args.get(i + 1) {
-                    // SAFETY: single-threaded CLI arg parsing before any threads spawn.
-                    unsafe { env::set_var("CARNAGE_PACKAGE", pkg) };
+                    opts.package = Some(pkg.clone());
                     i += 2;
                 } else {
-                    eprintln!("missing crate name for --package");
-                    return ExitCode::from(2);
+                    return Err("missing crate name for --package".into());
                 }
             }
             "--json" => {
-                json_out = true;
+                opts.json_out = true;
                 i += 1;
             }
             "-v" | "--verbose" => {
-                verbose = true;
+                opts.verbose = true;
                 i += 1;
             }
             "--force" => {
-                force = true;
+                opts.force = true;
                 i += 1;
             }
             "--update" => {
-                do_update = true;
+                opts.do_update = true;
                 i += 1;
             }
             "--init" => {
-                do_init = true;
+                opts.do_init = true;
                 i += 1;
             }
             "--check" => {
-                check_only = true;
+                opts.check_only = true;
                 i += 1;
             }
             "-h" | "--help" => {
-                print_usage();
-                return ExitCode::SUCCESS;
+                return Ok(ParsedCli::Help { exit_code: 0 });
             }
             other => {
                 if cmd == "run" || cmd == "clippy" {
-                    cargo_extra_args.push(other.to_string());
+                    opts.cargo_extra_args.push(other.to_string());
                     i += 1;
                 } else {
-                    eprintln!("unknown arg: {other}");
-                    return ExitCode::from(2);
+                    return Err(format!("unknown arg: {other}"));
                 }
             }
         }
     }
+
+    Ok(ParsedCli::Command(opts))
+}
+
+fn main() -> ExitCode {
+    if let Some(code) = check::maybe_run_rustc_wrapper() {
+        return code;
+    }
+    let raw_args: Vec<String> = env::args().collect();
+    let default_ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let default_verbose = env::var("CARNAGE_VERBOSE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let opts = match parse_cli_args(&raw_args, default_ws_dir, default_verbose) {
+        Ok(ParsedCli::Version) => {
+            println!("carnage {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(ParsedCli::Header(header_args)) => {
+            return header::run_header_wrapper(&header_args);
+        }
+        Ok(ParsedCli::Help { exit_code }) => {
+            print_usage();
+            return ExitCode::from(exit_code);
+        }
+        Ok(ParsedCli::Command(opts)) => opts,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(ref pkg) = opts.package {
+        // SAFETY: single-threaded CLI arg parsing before any threads spawn.
+        unsafe { env::set_var("CARNAGE_PACKAGE", pkg) };
+    }
+
+    let CliOptions {
+        cmd,
+        ws_dir,
+        package: _,
+        json_out,
+        verbose,
+        force,
+        do_init,
+        do_update,
+        check_only,
+        test_args,
+        bin_name,
+        base_ref,
+        head_ref,
+        old_files,
+        new_files,
+        passthrough_args,
+        cargo_extra_args,
+    } = opts;
+    let cmd = cmd.as_str();
 
     match cmd {
         "ratchet" => {
@@ -455,6 +543,9 @@ fn main() -> ExitCode {
                         report.unsafe_blocks,
                         report.panic_sites
                     );
+                    if driver_client::locate_driver_binary().is_none() {
+                        println!("Driver: missing -> run `carnage install-driver`");
+                    }
                     if !report.velocity_hotspots.is_empty() {
                         println!("\nTop Velocity Refactoring Hotspots (.rmeta leaks):");
                         for h in report.velocity_hotspots.iter().take(15) {
@@ -519,15 +610,37 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "install-driver" => match driver_client::install_driver() {
+            Ok(path) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "driver_path": path,
+                        })
+                    );
+                } else {
+                    println!("carnage-driver installed and ready ({})", path.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("carnage install-driver error: {e}");
+                ExitCode::from(1)
+            }
+        },
         "doctor" => {
             let rustc_ver = Command::new("rustc")
                 .arg("--version")
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_else(|_| "missing".into());
-            let driver_bin = driver_client::locate_driver_binary()
+            let driver_path = driver_client::locate_driver_binary();
+            let driver_bin = driver_path
+                .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not installed (optional nightly fast-path)".into());
+                .unwrap_or_else(|| "missing (run `carnage install-driver`)".into());
             let daemon_up = daemon::send_request(&ws_dir, &DaemonRequest::Status).is_ok();
             if json_out {
                 let info = serde_json::json!({
@@ -1159,6 +1272,7 @@ fn main() -> ExitCode {
                 if json_out {
                     println!("{}", serde_json::to_string(&st).unwrap());
                 } else {
+                    let driver_state = if st.driver_ready { "ready" } else { "missing" };
                     println!(
                         "carnage daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
                         st.pid,
@@ -1168,12 +1282,24 @@ fn main() -> ExitCode {
                         st.clif_cache_hits,
                         st.clif_cache_misses,
                         st.hot_runner_ready,
-                        st.driver_ready,
+                        driver_state,
                         st.rss_mb
+                    );
+                    let driver_path = st
+                        .driver_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .or_else(driver_client::locate_driver_binary);
+                    println!(
+                        "{}",
+                        driver_client::format_driver_status_hint(driver_path.as_deref())
                     );
                 }
                 return ExitCode::SUCCESS;
             }
+            let driver_hint = driver_client::format_driver_status_hint(
+                driver_client::locate_driver_binary().as_deref(),
+            );
             match workspace::WorkspaceState::load_cached(&ws_dir) {
                 Some(st) => {
                     println!(
@@ -1181,10 +1307,12 @@ fn main() -> ExitCode {
                         st.crates.len(),
                         st.fingerprints.len()
                     );
+                    println!("{driver_hint}");
                     ExitCode::SUCCESS
                 }
                 None => {
                     println!("carnage state: cold (run `carnage check` or `carnage daemon` first)");
+                    println!("{driver_hint}");
                     ExitCode::SUCCESS
                 }
             }
@@ -1340,5 +1468,55 @@ mod tests {
             format_fast_path_test_output(&cargo_mode, false, true)
                 .contains("carnage test [fallback-full-test]")
         );
+    }
+
+    #[test]
+    fn format_check_verbose_appends_missing_driver_hint_only_when_missing() {
+        let rep = sample_check_report("daemon-body-only");
+        // Default non-verbose output stays Cargo-parity even when driver is missing.
+        let quiet = format_check_output_with_driver(&rep, false, false, true);
+        assert!(!quiet.contains("driver=missing"));
+
+        // Verbose output appends missing-driver hint when driver was not used.
+        let verbose_missing = format_check_output_with_driver(&rep, false, true, true);
+        assert!(verbose_missing.contains("driver=missing (run 'carnage install-driver')"));
+
+        // Verbose output omits missing-driver hint when driver is installed.
+        let verbose_present = format_check_output_with_driver(&rep, false, true, false);
+        assert!(!verbose_present.contains("driver=missing"));
+
+        // Driver mode never prints driver=missing.
+        let drv_rep = sample_check_report("daemon-driver-targeted");
+        let verbose_drv = format_check_output_with_driver(&drv_rep, false, true, true);
+        assert!(!verbose_drv.contains("driver=missing"));
+    }
+
+    #[test]
+    fn parse_cli_args_supports_install_driver() {
+        let default_ws = PathBuf::from("/tmp/ws");
+
+        let args = vec!["carnage".into(), "install-driver".into()];
+        match parse_cli_args(&args, default_ws.clone(), false).unwrap() {
+            ParsedCli::Command(opts) => {
+                assert_eq!(opts.cmd, "install-driver");
+                assert!(!opts.json_out);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        // Also supports `cargo carnage install-driver --json`.
+        let cargo_args = vec![
+            "cargo-carnage".into(),
+            "carnage".into(),
+            "install-driver".into(),
+            "--json".into(),
+        ];
+        match parse_cli_args(&cargo_args, default_ws, false).unwrap() {
+            ParsedCli::Command(opts) => {
+                assert_eq!(opts.cmd, "install-driver");
+                assert!(opts.json_out);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
     }
 }
