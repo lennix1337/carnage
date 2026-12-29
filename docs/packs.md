@@ -7,15 +7,55 @@ Choose the checks in the workspace root `Cargo.toml`.
 packs = ["fast", "safe", "live", "verify"]
 ```
 
-| Pack | What to review |
-| --- | --- |
-| `fast` | Build costs and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`, `unaligned_atomic_array`, `push_from_le_bytes`, `chars_unwrap_in_loop`, `div_in_nested_loop`). |
-| `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). |
-| `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. |
-| `verify` | Clocks, RNG, and unordered `HashMap`/`HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. |
+| Pack | What to review | Impact summary | Supporting claims |
+| --- | --- | --- | --- |
+| `fast` | Build costs (`.rmeta` leaks, monoliths, `pub_fanout`, linkers) and `hot` functions (`jagged_vec`, `large_enum_variant`, `arc_clone_in_loop`, `vendor_simd`, `alloc_in_loop`, `unpadded_shared_atomic`, `unaligned_atomic_array`, `push_from_le_bytes`, `chars_unwrap_in_loop`, `div_in_nested_loop`). | **Compile:** `5.6x–19.2x` faster warm checks (`-98.8%` RBE compiles via `.rmeta` cutoff, `5.4x` from monolith splits, `6.5x` from unused `pub` scoping). **Runtime:** `2.2x–480x` in hot loops (`1.8x–5.5x` measured on `spacetime`). | Build: [01](../claims/01-rmeta-concrete-inner/README.md). Hot path: [02](../claims/02-chunked-simd-no-panic/README.md)–[06](../claims/06-zero-alloc-hot-loop/README.md), [13](../claims/13-clock-syscall-in-hot-loop/README.md)–[15](../claims/15-early-exit-chunked-scan/README.md), [17](../claims/17-buffered-io-vs-syscall-storm/README.md)–[35](../claims/35-hoisted-div-and-reciprocal-multiply/README.md) |
+| `safe` | Unsafe code, direct I/O, dependencies, build scripts, and pure-`core` functions over 120 lines (`core::long_fn`). | **Soundness:** `12/12` gate hazards fail closed, `100/100` valid requests survive bad input (`0/100` with panic poisoning), and `0` core `unsafe`/I/O leaks. **Test speed:** `2,353x` faster sans-IO fault simulation. | [07](../claims/07-typed-result-vs-panic-poison/README.md), [08](../claims/08-sans-io-deterministic-sim/README.md), [09](../claims/09-refinement-niche-and-bounds/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [16](../claims/16-fail-closed-gate-soundness/README.md) |
+| `live` | Unbounded channels, tainted capacity allocations, sleeps in loops, work or `.await` under sync locks, and high-cardinality metric labels. | **Availability & RAM:** `175x` lower peak queue depth under bursts, `8,333x` fewer metric series (`182x` faster recording), and `4.0x` less lock contention. Caught real busy-poll loops, remote RPC OOMs, and `.await` under sync locks across 5 workspaces. | [04](../claims/04-work-under-lock/README.md), [11](../claims/11-bounded-queue-backpressure/README.md), [12](../claims/12-promise-cardinality-oom/README.md) |
+| `verify` | Clocks, RNG, and unordered `HashMap`/`HashSet` iteration in pure `core` code, missing proofs (`proptest`, `stateright`, `shuttle`, `loom`, `kani`, `no_panic`, `verus`, `flux`), and ignored proofs. | **Determinism & proofs:** `9,818x` faster state-model bug finding with 3-step shrinking and `2,353x` faster sans-IO replay. Caught real nondeterministic clock and `HashMap` iteration bugs across 5 workspaces. | [08](../claims/08-sans-io-deterministic-sim/README.md), [10](../claims/10-model-check-and-shrink/README.md) |
 
 Run `carnage analyze -w .` for findings. Use `carnage analyze -w . --core-crates` to list whole core crates.
 Use `carnage ratchet -w . --check` to compare findings with the baseline.
+
+## Impact and supporting claims
+
+Every pack maps to falsifiable benchmarks in [claims/README.md](../claims/README.md) (`35/35 PROVEN` on Apple M5 Ultra) and workspace measurements in [empirical-pack-study.md](empirical-pack-study.md) and [benchmarks.md](benchmarks.md).
+
+### `fast`
+
+- **Compilation impact:** Concrete `*_inner` extraction drives the largest build-speed gains. It delivers `5.64x` faster warm checks on `bench-ws` (`316.00 ms -> 56.03 ms`) and `19.2x` on `git-mq`, and unlocks the local AST gate (`24.9x–46x`), Cranelift JIT tests (`27.5x–128.6x`), and Bazel RBE `.rmeta` early cutoff (`521 -> 6` remote compiles on `starlift`, `-98.8%`) ([rmeta-early-cutoff.md](techniques/rmeta-early-cutoff.md)). Monolith splitting cut `tokio::util::rand` warm checks by `5.4x` (`188.1 ms -> 35.1 ms`) ([velocity-ratchet.md](techniques/velocity-ratchet.md)), and `pub_fanout` pruning cuts `98.7%` of `pub` symbols per consumer on `starlift-win32-core` ([pub-symbol-pruning.md](techniques/pub-symbol-pruning.md)).
+- **Runtime impact:** Hot-path rules close the gap to hardware memory and SIMD floors (`2.18x–480.12x` in microbenchmarks, `1.84x–5.5x` on real `spacetime` pipelines).
+- **Compilation claim:**
+  - [01-rmeta-concrete-inner](../claims/01-rmeta-concrete-inner/README.md) (`5.64x` warm check on 4-crate chain)
+- **Hot-path and silicon-floor claims:**
+  - SIMD and branchless scans: [02-chunked-simd-no-panic](../claims/02-chunked-simd-no-panic/README.md) (`33.76x`, `0` panic bounds checks), [15-early-exit-chunked-scan](../claims/15-early-exit-chunked-scan/README.md) (`12.69x`), [25-swar-bytes-vs-utf8-chars-scan](../claims/25-swar-bytes-vs-utf8-chars-scan/README.md) (`46.44x`), [27-fp-ilp-8way-vs-serial-sum](../claims/27-fp-ilp-8way-vs-serial-sum/README.md) (`6.60x`), [29-bulk-le-copy-vs-byte-decode](../claims/29-bulk-le-copy-vs-byte-decode/README.md) (`17.35x`), [33-swar-crlf-vs-windows-position](../claims/33-swar-crlf-vs-windows-position/README.md) (`20.97x`), [35-hoisted-div-and-reciprocal-multiply](../claims/35-hoisted-div-and-reciprocal-multiply/README.md) (`15.22x`)
+  - Memory layout and allocations: [05-soa-vs-boxed-pointer-chase](../claims/05-soa-vs-boxed-pointer-chase/README.md) (`41.23x`), [06-zero-alloc-hot-loop](../claims/06-zero-alloc-hot-loop/README.md) (`2.18x`), [18-flat-vec-vs-jagged-vec-of-vec](../claims/18-flat-vec-vs-jagged-vec-of-vec/README.md) (`11.87x`), [20-compact-enum-and-zero-copy-view](../claims/20-compact-enum-and-zero-copy-view/README.md) (`8.54x`), [22-row-major-vs-strided-2d-walk](../claims/22-row-major-vs-strided-2d-walk/README.md) (`83.77x`), [23-presized-single-buf-vs-realloc-storm](../claims/23-presized-single-buf-vs-realloc-storm/README.md) (`16.93x`), [24-inline-stack-buf-vs-tiny-heap-vec](../claims/24-inline-stack-buf-vs-tiny-heap-vec/README.md) (`17.09x`), [26-fxhash-vs-siphash-internal-map](../claims/26-fxhash-vs-siphash-internal-map/README.md) (`7.15x`), [31-radix-sort-vs-comparison-sort](../claims/31-radix-sort-vs-comparison-sort/README.md) (`4.15x`), [32-narrow-u16-vs-f64-bandwidth](../claims/32-narrow-u16-vs-f64-bandwidth/README.md) (`3.67x`), [34-cow-str-vs-unconditional-clone](../claims/34-cow-str-vs-unconditional-clone/README.md) (`2.74x`)
+  - Concurrency, coherence, and syscalls: [03-apple-silicon-128b-padding](../claims/03-apple-silicon-128b-padding/README.md) (`28.70x`), [04-work-under-lock](../claims/04-work-under-lock/README.md) (`4.00x`), [13-clock-syscall-in-hot-loop](../claims/13-clock-syscall-in-hot-loop/README.md) (`46.81x`), [14-all-core-bandwidth-floor](../claims/14-all-core-bandwidth-floor/README.md) (`15.27x` vs 1 core), [17-buffered-io-vs-syscall-storm](../claims/17-buffered-io-vs-syscall-storm/README.md) (`126.86x`), [19-coarse-chunks-vs-arc-clone-churn](../claims/19-coarse-chunks-vs-arc-clone-churn/README.md) (`213.16x`), [21-sharded-reduction-vs-atomic-contention](../claims/21-sharded-reduction-vs-atomic-contention/README.md) (`120.24x`), [28-bitmask-batched-channel-and-repr-c](../claims/28-bitmask-batched-channel-and-repr-c/README.md) (`28.58x`), [30-seqlock-vs-rwlock-mutex](../claims/30-seqlock-vs-rwlock-mutex/README.md) (`480.12x`)
+
+### `safe`
+
+- **Impact:** Isolates `unsafe`, OS I/O, and native dependencies behind explicit crate and module grants. Eliminates mutex poisoning from panics, catches thread leaks (`detached_spawn` in 4 of 5 studied repos) and `.lock().unwrap()` inside `Drop`, and keeps core crates testable in microseconds without OS I/O.
+- **Claims:**
+  - [07-typed-result-vs-panic-poison](../claims/07-typed-result-vs-panic-poison/README.md) (`4,087x` error path, `100/100` surviving requests vs `0/100` poisoned)
+  - [08-sans-io-deterministic-sim](../claims/08-sans-io-deterministic-sim/README.md) (`2,353x` faster deterministic I/O fault simulation)
+  - [09-refinement-niche-and-bounds](../claims/09-refinement-niche-and-bounds/README.md) (`2.00x` smaller niche, `7.07x` scan, wrap caught)
+  - [11-bounded-queue-backpressure](../claims/11-bounded-queue-backpressure/README.md) (`175x` lower peak queue depth under bursts)
+  - [16-fail-closed-gate-soundness](../claims/16-fail-closed-gate-soundness/README.md) (`12/12` soundness hazards fail closed)
+
+### `live`
+
+- **Impact:** Prevents production memory spikes, tail-latency stalls, and async deadlocks. Across 5 real workspaces (`2.5M+` LOC), `live` caught `52` busy-poll loops, a remote RPC blob OOM (`bytestream_fetcher.rs::fetch`), mutex-held TLS/network connects, and synchronous lock guards held across `.await` with `0` false positives ([empirical-pack-study.md](empirical-pack-study.md)).
+- **Claims:**
+  - [04-work-under-lock](../claims/04-work-under-lock/README.md) (`4.00x` less multi-core contention)
+  - [11-bounded-queue-backpressure](../claims/11-bounded-queue-backpressure/README.md) (`175x` lower peak queue depth: `11,394 -> 65` msgs)
+  - [12-promise-cardinality-oom](../claims/12-promise-cardinality-oom/README.md) (`8,333x` fewer metric series: `50,000 -> 6`, `182x` faster recording)
+
+### `verify`
+
+- **Impact:** Locks pure `core` modules to deterministic inputs and requires machine-checked witnesses (`proptest`, `stateright`, `loom`, `shuttle`, `kani`, `no_panic`, `verus`, `flux`). Across 5 workspaces, `verify` caught direct clock bypasses (`D2Supervisor` in `realm`), Cranelift IR pass `HashMap` nondeterminism (`starlift`), and unstable `HashMap` checksum hashing (`bazel.rs`) ([empirical-pack-study.md](empirical-pack-study.md)).
+- **Claims:**
+  - [08-sans-io-deterministic-sim](../claims/08-sans-io-deterministic-sim/README.md) (`2,353x` faster deterministic replay with zero OS clocks or I/O)
+  - [10-model-check-and-shrink](../claims/10-model-check-and-shrink/README.md) (`9,818x` faster state-model bug finding with 3-step shrinking)
 
 ## Per-rule toggles
 
@@ -33,9 +73,9 @@ disable = ["index_in_hot_loop", "core::long_fn"]
 - Names accept either the short rule (`"div_in_nested_loop"`) or pack-qualified (`"hot::div_in_nested_loop"`, `"core::long_fn"`, `"mq::carnage_gate"`).
 - Crate-level `enable` overrides workspace-level `disable` for that crate.
 
-## Blood core policy
+## Core policy (pure by default)
 
-With `safe`, Carnage treats libraries as core by default.
+With `safe`, Carnage treats every library crate as pure `core` by default (zero `unsafe`, zero ambient OS I/O).
 Binary-only crates need `core = true` or `tcb = true` to appear in `--core-crates`.
 Module grants remove a library from that list. Carnage still checks the remaining modules.
 Grant only the capabilities a member needs in its `Cargo.toml`.
