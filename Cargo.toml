@@ -5,3 +5,6 @@ exclude = ["fixtures/bench-ws", "crates/carnage-driver"]
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[workspace.metadata.carnage]
+packs = ["fast", "safe", "live", "verify"]

@@ -951,6 +951,7 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
 
 fn run_cargo_metadata(workspace: &Path, extra_args: &[&str], has_tcb: bool) -> DependencyResult {
     let out = Command::new("cargo")
+        .env("RUSTC_WRAPPER", "")
         .args(["metadata", "--format-version", "1"])
         .args(extra_args)
         .current_dir(workspace)
@@ -2095,7 +2096,7 @@ allow_ffi = ["engine"]
             r#"
             fn emit() {
                 mpsc::channel();
-                Vec::with_capacity(n);
+                Vec::with_capacity(req.count);
                 metrics::counter!("hits", "user_id" => id);
                 while busy { std::thread::sleep(d); }
                 let g = m.lock();

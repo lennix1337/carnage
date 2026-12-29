@@ -1,6 +1,14 @@
 //! Pure sans-IO tiered ratchet rules (`hot = true`, `core = true`, `escape`, `test_sleep`,
 //! `unbounded_channel`) and `< 2 KB` agent dispatch card formatting.
 
+mod checks;
+use checks::{
+    block_exits, bounded_capacity, expr_initializes_hash_collection, expr_is_untrusted_capacity,
+    first_macro_expr, guard_initializer, is_hash_collection_type, is_order_independent_consumer,
+    is_small_int_type, is_wire_ident, is_wire_int_type, sorted_locals_in_block,
+    upper_bounded_ident,
+};
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -379,67 +387,6 @@ fn buffer_kind(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-fn bounded_capacity(expr: &Expr) -> bool {
-    use syn::BinOp;
-    match expr {
-        Expr::Paren(p) => bounded_capacity(&p.expr),
-        Expr::Lit(lit) => matches!(lit.lit, syn::Lit::Int(_)),
-        Expr::Path(p) => p.path.segments.last().is_some_and(|seg| {
-            let name = seg.ident.to_string();
-            name.bytes().any(|b| b.is_ascii_uppercase())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        }),
-        Expr::Binary(b) => {
-            matches!(
-                b.op,
-                BinOp::Add(_)
-                    | BinOp::Sub(_)
-                    | BinOp::Mul(_)
-                    | BinOp::Div(_)
-                    | BinOp::Shl(_)
-                    | BinOp::Shr(_)
-            ) && bounded_capacity(&b.left)
-                && bounded_capacity(&b.right)
-        }
-        Expr::MethodCall(m) => {
-            (m.method == "len" && m.args.is_empty())
-                || (m.args.len() == 1 && (m.method == "min" || m.method == "saturating_sub"))
-                || (m.args.len() == 2 && m.method == "clamp")
-        }
-        _ => false,
-    }
-}
-
-// Follow guard-producing operations only. A chained read of a value need not retain the guard.
-fn guard_initializer(expr: &Expr) -> bool {
-    match expr {
-        Expr::Paren(p) => guard_initializer(&p.expr),
-        Expr::Try(t) => guard_initializer(&t.expr),
-        Expr::Await(a) => guard_initializer(&a.base),
-        Expr::MethodCall(m) if m.method == "lock" || m.method == "read" || m.method == "write" => {
-            if let Expr::Call(call) = m.receiver.as_ref()
-                && let Expr::Path(func) = call.func.as_ref()
-                && func
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "stdin")
-            {
-                return false;
-            }
-            m.args.is_empty()
-        }
-        Expr::MethodCall(m)
-            if m.method == "unwrap" || m.method == "expect" || m.method == "unwrap_or_else" =>
-        {
-            guard_initializer(&m.receiver)
-        }
-        _ => false,
-    }
-}
-
 struct TieredVisitor<'a> {
     options: TieredOptions,
     in_test_scope: bool,
@@ -451,7 +398,14 @@ struct TieredVisitor<'a> {
     loop_depth: usize,
     cold: bool,
     returning: bool,
-    guards: Vec<Option<syn::Ident>>,
+    guards: Vec<Option<(syn::Ident, bool)>>,
+    tainted_caps: Vec<String>,
+    bounded_vars: Vec<String>,
+    small_int_vars: Vec<String>,
+    hash_vars: Vec<String>,
+    file_hash_fields: BTreeSet<String>,
+    sorted_locals: Vec<String>,
+    order_independent: bool,
     findings: Vec<HotFinding>,
     seen: BTreeSet<(String, String)>,
 }
@@ -528,7 +482,7 @@ impl<'a> TieredVisitor<'a> {
                         .guards
                         .iter_mut()
                         .rev()
-                        .find(|guard| guard.as_ref() == Some(id))
+                        .find(|guard| guard.as_ref().is_some_and(|(g, _)| g == id))
                 {
                     *guard = None;
                 }
@@ -541,7 +495,12 @@ impl<'a> TieredVisitor<'a> {
                         Some("Vec" | "String" | "HashMap" | "HashSet")
                     )
                     && let Some(arg) = call.args.first()
-                    && !bounded_capacity(arg)
+                    && expr_is_untrusted_capacity(
+                        arg,
+                        &self.tainted_caps,
+                        &self.bounded_vars,
+                        &self.small_int_vars,
+                    )
                 {
                     self.report("live", "untrusted_capacity");
                 }
@@ -579,15 +538,32 @@ impl<'a> TieredVisitor<'a> {
         self.in_test_scope |= is_test_attr(attrs);
         self.check_allow_attrs(attrs);
         let outer_guards = std::mem::take(&mut self.guards);
+        let outer_tainted = std::mem::take(&mut self.tainted_caps);
+        let outer_bounded = std::mem::take(&mut self.bounded_vars);
+        let outer_small = std::mem::take(&mut self.small_int_vars);
+        let outer_hash = std::mem::take(&mut self.hash_vars);
+        let outer_sorted = std::mem::take(&mut self.sorted_locals);
+        let outer_oi = std::mem::take(&mut self.order_independent);
         let cold = std::mem::take(&mut self.cold);
         let returning = std::mem::take(&mut self.returning);
         let depth = std::mem::take(&mut self.loop_depth);
         let outer = std::mem::take(&mut self.buffers);
         syn::visit::visit_signature(self, sig);
-        if self.hot() {
-            for arg in &sig.inputs {
-                if let syn::FnArg::Typed(arg) = arg {
+        for arg in &sig.inputs {
+            if let syn::FnArg::Typed(arg) = arg {
+                if self.hot() {
                     self.binding(&arg.pat, Some(&arg.ty), None);
+                }
+                if let syn::Pat::Ident(name) = arg.pat.as_ref() {
+                    let id = name.ident.to_string();
+                    if is_small_int_type(&arg.ty) {
+                        self.small_int_vars.push(id.clone());
+                    } else if is_wire_int_type(&arg.ty) || is_wire_ident(&id) {
+                        self.tainted_caps.push(id.clone());
+                    }
+                    if is_hash_collection_type(&arg.ty) {
+                        self.hash_vars.push(id);
+                    }
                 }
             }
         }
@@ -595,6 +571,12 @@ impl<'a> TieredVisitor<'a> {
         self.buffers = outer;
         self.loop_depth = depth;
         self.guards = outer_guards;
+        self.tainted_caps = outer_tainted;
+        self.bounded_vars = outer_bounded;
+        self.small_int_vars = outer_small;
+        self.hash_vars = outer_hash;
+        self.sorted_locals = outer_sorted;
+        self.order_independent = outer_oi;
         self.cold = cold;
         self.returning = returning;
         self.current_fn = prev_fn;
@@ -773,13 +755,83 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     fn visit_block(&mut self, node: &'ast Block) {
         let guard_mark = self.guards.len();
         let mark = self.buffers.len();
+        let tainted_mark = self.tainted_caps.len();
+        let bounded_mark = self.bounded_vars.len();
+        let small_mark = self.small_int_vars.len();
+        let hash_mark = self.hash_vars.len();
+        let sorted_mark = self.sorted_locals.len();
+        if self.verify() {
+            self.sorted_locals.extend(sorted_locals_in_block(node));
+        }
         syn::visit::visit_block(self, node);
         self.buffers.truncate(mark);
         self.guards.truncate(guard_mark);
+        self.tainted_caps.truncate(tainted_mark);
+        self.bounded_vars.truncate(bounded_mark);
+        self.small_int_vars.truncate(small_mark);
+        self.hash_vars.truncate(hash_mark);
+        self.sorted_locals.truncate(sorted_mark);
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.visit_expr(&node.cond);
+        let bounded_mark = self.bounded_vars.len();
+        if let Some(var) = upper_bounded_ident(&node.cond, false) {
+            self.bounded_vars.push(var);
+        }
+        self.visit_block(&node.then_branch);
+        self.bounded_vars.truncate(bounded_mark);
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.visit_expr(else_branch);
+        }
+        if block_exits(&node.then_branch)
+            && let Some(var) = upper_bounded_ident(&node.cond, true)
+        {
+            self.bounded_vars.push(var);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let outer = std::mem::replace(&mut self.order_independent, false);
+        syn::visit::visit_expr_closure(self, node);
+        self.order_independent = outer;
+    }
+
+    fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
+        syn::visit::visit_expr_await(self, node);
+        if !self.cold
+            && self
+                .guards
+                .iter()
+                .any(|g| g.as_ref().is_some_and(|(_, is_async)| !is_async))
+        {
+            if self.live() {
+                self.report("live", "await_under_lock");
+            }
+            if self.hot() {
+                self.push(
+                    node.span().start().line,
+                    &self.fn_label(),
+                    "work_under_lock",
+                    5,
+                    "Drop synchronous Mutex/RwLock guards before `.await` to prevent executor starvation and deadlocks",
+                );
+            }
+        }
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
         self.work(node.span().start().line);
+        if self.verify()
+            && !self.order_independent
+            && expr_initializes_hash_collection(
+                &node.expr,
+                &self.hash_vars,
+                &self.file_hash_fields,
+            )
+        {
+            self.report("verify", "nondet_hash_iter");
+        }
         self.loop_depth += 1;
         syn::visit::visit_expr_for_loop(self, node);
         self.loop_depth -= 1;
@@ -838,12 +890,34 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 || node.method == "connect"
                 || node.method == "read_exact"
                 || node.method == "write_all"
-                || node.method == "to_string"
                 || node.method == "read_to_end"
                 || node.method == "read_to_string"
                 || (!node.args.is_empty() && (node.method == "write" || node.method == "read")))
         {
             self.work(node.span().start().line);
+        }
+        if self.verify()
+            && !self.order_independent
+            && matches!(
+                node.method.to_string().as_str(),
+                "iter" | "iter_mut" | "keys" | "values" | "values_mut" | "into_iter" | "drain"
+            )
+            && expr_initializes_hash_collection(
+                &node.receiver,
+                &self.hash_vars,
+                &self.file_hash_fields,
+            )
+        {
+            self.report("verify", "nondet_hash_iter");
+        }
+        if is_order_independent_consumer(node) {
+            let outer = std::mem::replace(&mut self.order_independent, true);
+            self.visit_expr(&node.receiver);
+            self.order_independent = outer;
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            return;
         }
         if node.method == "map_err" || node.method == "with_context" || node.method == "ok_or_else"
         {
@@ -961,18 +1035,59 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
             return;
         }
         self.check_allow_attrs(&local.attrs);
+        let (pat, ann_ty) = match &local.pat {
+            syn::Pat::Type(pat) => (pat.pat.as_ref(), Some(pat.ty.as_ref())),
+            pat => (pat, None),
+        };
+        let local_name = match pat {
+            syn::Pat::Ident(name) => Some(name.ident.to_string()),
+            _ => None,
+        };
+        let is_sorted_local = local_name
+            .as_deref()
+            .is_some_and(|n| self.sorted_locals.iter().any(|s| s == n));
+        let outer_oi = self.order_independent;
+        if is_sorted_local {
+            self.order_independent = true;
+        }
         syn::visit::visit_local(self, local);
+        self.order_independent = outer_oi;
+        if let Some(id) = local_name {
+            if ann_ty.is_some_and(is_small_int_type) {
+                self.small_int_vars.push(id.clone());
+            } else if ann_ty.is_some_and(is_wire_int_type) {
+                self.tainted_caps.push(id.clone());
+            }
+            if ann_ty.is_some_and(is_hash_collection_type)
+                || local.init.as_ref().is_some_and(|init| {
+                    expr_initializes_hash_collection(
+                        &init.expr,
+                        &self.hash_vars,
+                        &self.file_hash_fields,
+                    )
+                })
+            {
+                self.hash_vars.push(id.clone());
+            }
+            if let Some(init) = &local.init {
+                if bounded_capacity(&init.expr, &self.bounded_vars, &self.small_int_vars) {
+                    self.bounded_vars.push(id.clone());
+                } else if expr_is_untrusted_capacity(
+                    &init.expr,
+                    &self.tainted_caps,
+                    &self.bounded_vars,
+                    &self.small_int_vars,
+                ) {
+                    self.tainted_caps.push(id.clone());
+                }
+            }
+        }
         if (self.live() || self.hot())
             && let Some(init) = &local.init
-            && guard_initializer(&init.expr)
+            && let Some(is_async) = guard_initializer(&init.expr)
+            && let syn::Pat::Ident(name) = pat
         {
-            let pat = match &local.pat {
-                syn::Pat::Type(pat) => pat.pat.as_ref(),
-                pat => pat,
-            };
-            if let syn::Pat::Ident(name) = pat {
-                self.guards.push(Some(name.ident.clone()));
-            }
+            self.guards.push(Some((name.ident.clone(), is_async)));
         }
         if self.hot() {
             self.binding(
@@ -1034,6 +1149,17 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.live()
+            && mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| matches!(s.ident.to_string().as_str(), "assert" | "ensure"))
+            && let Some(expr) = first_macro_expr(&mac.tokens)
+            && let Some(var) = upper_bounded_ident(&expr, false)
+        {
+            self.bounded_vars.push(var);
+        }
         if (self.hot() || self.live())
             && mac
                 .path
@@ -1122,6 +1248,20 @@ pub fn audit_tiered_file(
     if !options.safe && (options.test || !(options.hot || options.live || options.verify)) {
         return Default::default();
     }
+    let mut file_hash_fields = BTreeSet::new();
+    if options.verify {
+        for item in &parsed.items {
+            if let syn::Item::Struct(s) = item {
+                for f in &s.fields {
+                    if let Some(id) = &f.ident
+                        && is_hash_collection_type(&f.ty)
+                    {
+                        file_hash_fields.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
     let mut visitor = TieredVisitor {
         crate_name,
         rel_file,
@@ -1132,6 +1272,13 @@ pub fn audit_tiered_file(
         cold: false,
         returning: false,
         guards: Vec::new(),
+        tainted_caps: Vec::new(),
+        bounded_vars: Vec::new(),
+        small_int_vars: Vec::new(),
+        hash_vars: Vec::new(),
+        file_hash_fields,
+        sorted_locals: Vec::new(),
+        order_independent: false,
         buffers: Vec::new(),
         findings: Vec::new(),
         seen: BTreeSet::new(),

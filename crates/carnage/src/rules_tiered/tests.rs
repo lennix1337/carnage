@@ -308,7 +308,7 @@ fn pack_keys(source: &str, options: TieredOptions) -> BTreeSet<String> {
 }
 
 #[test]
-fn live_capacity_checks_the_outer_expression() {
+fn live_capacity_tracks_untrusted_sources_and_bounds() {
     let live = TieredOptions {
         live: true,
         ..Default::default()
@@ -320,17 +320,15 @@ fn live_capacity_checks_the_outer_expression() {
         "HashSet",
     ] {
         for arg in [
-            "n",
-            "input()",
-            "len.min(1024) + n",
-            "len",
             "declared_size as usize",
-            "64 * n",
-            "items.len() * n",
-            "n + (items.len() * 2)",
-            "items.len() + (data.len() * n)",
-            "adjust(kwargs.len() + 3)",
-            "n.maximum(8)",
+            "req.count",
+            "header.len",
+            "len.min(1024) + req.extra",
+            "items.len() * (declared_size as usize)",
+            "usize::try_from(size)?",
+            "raw.parse::<usize>()?",
+            "u64::from_be_bytes(buf) as usize",
+            "digest.size_bytes()",
         ] {
             let src = format!("fn f() {{ {ty}::with_capacity({arg}); }}");
             assert_eq!(
@@ -340,25 +338,144 @@ fn live_capacity_checks_the_outer_expression() {
             );
         }
     }
+    // 1-hop tainted local + wire int parameter
+    for src in [
+        "fn f(expected_size: i64) { let cap = expected_size as usize; Vec::with_capacity(cap); }",
+        "fn f(s: &str) { let n: usize = s.parse().unwrap(); Vec::with_capacity(n); }",
+        "fn f(req: &Req) { let n = req.items; HashMap::with_capacity(n); }",
+    ] {
+        assert_eq!(
+            pack_keys(src, live),
+            BTreeSet::from(["live lib.rs::f::untrusted_capacity".into()]),
+            "{src}"
+        );
+    }
+    // Benign internal sizes and explicit bounds/guards must NOT false-positive.
     assert!(
         pack_keys(
             r#"
-            fn ok() {
+            fn internal(workers: usize, small: u8, small16: u16) {
+                Vec::with_capacity(workers);
+                Vec::with_capacity(small as usize);
+                Vec::with_capacity(small16 as usize);
                 Vec::with_capacity(64 * 1024);
                 Vec::with_capacity((limits::MAX_BYTES + 1 - 1) / 2 << 3 >> 1);
                 Vec::with_capacity(items.len() * (data.len() + 1));
                 Vec::with_capacity(data.len() + 72);
                 Vec::with_capacity(self.ranges.len() + 1);
+                Vec::with_capacity(buf.capacity());
+                Vec::with_capacity(std::mem::size_of::<u64>());
                 Vec::with_capacity(n.saturating_sub(1));
                 Vec::with_capacity(64); String::with_capacity((0xff_usize));
+                Vec::with_capacity((req.count % 10) + 1);
+                Vec::with_capacity((req.count & 0xff) as usize);
                 Vec::with_capacity(items.len()); HashSet::with_capacity(len.min(1024));
-                HashMap::with_capacity((n.clamp(1, MAX))); OtherVec::with_capacity(n);
-                let s = "Vec::with_capacity(n)";
+                HashMap::with_capacity((n.clamp(1, MAX))); OtherVec::with_capacity(req.count);
+                let s = "Vec::with_capacity(req.count)";
+            }
+            fn guarded_return(expected_size: u64) -> Result<(), ()> {
+                if expected_size > MAX_BLOB { return Err(()); }
+                let _v: Vec<u8> = Vec::with_capacity(expected_size as usize);
+                Ok(())
+            }
+            fn guarded_assert(expected_size: u64) {
+                assert!(expected_size <= MAX_BLOB, "too large");
+                let _v: Vec<u8> = Vec::with_capacity(expected_size as usize);
+            }
+            fn guarded_if(expected_size: u64) {
+                if expected_size <= MAX_BLOB {
+                    let _v: Vec<u8> = Vec::with_capacity(expected_size as usize);
+                }
             }
         "#,
             live
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn verify_nondet_hash_iter_ignores_lookups_and_sorted_reads() {
+    let verify = TieredOptions {
+        verify: true,
+        ..Default::default()
+    };
+    let src = r#"
+        struct State {
+            sessions: std::collections::HashMap<u64, u64>,
+            ordered: std::collections::BTreeMap<u64, u64>,
+        }
+        impl State {
+            fn lookup_only(&mut self, k: u64) -> Option<u64> {
+                let mut local = HashMap::new();
+                local.insert(k, 1);
+                self.sessions.get(&k).copied().or_else(|| local.get(&k).copied())
+            }
+            fn commutative(&self) -> usize {
+                let _ = self.sessions.values().all(|v| *v > 0);
+                self.sessions.keys().count()
+            }
+            fn sorted(&self) -> Vec<u64> {
+                let mut ks: Vec<u64> = self.sessions.keys().copied().collect();
+                ks.sort();
+                ks
+            }
+            fn btree_iter(&self) -> Vec<u64> {
+                self.ordered.keys().copied().collect()
+            }
+            fn bad_for(&self) {
+                for (k, _v) in &self.sessions { let _ = k; }
+            }
+            fn bad_keys(map: &HashMap<String, usize>) -> Vec<String> {
+                map.keys().cloned().collect()
+            }
+            fn bad_local_set() {
+                let s = HashSet::new();
+                for x in s { let _ = x; }
+            }
+            fn bad_nested_closure(&self) -> usize {
+                self.sessions.values().filter(|_| {
+                    for _k in self.sessions.keys() {}
+                    true
+                }).count()
+            }
+        }
+    "#;
+    assert_eq!(
+        pack_keys(src, verify),
+        ["bad_for", "bad_keys", "bad_local_set", "bad_nested_closure"]
+            .map(|n| format!("verify lib.rs::{n}::nondet_hash_iter"))
+            .into()
+    );
+}
+
+#[test]
+fn live_await_under_sync_lock_vs_async_lock_and_cheap_to_string() {
+    let live = TieredOptions {
+        live: true,
+        ..Default::default()
+    };
+    let src = r#"
+        async fn sync_across_await() {
+            let g = std_mutex.lock().unwrap();
+            io_op().await;
+            let _ = &*g;
+        }
+        async fn async_lock_ok() {
+            let g = tokio_mutex.lock().await;
+            io_op().await;
+            let _ = &*g;
+        }
+        async fn dropped_before_await() {
+            let g = std_mutex.lock().unwrap();
+            let copy = g.name.to_string();
+            drop(g);
+            io_op(copy).await;
+        }
+    "#;
+    assert_eq!(
+        pack_keys(src, live),
+        BTreeSet::from(["live lib.rs::sync_across_await::await_under_lock".into()])
     );
 }
 
@@ -482,7 +599,7 @@ fn packs_ignore_test_files_and_nested_tests() {
         verify: true,
         ..Default::default()
     };
-    let src = "fn f() { loop { thread::sleep(d); } HashMap::with_capacity(n); rand::random(); }";
+    let src = "fn f() { loop { thread::sleep(d); } HashMap::with_capacity(req.count); rand::random(); }";
     assert!(pack_keys(src, TieredOptions { test: true, ..opts }).is_empty());
     for prefix in ["#![cfg(test)]", "#[test]", "#[tokio::test]"] {
         assert!(pack_keys(&format!("{prefix} {src}"), opts).is_empty());
@@ -723,7 +840,11 @@ fn cold_allocations_preserve_receiver_and_sibling_checks() {
 #[test]
 fn live_work_requires_a_guard_and_expensive_work() {
     let src = r#"
-        fn input() { let s = std::io::stdin().lock(); for l in s.lines() { format!("line"); } }
+        fn input() {
+            let s = std::io::stdin().lock(); for l in s.lines() { format!("line"); }
+            let mut o = std::io::stdout().lock(); let _ = o.write_all(b"hi");
+            let mut e = std::io::stderr().lock(); let _ = e.write_all(b"err");
+        }
         fn cheap() { let mut g = m.lock()?; g.insert(x.clone()); return Err(format!("bad")); }
         fn read() { let g = m.read()?; for x in xs {} }
         fn write() { let g = m.write()?; while ready {} }

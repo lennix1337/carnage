@@ -45,6 +45,25 @@ Every change in Iteration 2 came directly from inspecting real flagged lines in 
 
 ### Cut or Keep Strictly Opt-In (Low ROI / High Churn)
 - **Retired `promises` as a standalone pack:** Arbitrary `Cargo.toml` promise strings prevented `0` real bugs across all workspaces; low-cardinality metric checks moved into `live`.
-- **Deleted `verify::nondet_hashmap`:** 80–85% false positives on O(1) lookup-only maps that never iterate.
 - **Deleted `safe::dup_dep`:** Lockfile duplicates across transitive crates (`hashbrown`, `syn`) created unactionable noise on every workspace.
-- **Remaining caveat on `live::untrusted_capacity`:** Caught a real remote blob-size OOM in `bazel.fskit.app` (`bytestream_fetcher.rs:229`), yet still fires on internal computed counts (`Vec::with_capacity(workers)` or parsed GPU descriptor counts). Best audited on untrusted wire/RPC/CLI parser boundaries rather than internal core helpers.
+
+---
+
+## Iteration 3: Turning Mixed-Signal Rules Into High-Precision Checks
+
+Three rules had real hits alongside noisy false positives in Iteration 2. Iteration 3 upgraded each rule using intra-procedural AST tracking and re-measured all 5 workspaces:
+
+1. **`live::untrusted_capacity` (taint + bound tracking):** Tracks wire/RPC/CLI sources (`as usize`, `u32`/`u64`/`i64` params, `req`/`header`/`digest`/`args`, `.parse()`, `from_*_bytes`) and clears explicit bounds (`if n > MAX { return }`, `assert!(n <= MAX)`, `.min()`, `.clamp()`, `% CONST`, `& CONST`, `u8`/`u16`).
+   - `realm`: **`0`** false positives.
+   - `bazel.rs`: **`0`** false positives.
+   - `bazel.fskit.app`: **`1`** exact hit (`src/ros/bytestream_fetcher.rs::fetch`, the real remote RPC blob OOM).
+   - `starlift` (2.33M LOC): **`79`** targeted guest/shader/DXBC/PNG/texture header allocations.
+   - `carnage`: **`0`** false positives (after recognizing `% 10` as bounded).
+2. **`verify::nondet_hash_iter` (replaces deleted `nondet_hashmap`):** Ignores O(1) lookups (`.get`, `.insert`, `.contains_key`), commutative reductions (`.count`, `.any`, `.all`, `.sum`), `BTree*` collects, and immediately sorted `Vec` collects. Flags only order-observing `HashMap`/`HashSet` iteration in `core` crates.
+   - `bazel.rs`: `51 -> 14` (`-72.5%`), catching `cquery.rs::checksum_of` hashing a `HashMap` iteration.
+   - `starlift`: `469 -> 140` (`-70.1%`), catching Cranelift IR pass nondeterminism (`arm64_ldapr`, `arm64_rcpc2`).
+   - `bazel.fskit.app`: `7` hits (`persist_build_views`, `tcb/core.rs`).
+   - `realm`: `10` hits (seat/session maps).
+3. **`live::await_under_lock` + `work_under_lock` cleanup:** Removed `.to_string()` and `stdout`/`stderr` stdio locks from `work_under_lock`, and added synchronous-guard `.await` detection (`await_under_lock`).
+   - Immediately caught `bazel.fskit.app` `src/ros/bytestream_fetcher.rs::get_or_connect::await_under_lock` with `0` false positives across all 5 workspaces.
+4. **Dogfooding all 4 packs on `carnage` itself:** Enabled `packs = ["fast", "safe", "live", "verify"]` in the root `Cargo.toml` with module-scoped `allow_io`/`allow_ffi`/`allow_native`, locking all 21 pure `core` modules (`10` in `carnage`, `11` in `blood-examples`) at `0` `sans_io_strict`, `0` `tcb`, and `0` `verify` violations, and fixing `daemon.rs::start_hot_runner_build` (`sync_channel(1)` + tracked `JoinHandle`).

@@ -723,6 +723,7 @@ struct ResidentWorker {
     hot_runner: Option<HotRunner>,
     hot_runner_error: Option<String>,
     hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
+    hot_runner_thread: Option<std::thread::JoinHandle<()>>,
     driver: Option<DriverClient>,
     driver_issue: Option<String>,
     edits_handled: u64,
@@ -764,6 +765,7 @@ impl ResidentWorker {
             hot_runner: None,
             hot_runner_error: None,
             hot_runner_rx: None,
+            hot_runner_thread: None,
             driver,
             driver_issue,
             edits_handled: 0,
@@ -801,12 +803,12 @@ impl ResidentWorker {
     /// Spawn a background thread to compile & load `HotRunner` without blocking daemon startup.
     fn start_hot_runner_build(&mut self) {
         let state_clone = self.state.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.hot_runner_rx = Some(rx);
-        std::thread::spawn(move || {
+        self.hot_runner_thread = Some(std::thread::spawn(move || {
             let res = HotRunner::build_and_load(&state_clone);
             let _ = tx.send(res);
-        });
+        }));
     }
 
     /// Non-blocking poll for background `HotRunner` build completion.
@@ -822,16 +824,25 @@ impl ResidentWorker {
                     self.hot_runner = Some(hr);
                     self.hot_runner_error = None;
                     self.hot_runner_rx = None;
+                    if let Some(handle) = self.hot_runner_thread.take() {
+                        let _ = handle.join();
+                    }
                 }
                 Ok(Err(e)) => {
                     eprintln!("carnage daemon: hot_runner disabled: {e}");
                     self.hot_runner = None;
                     self.hot_runner_error = Some(e);
                     self.hot_runner_rx = None;
+                    if let Some(handle) = self.hot_runner_thread.take() {
+                        let _ = handle.join();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.hot_runner_rx = None;
+                    if let Some(handle) = self.hot_runner_thread.take() {
+                        let _ = handle.join();
+                    }
                 }
             }
         }
@@ -857,6 +868,9 @@ impl ResidentWorker {
                     self.hot_runner_error = Some(e);
                 }
                 Err(_) => {}
+            }
+            if let Some(handle) = self.hot_runner_thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -2665,6 +2679,7 @@ impl TestDaemonHarness {
             hot_runner: None,
             hot_runner_error: None,
             hot_runner_rx: None,
+            hot_runner_thread: None,
             driver: None,
             driver_issue: None,
             edits_handled: 0,
