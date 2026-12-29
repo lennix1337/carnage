@@ -70,5 +70,5 @@ Measured on Apple M5 Ultra (`fixtures/bench-ws`, 1-line edit to `bench-core::com
 | Cranelift AArch64 codegen | 0.41 ms | 0.9% | `cranelift-jit` per-function cache (0.30 ms on cache hit) |
 | Atomic slot patch | 1.3 us | <0.1% | `AtomicUsize::store` into warm `dlopen` runner (0 linker/codesign calls) |
 | Call-graph-scoped tests | 33 us | <0.1% | 8 impacted tests across 6 crates, 3 unrelated tests skipped |
-| CLI spawn + Unix socket IPC | ~4.0 ms | 8.3% | Newline-delimited JSON over `/tmp/brs-<hash>.sock` |
+| CLI spawn + Unix socket IPC | ~4.0 ms | 8.3% | Newline-delimited JSON over `/tmp/carnage-<hash>.sock` |
 | **Total (`carnage test`)** | **48.02 ms** | **100%** | **27.5x** faster than `cargo test`, **4.21x** faster p50 (**36x** p95) than Blood 0.0.24 |

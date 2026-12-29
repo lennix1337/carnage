@@ -59,7 +59,7 @@ fn find_repo_root() -> Result<PathBuf, String> {
     Err("could not locate fixtures/bench-ws/Cargo.toml from current directory".to_string())
 }
 
-fn find_brs(repo_root: &Path) -> PathBuf {
+fn find_carnage(repo_root: &Path) -> PathBuf {
     let release = repo_root.join("target/release/carnage");
     if release.exists() {
         return release;
@@ -124,7 +124,7 @@ fn run() -> Result<(), String> {
     let repo_root = find_repo_root()?;
     let ws = repo_root.join("fixtures/bench-ws");
     let target = ws.join("crates/bench-core/src/lib.rs");
-    let carnage = find_brs(&repo_root);
+    let carnage = find_carnage(&repo_root);
 
     let guard = RestoreGuard::new(target.clone())?;
     let orig = String::from_utf8(guard.original.clone())
@@ -186,7 +186,7 @@ fn run() -> Result<(), String> {
     let mut brs_crates_checked = 0usize;
     for i in 0..iterations {
         let replacement = format!(
-            "    fn score_record(&self, rec: &Record) -> i64; fn sig_probe_brs_{i}(&self) -> u64 {{ 0 }}"
+            "    fn score_record(&self, rec: &Record) -> i64; fn sig_probe_carnage_{i}(&self) -> u64 {{ 0 }}"
         );
         let mutated = must_replace(&orig, trait_needle, &replacement)?;
         fs::write(&target, &mutated).map_err(|e| format!("write failed: {e}"))?;

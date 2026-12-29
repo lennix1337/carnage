@@ -81,6 +81,9 @@ impl CraneliftCache {
     pub fn new() -> Result<Self, String> {
         let mut flag_builder = settings::builder();
         flag_builder
+            .set("opt_level", "speed")
+            .map_err(|e| format!("cranelift flag: {e}"))?;
+        flag_builder
             .set("use_colocated_libcalls", "false")
             .map_err(|e| format!("cranelift flag: {e}"))?;
         flag_builder
@@ -205,7 +208,7 @@ impl CraneliftCache {
         }
 
         self.symbol_seq += 1;
-        let sym_name = format!("brs_clif_{}_{}", sanitize_sym(qual_name), self.symbol_seq);
+        let sym_name = format!("carnage_clif_{}_{}", sanitize_sym(qual_name), self.symbol_seq);
         let id = self
             .module
             .declare_function(&sym_name, Linkage::Local, &ctx.func.signature)

@@ -125,7 +125,7 @@ pub enum DaemonResponse {
 
 pub fn socket_path(workspace_dir: &Path) -> PathBuf {
     let short = crate::workspace::workspace_hash(workspace_dir);
-    std::env::temp_dir().join(format!("brs-{short}.sock"))
+    std::env::temp_dir().join(format!("carnage-{short}.sock"))
 }
 
 pub fn send_request(workspace_dir: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {

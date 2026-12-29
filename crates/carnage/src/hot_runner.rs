@@ -574,14 +574,18 @@ impl HotRunner {
             harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
         }
 
-        // Write __brs_harness cdylib crate
-        let harness_dir = crates_dir.join("__brs_harness");
+        // Remove stale legacy `__brs_*` shadow crates if present from older runs.
+        let _ = fs::remove_dir_all(crates_dir.join("__brs_harness"));
+        let _ = fs::remove_dir_all(crates_dir.join("__brs_patch"));
+
+        // Write __carnage_harness cdylib crate
+        let harness_dir = crates_dir.join("__carnage_harness");
         let harness_src = harness_dir.join("src");
         fs::create_dir_all(&harness_src).map_err(|e| format!("create harness src: {e}"))?;
-        member_paths.push("    \"crates/__brs_harness\",".to_string());
+        member_paths.push("    \"crates/__carnage_harness\",".to_string());
 
         let harness_toml = format!(
-            "[package]\nname = \"__brs_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
+            "[package]\nname = \"__carnage_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
             harness_deps.join("\n")
         );
         fs::write(harness_dir.join("Cargo.toml"), harness_toml)
@@ -591,7 +595,7 @@ impl HotRunner {
             r#"use std::sync::atomic::Ordering;
 
 #[no_mangle]
-pub extern "C" fn brs_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
+pub extern "C" fn carnage_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     match name {{
 {patch_cases}
@@ -600,7 +604,7 @@ pub extern "C" fn brs_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: u
 }}
 
 #[no_mangle]
-pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
+pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     let res = std::panic::catch_unwind(|| {{
         match name {{
@@ -623,7 +627,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
 
         let extra_ws_sections = extract_root_workspace_sections(&state.root);
         let ws_toml = format!(
-            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n\n{}",
+            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n{}",
             member_paths.join("\n"),
             extra_ws_sections
         );
@@ -650,7 +654,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             if backend == CraneliftBackend::NightlyToolchain {
                 build_cmd.arg("+nightly");
             }
-            build_cmd.args(["build", "-p", "__brs_harness"]);
+            build_cmd.args(["build", "-p", "__carnage_harness"]);
             for flag in crate::check::cargo_lock_offline_flags(&state.root) {
                 if flag != "--locked" {
                     build_cmd.arg(flag);
@@ -713,7 +717,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         let dylib_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__brs_harness.{ext}"));
+            .join(format!("lib__carnage_harness.{ext}"));
         if !dylib_path.exists() {
             return Err(format!("missing hot_runner dylib: {}", dylib_path.display()));
         }
@@ -733,13 +737,13 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             return Err(format!("dlopen failed: {err}"));
         }
 
-        let sym_patch = CString::new("brs_patch_slot").unwrap();
-        let sym_test = CString::new("brs_run_test").unwrap();
+        let sym_patch = CString::new("carnage_patch_slot").unwrap();
+        let sym_test = CString::new("carnage_run_test").unwrap();
         let patch_raw = unsafe { libc::dlsym(handle, sym_patch.as_ptr()) };
         let test_raw = unsafe { libc::dlsym(handle, sym_test.as_ptr()) };
         if patch_raw.is_null() || test_raw.is_null() {
             unsafe { libc::dlclose(handle) };
-            return Err("dlsym failed for brs_patch_slot or brs_run_test".into());
+            return Err("dlsym failed for carnage_patch_slot or carnage_run_test".into());
         }
 
         let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
@@ -783,13 +787,13 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
 
         self.patch_seq += 1;
         let seq = self.patch_seq;
-        let sym_name = format!("__brs_patch_addr_{seq}");
+        let sym_name = format!("__carnage_patch_addr_{seq}");
 
         // Match the exact ABI expected by `transform_crate_lib`:
         // - Scalar functions use `extern "C" fn` slots -> emit an `extern "C"` forwarding shim.
         // - Non-scalar functions use native `extern "Rust" fn` slots -> export fn pointer directly.
         let getter_block = if let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&item_fn) {
-            let shim_name = format!("__brs_patch_c_shim_{seq}");
+            let shim_name = format!("__carnage_patch_c_shim_{seq}");
             let params_decl: Vec<String> = param_names
                 .iter()
                 .zip(param_types.iter())
@@ -824,30 +828,33 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             }
         }
 
-        // Write a minimal cdylib wrapper crate `__brs_patch` depending only on `crate_name`.
-        let patch_crate_dir = shadow_root.join("crates").join("__brs_patch");
+        // Write a minimal cdylib wrapper crate `__carnage_patch` depending only on `crate_name`.
+        let patch_crate_dir = shadow_root.join("crates").join("__carnage_patch");
         let patch_src_dir = patch_crate_dir.join("src");
-        fs::create_dir_all(&patch_src_dir).map_err(|e| format!("create __brs_patch: {e}"))?;
+        fs::create_dir_all(&patch_src_dir).map_err(|e| format!("create __carnage_patch: {e}"))?;
         let patch_toml = format!(
-            "[package]\nname = \"__brs_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
+            "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
         );
         fs::write(patch_crate_dir.join("Cargo.toml"), patch_toml)
-            .map_err(|e| format!("write __brs_patch Cargo.toml: {e}"))?;
+            .map_err(|e| format!("write __carnage_patch Cargo.toml: {e}"))?;
         fs::write(
             patch_src_dir.join("lib.rs"),
             format!("pub use {}::{sym_name};\n", cinfo.lib_name),
         )
-        .map_err(|e| format!("write __brs_patch lib.rs: {e}"))?;
+        .map_err(|e| format!("write __carnage_patch lib.rs: {e}"))?;
 
-        // Ensure `__brs_patch` is listed in shadow workspace members.
+        // Ensure `__carnage_patch` is listed in shadow workspace members with `opt-level = 0`.
         let ws_toml_path = shadow_root.join("Cargo.toml");
         let ws_toml = fs::read_to_string(&ws_toml_path)
             .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
-        if !ws_toml.contains("\"crates/__brs_patch\"") {
-            let updated = ws_toml.replace(
-                "\"crates/__brs_harness\",",
-                "\"crates/__brs_harness\",\n    \"crates/__brs_patch\",",
+        if !ws_toml.contains("\"crates/__carnage_patch\"") {
+            let mut updated = ws_toml.replace(
+                "\"crates/__carnage_harness\",",
+                "\"crates/__carnage_harness\",\n    \"crates/__carnage_patch\",",
             );
+            if !updated.contains("[profile.dev.package.__carnage_patch]") {
+                updated.push_str("\n[profile.dev.package.__carnage_patch]\nopt-level = 0\n");
+            }
             fs::write(&ws_toml_path, updated)
                 .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
         }
@@ -858,7 +865,7 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             if self.cranelift_backend == CraneliftBackend::NightlyToolchain {
                 cmd.arg("+nightly");
             }
-            cmd.args(["build", "-p", "__brs_patch"]);
+            cmd.args(["build", "-p", "__carnage_patch"]);
             for flag in crate::check::cargo_lock_offline_flags(&state.root) {
                 if flag != "--locked" {
                     cmd.arg(flag);
@@ -886,14 +893,14 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         };
 
         let mut out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)
-            .map_err(|e| format!("build __brs_patch: {e}"))?;
+            .map_err(|e| format!("build __carnage_patch: {e}"))?;
         if !out.status.success() && self.cranelift_backend != CraneliftBackend::None {
             // Fall back cleanly to default LLVM codegen on the same toolchain if Cranelift rejects the crate.
-            out = run_patch_build(false).map_err(|e| format!("rebuild __brs_patch: {e}"))?;
+            out = run_patch_build(false).map_err(|e| format!("rebuild __carnage_patch: {e}"))?;
         }
         if !out.status.success() {
             return Err(format!(
-                "__brs_patch build failed:\n{}",
+                "__carnage_patch build failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
@@ -902,11 +909,11 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
         let built_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__brs_patch.{ext}"));
+            .join(format!("lib__carnage_patch.{ext}"));
         let unique_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__brs_patch_{seq}.{ext}"));
+            .join(format!("lib__carnage_patch_{seq}.{ext}"));
         fs::copy(&built_path, &unique_path)
             .map_err(|e| format!("copy patch dylib: {e}"))?;
 
@@ -914,14 +921,14 @@ pub extern "C" fn brs_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
             .map_err(|e| format!("patch dylib cstr: {e}"))?;
         let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            return Err("dlopen __brs_patch failed".into());
+            return Err("dlopen __carnage_patch failed".into());
         }
         self.patch_handles.push(handle);
 
         let csym = CString::new(sym_name.as_str()).map_err(|e| format!("csym: {e}"))?;
         let sym = unsafe { libc::dlsym(handle, csym.as_ptr()) };
         if sym.is_null() {
-            return Err(format!("missing symbol {sym_name} in __brs_patch"));
+            return Err(format!("missing symbol {sym_name} in __carnage_patch"));
         }
         let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(sym) };
         Ok(getter())
@@ -1069,7 +1076,7 @@ fn transform_crate_lib(
                 };
                 if let Some((params, param_types, ret_ty, fn_abi)) = fn_slot_spec {
                     let fn_name = item_fn.sig.ident.to_string();
-                    let slot_ident = format!("BRS_SLOT_{}__{}", lib_name, fn_name);
+                    let slot_ident = format!("CARNAGE_SLOT_{}__{}", lib_name, fn_name);
                     let qual_key = format!("{crate_name}::{fn_name}");
                     patchable_fns.insert(qual_key.clone());
 
@@ -1079,6 +1086,10 @@ fn transform_crate_lib(
                     out.push_str(&format!(
                         "pub static {slot_ident}: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n"
                     ));
+                    let has_inline_attr = item_fn.attrs.iter().any(|a| a.path().is_ident("inline"));
+                    if !has_inline_attr {
+                        out.push_str("#[inline(never)]\n");
+                    }
                     for attr in &item_fn.attrs {
                         out.push_str(&attr.to_token_stream().to_string());
                         out.push('\n');
@@ -1094,7 +1105,7 @@ fn transform_crate_lib(
                         .join("\n");
 
                     out.push_str(&format!(
-                        "{vis_str} {sig_str} {{\n    let __brs_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __brs_p != 0 {{\n        let __brs_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__brs_p) }};\n        return __brs_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                        "{vis_str} {sig_str} {{\n    let __carnage_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __carnage_p != 0 {{\n        let __carnage_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__carnage_p) }};\n        return __carnage_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
                     ));
 
                     patch_arms.push(format!(
@@ -1106,12 +1117,12 @@ fn transform_crate_lib(
                 out.push('\n');
             }
             Item::Mod(item_mod) if is_cfg_test_mod(item_mod) => {
-                // Expose each #[cfg(test)] mod as a uniquely named pub mod __brs_tests_<idx>
+                // Expose each #[cfg(test)] mod as a uniquely named pub mod __carnage_tests_<idx>
                 let mod_name = item_mod.ident.to_string();
-                let brs_mod = format!("__brs_tests_{test_mod_idx}");
+                let carnage_mod = format!("__carnage_tests_{test_mod_idx}");
                 test_mod_idx += 1;
                 if let Some((_, sub_items)) = &item_mod.content {
-                    out.push_str(&format!("pub mod {brs_mod} {{\n"));
+                    out.push_str(&format!("pub mod {carnage_mod} {{\n"));
                     for sub in sub_items {
                         if let Item::Fn(tf) = sub {
                             let is_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
@@ -1120,7 +1131,7 @@ fn transform_crate_lib(
                                 let qual_test = format!("{crate_name}::{mod_name}::{tname}");
                                 registered_tests.insert(qual_test.clone());
                                 test_arms.push(format!(
-                                    "            \"{qual_test}\" => {{ {lib_name}::{brs_mod}::{tname}(); }}"
+                                    "            \"{qual_test}\" => {{ {lib_name}::{carnage_mod}::{tname}(); }}"
                                 ));
                                 let sig_str = tf.sig.to_token_stream().to_string();
                                 let blk_str = tf.block.to_token_stream().to_string();
@@ -1455,8 +1466,30 @@ cyclic_parent = { path = "../cyclic_parent" }
         )
         .unwrap();
         assert!(patchable.contains("label::check_target_name"));
-        assert!(out.contains("let __brs_f: fn(& str) -> Result < () , String >"));
+        assert!(out.contains("#[inline(never)]"));
+        assert!(out.contains("CARNAGE_SLOT_label__check_target_name"));
+        assert!(out.contains("let __carnage_f: fn(& str) -> Result < () , String >"));
         assert!(out.contains("Ordering::Relaxed"));
+    }
+
+    #[test]
+    fn transform_does_not_duplicate_inline_never() {
+        let src = "#[inline(never)]\npub fn keep_once(x: i64) -> i64 { x + 1 }\n";
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "demo",
+            "demo",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert_eq!(out.matches("inline").count(), 1);
     }
 
     #[test]
@@ -1490,8 +1523,8 @@ mod tests_b {
         )
         .unwrap();
         assert!(!out.contains("forbid"));
-        assert!(out.contains("pub mod __brs_tests_0"));
-        assert!(out.contains("pub mod __brs_tests_1"));
+        assert!(out.contains("pub mod __carnage_tests_0"));
+        assert!(out.contains("pub mod __carnage_tests_1"));
         assert!(tests.contains("label::tests_a::t1"));
         assert!(tests.contains("label::tests_b::t2"));
     }
@@ -1615,6 +1648,16 @@ mod tests {
         assert!(hr.patchable_fns.contains("patch_demo::count_chars"));
         assert!(hr.run_test("patch_demo::tests::check_count").unwrap());
 
+        // Verify shadow workspace Cargo.toml applies `-O1` harness + `-O2` deps profile split.
+        let shadow_toml_path = crate::workspace::ensure_cache_dir(&state.root)
+            .unwrap()
+            .join("hot_runner")
+            .join("Cargo.toml");
+        let shadow_toml = fs::read_to_string(&shadow_toml_path).unwrap();
+        assert!(shadow_toml.contains("[profile.dev]\nopt-level = 1"));
+        assert!(shadow_toml.contains("[profile.dev.package.\"*\"]\nopt-level = 2"));
+        assert!(!shadow_toml.contains("__brs_"));
+
         // Edit root `&str -> usize` body and hot-patch via `compile_rustc_patch`.
         let edited_lib = initial_lib.replace("s.len()", "s.len() + 10");
         fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
@@ -1623,6 +1666,11 @@ mod tests {
             .compile_rustc_patch(&state, "patch_demo", "patch_demo::count_chars")
             .unwrap();
         assert_ne!(ptr, 0);
+        let shadow_toml_after_patch = fs::read_to_string(&shadow_toml_path).unwrap();
+        assert!(
+            shadow_toml_after_patch
+                .contains("[profile.dev.package.__carnage_patch]\nopt-level = 0")
+        );
         let patched_fn: fn(&str) -> usize = unsafe { std::mem::transmute(ptr) };
         assert_eq!(patched_fn("hello"), 15);
 

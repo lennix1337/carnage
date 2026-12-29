@@ -59,7 +59,7 @@ fn find_repo_root() -> Result<PathBuf, String> {
     }
 }
 
-fn find_brs(root: &Path) -> PathBuf {
+fn find_carnage(root: &Path) -> PathBuf {
     let release = root.join("target/release/carnage");
     if release.exists() {
         return release;
@@ -91,7 +91,7 @@ fn run_bench(n: usize) -> Result<(), String> {
         path: target.clone(),
         original: orig.clone(),
     };
-    let carnage = find_brs(&root);
+    let carnage = find_carnage(&root);
     let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test

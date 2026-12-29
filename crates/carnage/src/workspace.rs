@@ -578,7 +578,7 @@ mod tests {
         let sock = crate::daemon::socket_path(&ws);
         assert_eq!(
             sock.file_name().and_then(|s| s.to_str()),
-            Some(format!("brs-{hash}.sock").as_str())
+            Some(format!("carnage-{hash}.sock").as_str())
         );
 
         // Also exercise public ensure_cache_dir directly and verify markers in the real base dir.

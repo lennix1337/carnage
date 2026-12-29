@@ -36,7 +36,7 @@ fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
     Ok(ms)
 }
 
-fn find_brs() -> PathBuf {
+fn find_carnage() -> PathBuf {
     let local = PathBuf::from("target/release/carnage");
     if local.exists() {
         return local;
@@ -58,7 +58,7 @@ fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, S
 fn bench_incremental_check(n: usize) -> Result<(), String> {
     let target = Path::new("examples/src/incremental.rs");
     let orig = fs::read_to_string(target).map_err(|e| e.to_string())?;
-    let brs = find_brs();
+    let brs = find_carnage();
     let needle = "if qty >= 10 { 20 }";
 
     // Warmup cargo check
@@ -111,7 +111,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     let ws = Path::new("fixtures/bench-ws");
     let target = ws.join("crates/bench-core/src/lib.rs");
     let orig = fs::read_to_string(&target).map_err(|e| e.to_string())?;
-    let brs = find_brs();
+    let brs = find_carnage();
     let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test

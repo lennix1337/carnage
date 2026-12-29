@@ -27,6 +27,10 @@ incremental = true
 # Shared compilation cache (uncomment if `sccache` is installed):
 # rustc-wrapper = \"sccache\"
 
+# Optimize third-party dependencies once while keeping workspace crates at opt-level = 0:
+[profile.dev.package.\"*\"]
+opt-level = 2
+
 # Fast dev linker + dynamic linking + nightly parallel frontend (uncomment for your platform):
 # macOS (ld64.lld via Homebrew llvm):
 # [target.aarch64-apple-darwin]
@@ -100,6 +104,9 @@ fn render_cargo_config_toml(host: Option<&str>) -> String {
 [build]\n\
 incremental = true\n\
 # rustc-wrapper = \"sccache\"\n\
+\n\
+[profile.dev.package.\"*\"]\n\
+opt-level = 2\n\
 \n\
 [target.{host}]\n\
 rustflags = {flags}\n"
@@ -256,6 +263,8 @@ mod tests {
 
         let cargo_cfg = fs::read_to_string(dir.path().join(".cargo/config.toml")).unwrap();
         assert!(cargo_cfg.contains("incremental = true"));
+        assert!(cargo_cfg.contains("[profile.dev.package.\"*\"]"));
+        assert!(cargo_cfg.contains("opt-level = 2"));
 
         let guide = fs::read_to_string(dir.path().join("CARNAGE.md")).unwrap();
         assert!(guide.contains("carnage check"));

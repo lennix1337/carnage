@@ -71,7 +71,7 @@ fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
     Ok(ms)
 }
 
-fn find_brs() -> PathBuf {
+fn find_carnage() -> PathBuf {
     let local = PathBuf::from("target/release/carnage");
     if local.exists() {
         return local;
@@ -131,7 +131,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let file_path = ws.join(target.file);
     let orig = fs::read_to_string(&file_path)
         .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
-    let brs = find_brs();
+    let brs = find_carnage();
 
     // 1. Cold check (clean target/ -> cargo check --workspace)
     let _ = Command::new("cargo").arg("clean").current_dir(&ws).status();
@@ -144,7 +144,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     // 2. Warm 1-line fn body check
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
-        let mutated = inject_in_body(&orig, target.fn_marker, &format!("let _brs_probe = {i}u32;"))?;
+        let mutated = inject_in_body(&orig, target.fn_marker, &format!("let _carnage_probe = {i}u32;"))?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
         cargo_times.push(time_cmd(
             Command::new("cargo")
@@ -164,7 +164,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
         let mutated = inject_in_body(
             &orig,
             target.fn_marker,
-            &format!("let _brs_probe = {}u32;", i + 100),
+            &format!("let _carnage_probe = {}u32;", i + 100),
         )?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
         brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?);
@@ -192,7 +192,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
             .args(["test", "--workspace", "--lib"])
             .current_dir(&ws),
     );
-    let test_mutated = inject_in_body(&orig, target.fn_marker, "let _brs_test_probe = 7u32;")?;
+    let test_mutated = inject_in_body(&orig, target.fn_marker, "let _carnage_test_probe = 7u32;")?;
     fs::write(&file_path, &test_mutated).map_err(|e| e.to_string())?;
     let (_, test_cargo_ms) = run_status(
         Command::new("cargo")
@@ -205,7 +205,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let broken = inject_in_body(
         &orig,
         target.fn_marker,
-        "let _brs_type_err: u32 = \"not_a_u32\";",
+        "let _carnage_type_err: u32 = \"not_a_u32\";",
     )?;
     fs::write(&file_path, &broken).map_err(|e| e.to_string())?;
     let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?;

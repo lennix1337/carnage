@@ -25,7 +25,7 @@ pub struct CheckReport {
     pub stderr: String,
 }
 
-/// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `BRS_CAPTURE_DIR` or
+/// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `CARNAGE_CAPTURE_DIR` or
 /// `CARNAGE_SHADOW_CFG_TEST` is set.
 pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
     if env::var_os("CARNAGE_SHADOW_CFG_TEST").is_some() {
@@ -55,7 +55,7 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
         return Some(ExitCode::from(status.code().unwrap_or(1) as u8));
     }
 
-    let capture_dir = env::var_os("BRS_CAPTURE_DIR")?;
+    let capture_dir = env::var_os("CARNAGE_CAPTURE_DIR")?;
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         return Some(ExitCode::from(2));
@@ -94,7 +94,7 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
 
     let status = Command::new(real_rustc)
         .args(rustc_args)
-        .env_remove("BRS_CAPTURE_DIR")
+        .env_remove("CARNAGE_CAPTURE_DIR")
         .status();
     match status {
         Ok(s) => Some(ExitCode::from(s.code().unwrap_or(1) as u8)),
@@ -170,7 +170,7 @@ pub fn run_cargo_check_with_capture_with_color(
         .env("RUSTC_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", &exe)
-        .env("BRS_CAPTURE_DIR", &cap_dir)
+        .env("CARNAGE_CAPTURE_DIR", &cap_dir)
         .output()
         .map_err(|e| format!("run cargo check: {e}"))?;
     Ok((
@@ -406,7 +406,7 @@ pub fn run_direct_rustc_check_with_color(
                 .arg("-o")
                 .arg(scratch_dir.join(format!("lib{}_{idx}.rmeta", cinfo.lib_name)))
                 .current_dir(&cap.cwd)
-                .env_remove("BRS_CAPTURE_DIR");
+                .env_remove("CARNAGE_CAPTURE_DIR");
             for (k, v) in &cap.env {
                 cmd.env(k, v);
             }

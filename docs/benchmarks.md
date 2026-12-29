@@ -53,7 +53,7 @@ Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc
 | T2 Cranelift AArch64 codegen | `0.41 ms` | 0.9% | `cranelift-jit` per-function cache (`0.30 ms` on cache hit) |
 | T3 Atomic slot patch | `0.0013 ms` | <0.1% | `AtomicUsize::store` into warm `dlopen` runner (0 linker / codesign calls) |
 | T3 Call-graph-scoped tests | `0.033 ms` | <0.1% | Runs 8 impacted tests across 6 crates, skips 3 unrelated tests |
-| CLI spawn + Unix socket IPC | `~4.0 ms` | 8.3% | Newline-delimited JSON over `/tmp/brs-<hash>.sock` |
+| CLI spawn + Unix socket IPC | `~4.0 ms` | 8.3% | Newline-delimited JSON over `/tmp/carnage-<hash>.sock` |
 
 Sustained throughput: **20.57 edits/sec** without a cold daemon restart.
 
