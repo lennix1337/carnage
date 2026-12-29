@@ -480,11 +480,20 @@ fn bench_strided_atomics(stride_u64: usize, nthreads: usize, iters: u64) -> Resu
 
 pub(crate) fn run_claim_03(floor: &HostFloor) -> Result<ClaimResult, String> {
     let nthreads = 8usize.min(floor.cores.max(2));
-    let iters = 12_000_000_u64;
+    let iters = 6_000_000_u64;
 
-    let ns_8 = bench_strided_atomics(1, nthreads, iters)?;
-    let ns_64 = bench_strided_atomics(8, nthreads, iters)?;
-    let ns_128 = bench_strided_atomics(16, nthreads, iters)?;
+    let median3 = |stride: usize| -> Result<f64, String> {
+        let mut s = [
+            bench_strided_atomics(stride, nthreads, iters)?,
+            bench_strided_atomics(stride, nthreads, iters)?,
+            bench_strided_atomics(stride, nthreads, iters)?,
+        ];
+        s.sort_by(|a, b| a.total_cmp(b));
+        Ok(s[1])
+    };
+    let ns_8 = median3(1)?;
+    let ns_64 = median3(8)?;
+    let ns_128 = median3(16)?;
 
     let speedup = ns_8 / ns_128.max(0.01);
     let pad64_vs_128 = ns_64 / ns_128.max(0.01);

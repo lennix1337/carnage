@@ -102,23 +102,30 @@ fn sysctl_str(key: &str) -> Option<String> {
 }
 
 pub(crate) fn measure_barrier_read_gbs(nthreads: usize, per_mb: usize) -> f64 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let per_bytes = per_mb * 1024 * 1024;
-    let b_start = Arc::new(Barrier::new(nthreads + 1));
+    let b_ready = Arc::new(Barrier::new(nthreads + 1));
     let b_end = Arc::new(Barrier::new(nthreads + 1));
-    let mut best = 0.0_f64;
+    let go_round = Arc::new(AtomicUsize::new(0));
+    let mut samples = Vec::with_capacity(5);
     thread::scope(|s| {
         for t in 0..nthreads {
-            let bs = Arc::clone(&b_start);
+            let br = Arc::clone(&b_ready);
             let be = Arc::clone(&b_end);
+            let go = Arc::clone(&go_round);
             s.spawn(move || {
-                let buf: Vec<u128> = vec![(t as u128).wrapping_mul(0x9E37_79B9) | 1; per_bytes / 16];
-                for _ in 0..5 {
-                    bs.wait();
+                let buf: Vec<u128> =
+                    vec![(t as u128).wrapping_mul(0x9E37_79B9) | 1; per_bytes / 16];
+                for round in 1..=5usize {
+                    br.wait();
+                    while go.load(Ordering::Acquire) < round {
+                        std::hint::spin_loop();
+                    }
                     let mut a0 = 0u128;
                     let mut a1 = 0u128;
                     let mut a2 = 0u128;
                     let mut a3 = 0u128;
-                    for c in buf.as_chunks::<4>().0 {
+                    for c in black_box(buf.as_slice()).as_chunks::<4>().0 {
                         a0 = a0.wrapping_add(c[0]);
                         a1 = a1.wrapping_add(c[1]);
                         a2 = a2.wrapping_add(c[2]);
@@ -129,16 +136,17 @@ pub(crate) fn measure_barrier_read_gbs(nthreads: usize, per_mb: usize) -> f64 {
                 }
             });
         }
-        for _ in 0..5 {
-            b_start.wait();
+        for round in 1..=5usize {
+            b_ready.wait();
             let t0 = Instant::now();
+            go_round.store(round, Ordering::Release);
             b_end.wait();
             let secs = t0.elapsed().as_secs_f64().max(1e-9);
-            let gbs = ((per_bytes * nthreads) as f64 / 1e9) / secs;
-            best = best.max(gbs);
+            samples.push(((per_bytes * nthreads) as f64 / 1e9) / secs);
         }
     });
-    best
+    samples.sort_by(|a, b| a.total_cmp(b));
+    samples[samples.len() / 2]
 }
 
 fn probe_host_floor() -> HostFloor {
