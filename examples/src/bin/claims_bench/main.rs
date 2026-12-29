@@ -279,6 +279,29 @@ fn format_trend(curr: &ClaimResult, prev: Option<&ClaimResult>) -> String {
     }
 }
 
+const SCOPE_GROUPS: &[(&str, &str)] = &[
+    (
+        "general",
+        "### Probably General (Portable CPU, OS, and Compiler Laws)\n\nHolds across Apple Silicon (`studio`), Zen 4 (`ser9`), and Windows amd64 (`rainbow`).",
+    ),
+    (
+        "apple-silicon",
+        "### Specialized for Apple Silicon (`128 B` L2 Line, `16 KiB` Pages, Unified Memory / Metal)\n\nCalibrated to Apple M-series coherence and unified memory ceilings (x86_64 uses `64 B` lines and separate PCIe GPU memory).",
+    ),
+    (
+        "simd-and-gpu",
+        "### Specialized for Wide SIMD and GPU Warps (`NEON`, `ser9` AVX-512, VectorWare 32-Lane Warps)\n\nTargets portable vector lane width and zero-panic codegen so one Rust loop saturates wide CPU SIMD and GPU warps.",
+    ),
+];
+
+fn claim_scope(id: &str) -> &'static str {
+    match id {
+        "03-apple-silicon-128b-padding" | "14-all-core-bandwidth-floor" => "apple-silicon",
+        "02-chunked-simd-no-panic" | "27-fp-ilp-8way-vs-serial-sum" => "simd-and-gpu",
+        _ => "general",
+    }
+}
+
 fn render_readme_table(entry: &HistoryEntry, prev: Option<&HistoryEntry>) -> String {
     let prev_map: HashMap<&str, &ClaimResult> = prev
         .map(|p| p.claims.iter().map(|c| (c.id.as_str(), c)).collect())
@@ -286,7 +309,7 @@ fn render_readme_table(entry: &HistoryEntry, prev: Option<&HistoryEntry>) -> Str
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Host: **{}** (`{}/{}`, {} cores, `{}B` cache line, 1-core read `{:.2} GiB/s`, all-core read `{:.1} GB/s`, 1-core copy `{:.2} GiB/s`, clock `{:.2} ns`, `{}`, commit `{}`).\n",
+        "Host: **{}** (`{}/{}`, {} cores, `{}B` cache line, 1-core read `{:.2} GiB/s`, all-core read `{:.1} GB/s`, 1-core copy `{:.2} GiB/s`, clock `{:.2} ns`, `{}`, commit `{}`).",
         entry.host_floor.cpu_brand,
         entry.host_floor.os,
         entry.host_floor.arch,
@@ -299,19 +322,30 @@ fn render_readme_table(entry: &HistoryEntry, prev: Option<&HistoryEntry>) -> Str
         entry.host_floor.rustc_version,
         entry.git_sha,
     );
-    let _ = writeln!(
-        out,
-        "| Claim | Tier | Status | Before | After | Delta | Trend | Evidence |"
-    );
-    let _ = writeln!(out, "|---|---|---|---:|---:|---:|---|---|");
-    for r in &entry.claims {
-        let status = if r.passed { "**PROVEN**" } else { "**FALSIFIED**" };
-        let trend = format_trend(r, prev_map.get(r.id.as_str()).copied());
+    for &(scope, heading) in SCOPE_GROUPS {
+        let rows: Vec<&ClaimResult> = entry
+            .claims
+            .iter()
+            .filter(|r| claim_scope(&r.id) == scope)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "\n{heading}\n");
         let _ = writeln!(
             out,
-            "| [{}]({}/README.md) | `{}` | {} | {:.2} {} | {:.2} {} | **{:.2}x** | `{}` | {} |",
-            r.id, r.id, r.tier, status, r.before_value, r.unit, r.after_value, r.unit, r.ratio, trend, r.evidence
+            "| Claim | Pack | Status | Before | After | Delta | Trend | Evidence |"
         );
+        let _ = writeln!(out, "|---|---|---|---:|---:|---:|---|---|");
+        for r in rows {
+            let status = if r.passed { "**PROVEN**" } else { "**FALSIFIED**" };
+            let trend = format_trend(r, prev_map.get(r.id.as_str()).copied());
+            let _ = writeln!(
+                out,
+                "| [{}]({}/README.md) | `{}` | {} | {:.2} {} | {:.2} {} | **{:.2}x** | `{}` | {} |",
+                r.id, r.id, r.tier, status, r.before_value, r.unit, r.after_value, r.unit, r.ratio, trend, r.evidence
+            );
+        }
     }
     out
 }
@@ -342,6 +376,7 @@ fn main() -> ExitCode {
     let mut update_readme = false;
     let mut json_out = false;
     let mut filter: Option<String> = None;
+    let mut scope_filter: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -355,9 +390,15 @@ fn main() -> ExitCode {
                     i += 1;
                 }
             }
+            "--scope" => {
+                if let Some(val) = args.get(i + 1) {
+                    scope_filter = Some(val.clone());
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: claims_bench [--record] [--update-readme] [--json] [--filter <id>]"
+                    "Usage: claims_bench [--record] [--update-readme] [--json] [--filter <id>] [--scope <general|apple-silicon|simd-and-gpu>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -408,6 +449,11 @@ fn main() -> ExitCode {
         {
             continue;
         }
+        if let Some(ref s) = scope_filter
+            && claim_scope(id) != s.as_str()
+        {
+            continue;
+        }
         match func(&floor) {
             Ok(r) => results.push(r),
             Err(e) => {
@@ -455,7 +501,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if update_readme && filter.is_none() {
+    if update_readme && filter.is_none() && scope_filter.is_none() {
         let table_md = render_readme_table(&entry, prev.as_ref());
         let readme_path = repo_root.join("claims").join("README.md");
         if let Err(e) = sync_readme_table(&readme_path, &table_md) {
@@ -491,16 +537,17 @@ fn main() -> ExitCode {
             floor.rustc_version
         );
         println!(
-            "{:<32} {:<9} {:<9} {:>11} {:>11} {:>8} {:>6}  Evidence",
-            "Claim", "Tier", "Status", "Before", "After", "Delta", "Trend"
+            "{:<38} {:<13} {:<8} {:<9} {:>11} {:>11} {:>8} {:>6}  Evidence",
+            "Claim", "Scope", "Pack", "Status", "Before", "After", "Delta", "Trend"
         );
-        println!("{}", "-".repeat(120));
+        println!("{}", "-".repeat(134));
         for r in &results {
             let status = if r.passed { "PROVEN" } else { "FALSIFIED" };
             let trend = format_trend(r, prev_map.get(r.id.as_str()).copied());
             println!(
-                "{:<32} {:<9} {:<9} {:>7.2} {:<3} {:>7.2} {:<3} {:>7.2}x {:>6}  {}",
+                "{:<38} {:<13} {:<8} {:<9} {:>7.2} {:<3} {:>7.2} {:<3} {:>7.2}x {:>6}  {}",
                 r.id,
+                claim_scope(&r.id),
                 r.tier,
                 status,
                 r.before_value,
@@ -515,7 +562,7 @@ fn main() -> ExitCode {
         if record {
             println!("\nAppended snapshot to claims/history.jsonl (sha={}).", entry.git_sha);
         }
-        if update_readme && filter.is_none() {
+        if update_readme && filter.is_none() && scope_filter.is_none() {
             println!("Synced live table in claims/README.md.");
         }
     }
@@ -559,6 +606,40 @@ mod tests {
             format_trend(&c1, Some(&dummy_claim(false, 1.0))),
             "FIXED!"
         );
+    }
+
+    #[test]
+    fn render_readme_table_groups_claims_by_scope() {
+        let entry = HistoryEntry {
+            timestamp_unix: 0,
+            git_sha: "abc1234".into(),
+            host_floor: HostFloor {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                cpu_brand: "Apple M5 Ultra".into(),
+                cores: 30,
+                cache_line_bytes: 128,
+                mem_read_bw_1core_gibs: 60.0,
+                mem_read_bw_all_cores_gbs: 500.0,
+                mem_copy_bw_1core_gibs: 90.0,
+                clock_read_ns: 13.0,
+                rustc_version: "rustc test".into(),
+            },
+            all_passed: true,
+            claims: vec![
+                ClaimResult { id: "01-rmeta-concrete-inner".into(), ..dummy_claim(true, 6.0) },
+                ClaimResult { id: "03-apple-silicon-128b-padding".into(), ..dummy_claim(true, 30.0) },
+                ClaimResult { id: "27-fp-ilp-8way-vs-serial-sum".into(), ..dummy_claim(true, 10.0) },
+            ],
+        };
+        let md = render_readme_table(&entry, None);
+        let pos_gen = md.find("### Probably General").unwrap();
+        let pos_apple = md.find("### Specialized for Apple Silicon").unwrap();
+        let pos_simd = md.find("### Specialized for Wide SIMD and GPU Warps").unwrap();
+        assert!(pos_gen < pos_apple && pos_apple < pos_simd);
+        assert!(md[pos_gen..pos_apple].contains("01-rmeta-concrete-inner"));
+        assert!(md[pos_apple..pos_simd].contains("03-apple-silicon-128b-padding"));
+        assert!(md[pos_simd..].contains("27-fp-ilp-8way-vs-serial-sum"));
     }
 
     #[test]
