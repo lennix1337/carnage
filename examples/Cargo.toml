@@ -24,6 +24,7 @@ harness = false
 allow_io = [
     "bin::bench",
     "bin::blood_bench",
+    "bin::blood_examples_bench",
     "bin::claims_bench",
     "bin::oss_bench",
     "bin::parity_bench",

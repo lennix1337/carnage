@@ -933,11 +933,58 @@ fn dependency_closures(
     }
     let mut edges = BTreeMap::new();
     for node in metadata["resolve"]["nodes"].as_array()? {
-        let children = node["dependencies"]
-            .as_array()?
-            .iter()
-            .map(serde_json::Value::as_str)
-            .collect::<Option<Vec<_>>>()?;
+        // Exclude dev-only edges from TCB closures so test frameworks (e.g. proptest -> libc)
+        // never poison runtime native_dep / allowed_deps audits.
+        let legacy_deps = node
+            .get("dependencies")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+            });
+        let children = match (
+            node.get("deps").and_then(serde_json::Value::as_array),
+            legacy_deps,
+        ) {
+            (Some(deps), legacy) if !deps.is_empty() => {
+                let legacy_set: Option<BTreeSet<&str>> = match legacy {
+                    Some(Some(ids)) => Some(ids.into_iter().collect()),
+                    Some(None) => return None,
+                    None => None,
+                };
+                let mut seen_pkgs = BTreeSet::new();
+                let mut out = Vec::with_capacity(deps.len());
+                for dep in deps {
+                    let pkg = dep.get("pkg")?.as_str()?;
+                    seen_pkgs.insert(pkg);
+                    let has_runtime_or_build = dep
+                        .get("dep_kinds")
+                        .and_then(serde_json::Value::as_array)
+                        .is_none_or(|kinds| {
+                            kinds.is_empty()
+                                || kinds.iter().any(|k| {
+                                    k.get("kind").and_then(serde_json::Value::as_str)
+                                        != Some("dev")
+                                })
+                        });
+                    if has_runtime_or_build {
+                        out.push(pkg);
+                    }
+                }
+                if let Some(legacy_ids) = legacy_set {
+                    for id in legacy_ids {
+                        if !seen_pkgs.contains(id) {
+                            out.push(id);
+                        }
+                    }
+                }
+                out
+            }
+            (_, Some(Some(legacy))) => legacy,
+            (Some(_), None) => Vec::new(),
+            _ => return None,
+        };
         edges.insert(node["id"].as_str()?, children);
     }
     let mut closures = BTreeMap::new();

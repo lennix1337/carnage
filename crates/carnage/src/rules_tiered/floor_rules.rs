@@ -2,11 +2,434 @@
 //! `spacetime` profiling (Claims 03, 07, 25, 28, 29), plus per-rule toggle
 //! matching (`enable` / `disable`) for workspace and per-crate overrides.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use syn::{BinOp, Expr, ExprBinary, ExprLit, ExprMethodCall, ExprPath, Lit, Type, TypeArray};
 
 use super::{CrateMeta, WorkspaceTiers, path_tail};
+
+pub(super) fn is_vendor_simd_arch(ident: &str) -> bool {
+    matches!(
+        ident,
+        "x86" | "x86_64" | "aarch64" | "arm" | "wasm32" | "riscv64"
+    )
+}
+
+fn is_scalar_arch_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "__cpuid"
+            | "__cpuid_count"
+            | "CpuidResult"
+            | "has_cpuid"
+            | "_rdtsc"
+            | "__rdtscp"
+            | "_xgetbv"
+            | "_mm_pause"
+            | "_mm_mfence"
+            | "_mm_lfence"
+            | "_mm_sfence"
+            | "_mm_prefetch"
+            | "_mm_clflush"
+            | "_mm_clflushopt"
+            | "_mm_clwb"
+            | "_mm_getcsr"
+            | "_mm_setcsr"
+            | "__yield"
+            | "__wfe"
+            | "__wfi"
+            | "__sev"
+            | "__sevl"
+            | "__nop"
+            | "__isb"
+            | "__dsb"
+            | "__dmb"
+    )
+}
+
+pub(super) fn is_vendor_simd_symbol(name: &str) -> bool {
+    if is_scalar_arch_intrinsic(name) {
+        return false;
+    }
+    if matches!(
+        name,
+        "__m64"
+            | "__m128"
+            | "__m128i"
+            | "__m128d"
+            | "__m128bh"
+            | "__m256"
+            | "__m256i"
+            | "__m256d"
+            | "__m256bh"
+            | "__m512"
+            | "__m512i"
+            | "__m512d"
+            | "__m512bh"
+            | "v128"
+    ) {
+        return true;
+    }
+    if name.starts_with("_mm_")
+        || name.starts_with("_mm256_")
+        || name.starts_with("_mm512_")
+        || name.starts_with("v128_")
+        || name.starts_with("i8x16_")
+        || name.starts_with("u8x16_")
+        || name.starts_with("i16x8_")
+        || name.starts_with("u16x8_")
+        || name.starts_with("i32x4_")
+        || name.starts_with("u32x4_")
+        || name.starts_with("i64x2_")
+        || name.starts_with("u64x2_")
+        || name.starts_with("f32x4_")
+        || name.starts_with("f64x2_")
+    {
+        return true;
+    }
+    if name.ends_with("_t")
+        && (name.starts_with("int")
+            || name.starts_with("uint")
+            || name.starts_with("float")
+            || name.starts_with("poly")
+            || name.starts_with("sv"))
+        && (name.contains('x') || name.starts_with("sv"))
+    {
+        return true;
+    }
+    if name.starts_with('v')
+        && matches!(
+            name.rsplit_once('_').map(|(_, s)| s),
+            Some(
+                "s8" | "u8"
+                    | "s16"
+                    | "u16"
+                    | "s32"
+                    | "u32"
+                    | "s64"
+                    | "u64"
+                    | "f16"
+                    | "f32"
+                    | "f64"
+                    | "p8"
+                    | "p16"
+                    | "p64"
+                    | "p128"
+            )
+        )
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn expand_arch_path(
+    segs: &[String],
+    arch_aliases: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    if segs.len() >= 2 && (segs[0] == "core" || segs[0] == "std") && segs[1] == "arch" {
+        return segs[1..].to_vec();
+    }
+    if let Some(first) = segs.first()
+        && let Some(mapped) = arch_aliases.get(first)
+    {
+        let mut expanded = mapped.clone();
+        expanded.extend_from_slice(&segs[1..]);
+        return expanded;
+    }
+    segs.to_vec()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverKind {
+    Mpsc,
+    NonMpsc,
+}
+
+#[derive(Default)]
+pub(super) struct UseAliases {
+    pub(super) arch: BTreeMap<String, Vec<String>>,
+    pub(super) receivers: BTreeMap<String, ReceiverKind>,
+    pub(super) mpsc_channel_fns: BTreeSet<String>,
+    pub(super) non_mpsc_channel_fns: BTreeSet<String>,
+    pub(super) mpsc_modules: BTreeSet<String>,
+    pub(super) non_mpsc_modules: BTreeSet<String>,
+    pub(super) has_mpsc_glob: bool,
+}
+
+pub(super) fn collect_use_metadata(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    aliases: &mut UseAliases,
+    record_simd_hits: bool,
+    simd_hit: &mut bool,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use_metadata(&p.tree, prefix, aliases, record_simd_hits, simd_hit);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let ident = n.ident.to_string();
+            if ident == "self" {
+                if let Some(last) = prefix.last().cloned() {
+                    record_use_leaf(prefix, &last, aliases, record_simd_hits, simd_hit);
+                }
+            } else {
+                prefix.push(ident.clone());
+                record_use_leaf(prefix, &ident, aliases, record_simd_hits, simd_hit);
+                prefix.pop();
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let orig = r.ident.to_string();
+            let alias = r.rename.to_string();
+            if orig == "self" {
+                record_use_leaf(prefix, &alias, aliases, record_simd_hits, simd_hit);
+            } else {
+                prefix.push(orig);
+                record_use_leaf(prefix, &alias, aliases, record_simd_hits, simd_hit);
+                prefix.pop();
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            let expanded = expand_arch_path(prefix, &aliases.arch);
+            if record_simd_hits
+                && expanded.len() >= 2
+                && expanded[0] == "arch"
+                && is_vendor_simd_arch(&expanded[1])
+            {
+                *simd_hit = true;
+            }
+            if prefix
+                .last()
+                .is_some_and(|s| s == "mpsc" || aliases.mpsc_modules.contains(s))
+            {
+                aliases.has_mpsc_glob = true;
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_metadata(item, prefix, aliases, record_simd_hits, simd_hit);
+            }
+        }
+    }
+}
+
+fn record_use_leaf(
+    full_path: &[String],
+    local_name: &str,
+    aliases: &mut UseAliases,
+    record_simd_hits: bool,
+    simd_hit: &mut bool,
+) {
+    let expanded = expand_arch_path(full_path, &aliases.arch);
+    if expanded.first().is_some_and(|s| s == "arch") {
+        match expanded.len() {
+            1 => {
+                aliases.arch.insert(local_name.to_string(), vec!["arch".into()]);
+            }
+            2 if is_vendor_simd_arch(&expanded[1]) => {
+                aliases.arch.insert(
+                    local_name.to_string(),
+                    vec!["arch".into(), expanded[1].clone()],
+                );
+            }
+            n if n >= 3
+                && is_vendor_simd_arch(&expanded[1])
+                && record_simd_hits
+                && is_vendor_simd_symbol(&expanded[2]) =>
+            {
+                *simd_hit = true;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(last) = full_path.last().map(String::as_str) {
+        if last == "mpsc" {
+            aliases.mpsc_modules.insert(local_name.to_string());
+            aliases.non_mpsc_modules.remove(local_name);
+        } else if matches!(
+            last,
+            "oneshot" | "watch" | "broadcast" | "flume" | "async_channel" | "channel"
+        ) {
+            aliases.non_mpsc_modules.insert(local_name.to_string());
+            aliases.mpsc_modules.remove(local_name);
+        }
+    }
+
+    if full_path.len() >= 2 {
+        let last = full_path[full_path.len() - 1].as_str();
+        let parent = full_path[full_path.len() - 2].as_str();
+        let parent_is_mpsc = parent == "mpsc" || aliases.mpsc_modules.contains(parent);
+        let parent_is_non_mpsc = matches!(
+            parent,
+            "oneshot" | "watch" | "broadcast" | "flume" | "async_channel" | "channel"
+        ) || aliases.non_mpsc_modules.contains(parent);
+        if last == "Receiver" || last == "UnboundedReceiver" {
+            if parent_is_mpsc {
+                aliases
+                    .receivers
+                    .insert(local_name.to_string(), ReceiverKind::Mpsc);
+            } else if parent_is_non_mpsc {
+                aliases
+                    .receivers
+                    .insert(local_name.to_string(), ReceiverKind::NonMpsc);
+            }
+        }
+        if matches!(last, "channel" | "sync_channel" | "unbounded_channel") {
+            if parent_is_mpsc {
+                aliases.mpsc_channel_fns.insert(local_name.to_string());
+                aliases.non_mpsc_channel_fns.remove(local_name);
+            } else if parent_is_non_mpsc {
+                aliases.non_mpsc_channel_fns.insert(local_name.to_string());
+                aliases.mpsc_channel_fns.remove(local_name);
+            }
+        }
+    }
+}
+
+pub(super) fn type_is_mpsc_receiver(ty: &Type, aliases: &UseAliases) -> bool {
+    match ty {
+        Type::Reference(r) => type_is_mpsc_receiver(&r.elem, aliases),
+        Type::Paren(p) => type_is_mpsc_receiver(&p.elem, aliases),
+        Type::Group(g) => type_is_mpsc_receiver(&g.elem, aliases),
+        Type::Path(tp) => {
+            let segs: Vec<String> = tp
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let Some(last) = segs.last() else {
+                return false;
+            };
+            if matches!(last.as_str(), "Option" | "Box")
+                && let Some(last_seg) = tp.path.segments.last()
+                && let syn::PathArguments::AngleBracketed(ab) = &last_seg.arguments
+            {
+                return ab.args.iter().any(|arg| {
+                    matches!(arg, syn::GenericArgument::Type(inner)
+                        if type_is_mpsc_receiver(inner, aliases))
+                });
+            }
+            if segs.len() >= 2 {
+                let parent = segs[segs.len() - 2].as_str();
+                if matches!(last.as_str(), "Receiver" | "UnboundedReceiver") {
+                    if parent == "mpsc" || aliases.mpsc_modules.contains(parent) {
+                        return true;
+                    }
+                    if matches!(
+                        parent,
+                        "oneshot" | "watch" | "broadcast" | "flume" | "async_channel" | "channel"
+                    ) || aliases.non_mpsc_modules.contains(parent)
+                    {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            if let Some(kind) = aliases.receivers.get(last) {
+                return *kind == ReceiverKind::Mpsc;
+            }
+            last == "UnboundedReceiver" || (last == "Receiver" && aliases.has_mpsc_glob)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn type_is_mutex_around_mpsc_receiver(ty: &Type, aliases: &UseAliases) -> bool {
+    match ty {
+        Type::Tuple(t) => t
+            .elems
+            .iter()
+            .any(|e| type_is_mutex_around_mpsc_receiver(e, aliases)),
+        Type::Reference(r) => type_is_mutex_around_mpsc_receiver(&r.elem, aliases),
+        Type::Paren(p) => type_is_mutex_around_mpsc_receiver(&p.elem, aliases),
+        Type::Group(g) => type_is_mutex_around_mpsc_receiver(&g.elem, aliases),
+        Type::Array(a) => type_is_mutex_around_mpsc_receiver(&a.elem, aliases),
+        Type::Slice(s) => type_is_mutex_around_mpsc_receiver(&s.elem, aliases),
+        Type::Path(tp) => {
+            let Some(last_seg) = tp.path.segments.last() else {
+                return false;
+            };
+            let is_mutex = last_seg.ident == "Mutex";
+            if let syn::PathArguments::AngleBracketed(ab) = &last_seg.arguments {
+                for arg in &ab.args {
+                    if let syn::GenericArgument::Type(inner) = arg {
+                        if is_mutex && type_is_mpsc_receiver(inner, aliases) {
+                            return true;
+                        }
+                        if type_is_mutex_around_mpsc_receiver(inner, aliases) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn expr_is_mpsc_channel_call(expr: &Expr, aliases: &UseAliases) -> bool {
+    let Expr::Call(call) = expr else {
+        return false;
+    };
+    let Expr::Path(ExprPath { path, .. }) = call.func.as_ref() else {
+        return false;
+    };
+    let segs: Vec<String> = path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if segs.len() >= 2 {
+        let last = segs[segs.len() - 1].as_str();
+        let parent = segs[segs.len() - 2].as_str();
+        if matches!(last, "channel" | "sync_channel" | "unbounded_channel")
+            && (parent == "mpsc" || aliases.mpsc_modules.contains(parent))
+        {
+            return true;
+        }
+        return false;
+    }
+    let Some(tail) = segs.first() else {
+        return false;
+    };
+    if aliases.non_mpsc_channel_fns.contains(tail) {
+        return false;
+    }
+    aliases.mpsc_channel_fns.contains(tail)
+        || (tail == "channel" && aliases.has_mpsc_glob)
+        || tail == "sync_channel"
+        || tail == "unbounded_channel"
+}
+
+pub(super) fn expr_uses_mpsc_rx(expr: &Expr, mpsc_rx_vars: &[String]) -> bool {
+    match expr {
+        Expr::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|id| mpsc_rx_vars.iter().any(|v| id == v)),
+        Expr::Paren(p) => expr_uses_mpsc_rx(&p.expr, mpsc_rx_vars),
+        Expr::Group(g) => expr_uses_mpsc_rx(&g.expr, mpsc_rx_vars),
+        Expr::Call(call) => {
+            if let Expr::Path(fp) = call.func.as_ref() {
+                let tail = path_tail(&fp.path);
+                if matches!(tail.as_str(), "Some" | "Box::new" | "std::boxed::Box::new")
+                    && call.args.len() == 1
+                {
+                    return expr_uses_mpsc_rx(&call.args[0], mpsc_rx_vars);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
 
 pub(super) fn is_push_from_le_bytes(node: &ExprMethodCall) -> bool {
     if node.method != "push" || node.args.len() != 1 {
@@ -158,6 +581,7 @@ const LIVE_RULES: &[&str] = &[
     "untrusted_capacity",
     "high_cardinality_label",
     "unbounded_channel",
+    "mutex_around_mpsc_receiver",
 ];
 
 const VERIFY_RULES: &[&str] = &[

@@ -1,9 +1,11 @@
+use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
+use syn::visit::Visit;
 
 use crate::gate::{FileFingerprint, fingerprint_source};
 
@@ -32,6 +34,10 @@ pub struct CapturedRustc {
     pub cwd: PathBuf,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrateInfo {
     pub name: String,
@@ -45,65 +51,285 @@ pub struct CrateInfo {
     pub rs_files: Vec<PathBuf>,
     #[serde(default)]
     pub integration_test_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub shared_target_files: BTreeSet<PathBuf>,
+    #[serde(default = "default_true")]
+    pub has_unresolved_refs: bool,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_hex_scalar(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
+}
+
+fn unescape_toml_basic_string(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'u' => out.push(parse_hex_scalar(&mut chars, 4)?),
+            'U' => out.push(parse_hex_scalar(&mut chars, 8)?),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return unescape_toml_basic_string(inner);
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    None
+}
+
+/// Snapshot BLAKE3 content hashes of all existing Cargo config files (`.cargo/config.toml` and
+/// `.cargo/config`) in the workspace, crate manifests, ancestor directories, and `CARGO_HOME`.
+pub fn snapshot_cargo_configs(
+    root: &Path,
+    crates: &BTreeMap<String, CrateInfo>,
+) -> BTreeMap<PathBuf, [u8; 32]> {
+    let mut candidates = Vec::new();
+    let mut cur = Some(root);
+    while let Some(dir) = cur {
+        candidates.push(dir.join(".cargo/config.toml"));
+        candidates.push(dir.join(".cargo/config"));
+        cur = dir.parent();
+    }
+    for cinfo in crates.values() {
+        if cinfo.manifest_dir != root {
+            candidates.push(cinfo.manifest_dir.join(".cargo/config.toml"));
+            candidates.push(cinfo.manifest_dir.join(".cargo/config"));
+        }
+    }
+    if let Some(home) = std::env::var_os("CARGO_HOME")
+        && !home.is_empty()
+    {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("config.toml"));
+        candidates.push(h.join("config"));
+    }
+    candidates.sort();
+    candidates.dedup();
+    let mut out = BTreeMap::new();
+    for path in candidates {
+        if let Ok(bytes) = fs::read(&path) {
+            out.insert(path, *blake3::hash(&bytes).as_bytes());
+        }
+    }
+    out
+}
+
+fn rel_mod_prefix(rel: &Path) -> String {
+    let mut parts = Vec::new();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let s = comp.as_os_str().to_string_lossy();
+        if idx + 1 == comps.len() {
+            let stem = s.strip_suffix(".rs").unwrap_or(&s);
+            if stem != "mod" {
+                parts.push(stem.to_string());
+            }
+        } else {
+            parts.push(s.to_string());
+        }
+    }
+    parts.join("::")
 }
 
 impl CrateInfo {
-    /// Returns `true` if `path` belongs to `<manifest_dir>/tests/` or `self.integration_test_files`.
+    fn explicit_manifest_targets(&self, section: &str) -> Vec<(String, PathBuf)> {
+        let Ok(raw) = fs::read_to_string(self.manifest_dir.join("Cargo.toml")) else {
+            return Vec::new();
+        };
+        let header_match = format!("[[{section}]]");
+        let (mut out, mut in_section, mut cur_name, mut cur_path) = (Vec::new(), false, None::<String>, None::<String>);
+        let flush = |cur_name: &mut Option<String>, cur_path: &mut Option<String>, out: &mut Vec<(String, PathBuf)>| {
+            let Some(name) = cur_name.take() else { *cur_path = None; return; };
+            let resolved = if let Some(rel) = cur_path.take() {
+                self.manifest_dir.join(rel)
+            } else if section == "bin" {
+                let c1 = self.manifest_dir.join("src/bin").join(format!("{name}.rs"));
+                let c2 = self.manifest_dir.join("src/bin").join(&name).join("main.rs");
+                if c1.is_file() { c1 } else if c2.is_file() { c2 } else { self.manifest_dir.join("src/main.rs") }
+            } else {
+                let c1 = self.manifest_dir.join("tests").join(format!("{name}.rs"));
+                let c2 = self.manifest_dir.join("tests").join(&name).join("main.rs");
+                if c1.is_file() { c1 } else { c2 }
+            };
+            out.push((name, fs::canonicalize(&resolved).unwrap_or(resolved)));
+        };
+        for raw_line in raw.lines() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() { continue; }
+            if line.starts_with('[') && line.ends_with(']') {
+                if in_section { flush(&mut cur_name, &mut cur_path, &mut out); }
+                let inner = line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")).map(|s| s.trim().trim_matches('"').trim_matches('\''));
+                in_section = line == header_match || inner == Some(section);
+                continue;
+            }
+            if in_section && let Some((lhs, rhs)) = line.split_once('=') && let Some(val) = parse_toml_string_value(rhs) {
+                match lhs.trim().trim_matches('"').trim_matches('\'') {
+                    "name" => cur_name = Some(val),
+                    "path" => cur_path = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        if in_section { flush(&mut cur_name, &mut cur_path, &mut out); }
+        out
+    }
+
+    pub fn bin_targets_for_file(&self, path: &Path) -> Vec<(String, String)> {
+        if self.is_integration_test_file(path) { return Vec::new(); }
+        let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let explicit_bins = self.explicit_manifest_targets("bin");
+        let mut matched = Vec::new();
+        for (name, bin_src) in &explicit_bins {
+            if canon_path == *bin_src {
+                matched.push((name.clone(), String::new()));
+            } else if bin_src.file_name().and_then(|s| s.to_str()) == Some("main.rs")
+                && let Some(parent) = bin_src.parent()
+                && parent.file_name().and_then(|s| s.to_str()) != Some("src")
+                && let Ok(rel) = canon_path.strip_prefix(parent)
+            {
+                matched.push((name.clone(), rel_mod_prefix(rel)));
+            }
+        }
+        if !matched.is_empty() { return matched; }
+        let src_dir = self.manifest_dir.join("src");
+        let canon_src_dir = fs::canonicalize(&src_dir).unwrap_or_else(|_| src_dir.clone());
+        let Ok(rel) = canon_path.strip_prefix(&canon_src_dir).or_else(|_| path.strip_prefix(&src_dir)) else { return Vec::new() };
+        if rel == Path::new("main.rs") { return vec![(self.name.clone(), String::new())]; }
+        let comps: Vec<_> = rel.components().collect();
+        if comps.len() >= 2 && comps[0].as_os_str() == "bin" {
+            if comps.len() == 2 {
+                if let Some(stem) = comps[1].as_os_str().to_string_lossy().strip_suffix(".rs") {
+                    return vec![(stem.to_string(), String::new())];
+                }
+            } else {
+                let dir_name = comps[1].as_os_str().to_string_lossy().to_string();
+                let has_main = canon_src_dir.join("bin").join(&dir_name).join("main.rs").is_file()
+                    || src_dir.join("bin").join(&dir_name).join("main.rs").is_file();
+                if has_main {
+                    let sub_rel: PathBuf = comps[2..].iter().collect();
+                    let pref = if sub_rel == Path::new("main.rs") { String::new() } else { rel_mod_prefix(&sub_rel) };
+                    return vec![(dir_name, pref)];
+                }
+            }
+        }
+        if self.is_bin_only {
+            let canon_root = fs::canonicalize(&self.src_root).unwrap_or_else(|_| self.src_root.clone());
+            let primary_name = explicit_bins.iter().find(|(_, src)| *src == canon_root).map(|(n, _)| n.clone()).unwrap_or_else(|| self.name.clone());
+            let prefix = if canon_path == canon_root || rel == Path::new("main.rs") { String::new() } else { rel_mod_prefix(rel) };
+            return vec![(primary_name, prefix)];
+        }
+        Vec::new()
+    }
+
+    pub fn bin_target_and_prefix(&self, path: &Path) -> Option<(String, String)> {
+        self.bin_targets_for_file(path).into_iter().next()
+    }
+
+    pub fn resolve_bin_name_for_exe(&self, abs_src: &Path, exe_stem: &str) -> Option<String> {
+        let candidates = self.bin_targets_for_file(abs_src);
+        if let Some((name, _)) = candidates.iter().find(|(n, _)| n.replace('-', "_") == exe_stem || n == exe_stem) {
+            return Some(name.clone());
+        }
+        (candidates.len() == 1).then(|| candidates[0].0.clone())
+    }
+
     pub fn is_integration_test_file(&self, path: &Path) -> bool {
         let tests_dir = self.manifest_dir.join("tests");
         let canon_tests_dir = fs::canonicalize(&tests_dir).unwrap_or_else(|_| tests_dir.clone());
-        if path.starts_with(&canon_tests_dir) || path.starts_with(&tests_dir) {
-            return true;
-        }
+        if path.starts_with(&canon_tests_dir) || path.starts_with(&tests_dir) { return true; }
         let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.integration_test_files
-            .iter()
-            .any(|p| p == path || fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_path)
+        self.integration_test_files.iter().any(|p| p == path || fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_path)
     }
 
-    /// If `path` belongs to a Cargo integration test target (`tests/<stem>.rs`,
-    /// `tests/<stem>/main.rs`, or a submodule under `tests/<stem>/` when `main.rs` exists),
-    /// returns `Some((target_name, mod_prefix))`.
-    /// Returns `None` for shared helper modules (e.g. `tests/common/mod.rs`) or non-test files.
-    pub fn integration_test_target_and_prefix(&self, path: &Path) -> Option<(String, String)> {
+    pub fn integration_test_targets_for_file(&self, path: &Path) -> Vec<(String, String)> {
+        let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let explicit: Vec<_> = self.explicit_manifest_targets("test").into_iter().filter(|(_, s)| canon_path == *s).map(|(n, _)| (n, String::new())).collect();
+        if !explicit.is_empty() { return explicit; }
         let tests_dir = self.manifest_dir.join("tests");
         let canon_tests_dir = fs::canonicalize(&tests_dir).unwrap_or_else(|_| tests_dir.clone());
-        let rel = path
-            .strip_prefix(&canon_tests_dir)
-            .or_else(|_| path.strip_prefix(&tests_dir))
-            .ok()?;
+        let Ok(rel) = canon_path.strip_prefix(&canon_tests_dir).or_else(|_| path.strip_prefix(&canon_tests_dir)).or_else(|_| path.strip_prefix(&tests_dir)) else { return Vec::new() };
         let comps: Vec<_> = rel.components().collect();
-        if comps.is_empty() {
-            return None;
-        }
+        if comps.is_empty() { return Vec::new(); }
         if comps.len() == 1 {
-            let s = comps[0].as_os_str().to_string_lossy();
-            let stem = s.strip_suffix(".rs")?;
-            return Some((stem.to_string(), String::new()));
+            return comps[0].as_os_str().to_string_lossy().strip_suffix(".rs").map(|s| vec![(s.to_string(), String::new())]).unwrap_or_default();
         }
         let dir_name = comps[0].as_os_str().to_string_lossy().to_string();
-        let has_main = canon_tests_dir.join(&dir_name).join("main.rs").is_file()
-            || tests_dir.join(&dir_name).join("main.rs").is_file();
-        if !has_main {
-            return None;
+        if !(canon_tests_dir.join(&dir_name).join("main.rs").is_file() || tests_dir.join(&dir_name).join("main.rs").is_file()) {
+            return Vec::new();
         }
         let sub_comps = &comps[1..];
         if sub_comps.len() == 1 && sub_comps[0].as_os_str() == "main.rs" {
-            return Some((dir_name, String::new()));
+            return vec![(dir_name, String::new())];
         }
-        let mut parts = Vec::new();
-        for (idx, comp) in sub_comps.iter().enumerate() {
-            let s = comp.as_os_str().to_string_lossy();
-            if idx + 1 == sub_comps.len() {
-                let stem = s.strip_suffix(".rs").unwrap_or(&s);
-                if stem != "mod" {
-                    parts.push(stem.to_string());
-                }
-            } else {
-                parts.push(s.to_string());
-            }
-        }
-        Some((dir_name, parts.join("::")))
+        let sub_rel: PathBuf = sub_comps.iter().collect();
+        vec![(dir_name, rel_mod_prefix(&sub_rel))]
+    }
+
+    pub fn has_ambiguous_integration_test_targets(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.explicit_manifest_targets("test").into_iter().any(|(_, s)| !seen.insert(s))
+    }
+
+    pub fn integration_test_target_and_prefix(&self, path: &Path) -> Option<(String, String)> {
+        let targets = self.integration_test_targets_for_file(path);
+        (targets.len() == 1).then(|| targets.into_iter().next()).flatten()
     }
 }
 
@@ -223,6 +449,72 @@ fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, Stri
 /// `.metadata_never_index` markers) and the per-workspace subdir exist.
 pub fn ensure_cache_dir(ws_root: &Path) -> Result<PathBuf, String> {
     ensure_cache_dir_in_base(&cache_base_dir(), ws_root)
+}
+
+fn rustc_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-o"
+            | "--out-dir"
+            | "--extern"
+            | "-L"
+            | "-C"
+            | "--cfg"
+            | "--check-cfg"
+            | "--edition"
+            | "--crate-name"
+            | "--crate-type"
+            | "--emit"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--cap-lints"
+            | "--sysroot"
+            | "--target"
+            | "-l"
+            | "--remap-path-prefix"
+            | "--diagnostic-width"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "-Z"
+            | "--explain"
+            | "--print"
+    )
+}
+
+fn captured_rustc_root_dir(cap: &CapturedRustc) -> Option<PathBuf> {
+    let mut found: Option<&str> = None;
+    let mut i = 0;
+    while i < cap.args.len() {
+        let arg = cap.args[i].as_str();
+        if rustc_flag_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') && arg.ends_with(".rs") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(arg);
+        }
+        i += 1;
+    }
+    let src = found?;
+    let path = Path::new(src);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cap.cwd.join(path)
+    };
+    let canon = fs::canonicalize(&abs).unwrap_or(abs);
+    canon.parent().map(Path::to_path_buf)
 }
 
 impl WorkspaceState {
@@ -348,17 +640,45 @@ impl WorkspaceState {
             integration_test_files.sort();
             integration_test_files.dedup();
 
+            let mut shared_target_files = BTreeSet::new();
+            let mut has_unresolved_refs = true;
             if include_fingerprints {
+                let mut disc = SourceDiscovery::default();
+                let mut visited = BTreeSet::new();
                 for f in rs_files.iter().chain(integration_test_files.iter()) {
                     let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
                     file_to_crate.insert(canon.clone(), pkg.name.clone());
                     if let Some(st) = read_file_stamp(&canon) {
                         stamps.insert(canon.clone(), st);
                     }
-                    if let Ok(src) = fs::read_to_string(&canon)
+                    if let Ok(src) = fs::read_to_string(&canon) {
+                        if visited.insert(canon.clone()) {
+                            discover_source_refs(&canon, &src, false, &mut visited, &mut disc);
+                        }
+                        if let Ok(fp) = fingerprint_source(&src) {
+                            fingerprints.insert(canon, fp);
+                        }
+                    }
+                }
+                has_unresolved_refs = disc.has_dynamic_include || disc.has_unresolved_path;
+                for extra in disc
+                    .included_files
+                    .into_iter()
+                    .chain(disc.path_attr_files)
+                {
+                    shared_target_files.insert(extra.clone());
+                    file_to_crate
+                        .entry(extra.clone())
+                        .or_insert_with(|| pkg.name.clone());
+                    if let Some(st) = read_file_stamp(&extra) {
+                        stamps.insert(extra.clone(), st);
+                    }
+                    if extra.extension().and_then(|s| s.to_str()) == Some("rs")
+                        && !fingerprints.contains_key(&extra)
+                        && let Ok(src) = fs::read_to_string(&extra)
                         && let Ok(fp) = fingerprint_source(&src)
                     {
-                        fingerprints.insert(canon, fp);
+                        fingerprints.insert(extra, fp);
                     }
                 }
             }
@@ -376,6 +696,8 @@ impl WorkspaceState {
                     rdeps: Vec::new(),
                     rs_files,
                     integration_test_files,
+                    shared_target_files,
+                    has_unresolved_refs,
                 },
             );
         }
@@ -421,62 +743,106 @@ impl WorkspaceState {
     }
 
     pub fn transitive_rdeps(&self, crate_name: &str) -> Vec<String> {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![crate_name.to_string()];
-        while let Some(curr) = stack.pop() {
-            if let Some(info) = self.crates.get(&curr) {
-                for rdep in &info.rdeps {
-                    if visited.insert(rdep.clone()) {
-                        stack.push(rdep.clone());
-                    }
-                }
-            }
-        }
-        visited.into_iter().collect()
+        self.walk_crate_graph(crate_name, |c| &c.rdeps)
     }
 
     pub fn transitive_deps(&self, crate_name: &str) -> Vec<String> {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![crate_name.to_string()];
+        self.walk_crate_graph(crate_name, |c| &c.deps)
+    }
+
+    fn walk_crate_graph(&self, start: &str, edges: fn(&CrateInfo) -> &[String]) -> Vec<String> {
+        let (mut visited, mut stack) = (BTreeSet::new(), vec![start.to_string()]);
         while let Some(curr) = stack.pop() {
             if let Some(info) = self.crates.get(&curr) {
-                for dep in &info.deps {
-                    if visited.insert(dep.clone()) {
-                        stack.push(dep.clone());
-                    }
+                for next in edges(info) {
+                    if visited.insert(next.clone()) { stack.push(next.clone()); }
                 }
             }
         }
         visited.into_iter().collect()
     }
 
-    /// Look up the primary captured `rustc` invocation for `cinfo`, matching `cinfo.lib_name`
-    /// first and falling back to `CARGO_PKG_NAME == cinfo.name`.
     pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {
-        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
-            return Some(cap);
-        }
-        self.rustc_invocations.values().find(|cap| {
-            cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str())
+        self.rustc_invocations.get(&cinfo.lib_name).or_else(|| {
+            self.rustc_invocations.values().find(|cap| cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()))
         })
     }
 
-    /// Return ALL captured `rustc` invocations for `cinfo` (both `lib` and any `[[bin]]` targets
-    /// in the same package) so edits to `src/main.rs` in dual lib+bin crates are always checked.
     pub fn captured_rustc_all_for(&self, cinfo: &CrateInfo) -> Vec<&CapturedRustc> {
         let mut out = Vec::new();
-        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
-            out.push(cap);
-        }
+        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) { out.push(cap); }
         for (k, cap) in &self.rustc_invocations {
-            if k != &cinfo.lib_name
-                && cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str())
-            {
+            if k != &cinfo.lib_name && cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()) {
                 out.push(cap);
             }
         }
         out
     }
+
+    pub fn captured_rustc_for_edited_files(&self, cinfo: &CrateInfo, edited_files: &[PathBuf]) -> Vec<&CapturedRustc> {
+        let all = self.captured_rustc_all_for(cinfo);
+        if all.len() <= 1 || edited_files.is_empty() || cinfo.has_unresolved_refs { return all; }
+        let canon_edited: Vec<PathBuf> = edited_files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
+        if canon_edited.iter().any(|p| cinfo.shared_target_files.contains(p) || cinfo.is_integration_test_file(p)) {
+            return all;
+        }
+        let mut selected = Vec::new();
+        for cap in &all {
+            let Some(root_dir) = captured_rustc_root_dir(cap) else { selected.push(*cap); continue; };
+            if canon_edited.iter().any(|p| p.starts_with(&root_dir)) { selected.push(*cap); }
+        }
+        if selected.is_empty() { all } else { selected }
+    }
+
+    pub(crate) fn collect_extras(&self) -> WorkspaceExtras {
+        let mut extras = WorkspaceExtras::default();
+        for (path, crate_name) in &self.file_to_crate {
+            extras.file_to_crates.entry(path.clone()).or_default().insert(crate_name.clone());
+        }
+        for (crate_name, cinfo) in &self.crates {
+            let (mut disc, mut visited) = (SourceDiscovery::default(), BTreeSet::new());
+            for f in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
+                let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+                extras.file_to_crates.entry(canon.clone()).or_default().insert(crate_name.clone());
+                if visited.insert(canon.clone()) && let Ok(src) = fs::read_to_string(&canon) {
+                    discover_source_refs(&canon, &src, false, &mut visited, &mut disc);
+                }
+            }
+            for inc in disc.included_files {
+                extras.file_to_crates.entry(inc.clone()).or_default().insert(crate_name.clone());
+                extras.included_files.insert(inc);
+            }
+            for pf in disc.path_attr_files {
+                extras.file_to_crates.entry(pf.clone()).or_default().insert(crate_name.clone());
+                extras.path_attr_files.insert(pf);
+            }
+            if disc.has_dynamic_include { extras.dynamic_include_crates.insert(crate_name.clone()); }
+            if disc.has_unresolved_path { extras.unresolved_path_crates.insert(crate_name.clone()); }
+            if cinfo.has_ambiguous_integration_test_targets() {
+                extras.ambiguous_test_target_crates.insert(crate_name.clone());
+            }
+        }
+        extras
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkspaceExtras {
+    pub file_to_crates: BTreeMap<PathBuf, BTreeSet<String>>,
+    pub included_files: BTreeSet<PathBuf>,
+    pub path_attr_files: BTreeSet<PathBuf>,
+    pub dynamic_include_crates: BTreeSet<String>,
+    pub unresolved_path_crates: BTreeSet<String>,
+    pub ambiguous_test_target_crates: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct SourceDiscovery {
+    included_files: BTreeSet<PathBuf>,
+    path_attr_files: BTreeSet<PathBuf>,
+    include_aliases: BTreeSet<String>,
+    has_dynamic_include: bool,
+    has_unresolved_path: bool,
 }
 
 pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -485,19 +851,329 @@ pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
     collect_rs_entries(dir, &mut entries, out)
 }
 
-fn collect_rs_entries(
+fn is_include_macro_path(path: &syn::Path) -> bool {
+    if path.is_ident("include") {
+        return true;
+    }
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    segs.len() >= 2
+        && segs.last().map(String::as_str) == Some("include")
+        && matches!(segs[0].as_str(), "std" | "core")
+}
+
+fn collect_use_rename_pairs(tree: &syn::UseTree, pairs: &mut Vec<(String, String)>) {
+    match tree {
+        syn::UseTree::Path(p) => collect_use_rename_pairs(&p.tree, pairs),
+        syn::UseTree::Rename(r) => {
+            if r.rename != "_" {
+                pairs.push((r.ident.to_string(), r.rename.to_string()));
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_rename_pairs(item, pairs);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct IncludeAliasCollector {
+    pairs: Vec<(String, String)>,
+}
+
+impl<'ast> Visit<'ast> for IncludeAliasCollector {
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        collect_use_rename_pairs(&node.tree, &mut self.pairs);
+        syn::visit::visit_item_use(self, node);
+    }
+}
+
+fn collect_include_aliases(file: &syn::File, out: &mut BTreeSet<String>) {
+    let mut col = IncludeAliasCollector { pairs: Vec::new() };
+    col.visit_file(file);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (orig, alias) in &col.pairs {
+            if (orig == "include" || out.contains(orig)) && out.insert(alias.clone()) {
+                changed = true;
+            }
+        }
+    }
+}
+
+fn token_stream_has_include_bang(
+    stream: proc_macro2::TokenStream,
+    aliases: &BTreeSet<String>,
+) -> bool {
+    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            proc_macro2::TokenTree::Ident(id)
+                if id == "include" || aliases.iter().any(|a| id == a.as_str()) =>
+            {
+                if let Some(proc_macro2::TokenTree::Punct(p)) = tts.get(i + 1)
+                    && p.as_char() == '!'
+                {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(g)
+                if token_stream_has_include_bang(g.stream(), aliases) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_include_refs_in_items(
+    items: &[syn::Item],
     dir: &Path,
-    entries: &mut dyn Iterator<Item = std::io::Result<fs::DirEntry>>,
-    out: &mut Vec<PathBuf>,
+    in_external_tree: bool,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut SourceDiscovery,
+) {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) if m.content.is_some() => {
+                if m.attrs
+                    .iter()
+                    .any(|a| token_stream_has_include_bang(a.to_token_stream(), &out.include_aliases))
+                {
+                    out.has_dynamic_include = true;
+                }
+                if let Some((_, sub)) = &m.content {
+                    collect_include_refs_in_items(sub, dir, in_external_tree, visited, out);
+                }
+            }
+            syn::Item::Macro(m) if m.ident.is_none() && is_include_macro_path(&m.mac.path) => {
+                if m.attrs
+                    .iter()
+                    .any(|a| token_stream_has_include_bang(a.to_token_stream(), &out.include_aliases))
+                {
+                    out.has_dynamic_include = true;
+                }
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(m.mac.tokens.clone()) {
+                    let target = dir.join(lit.value());
+                    if !target.is_file() {
+                        out.has_dynamic_include = true;
+                        continue;
+                    }
+                    let canon = fs::canonicalize(&target).unwrap_or(target);
+                    out.included_files.insert(canon.clone());
+                    if visited.insert(canon.clone()) {
+                        if let Ok(nested_src) = fs::read_to_string(&canon) {
+                            if syn::parse_file(&nested_src).is_ok() {
+                                discover_source_refs(
+                                    &canon,
+                                    &nested_src,
+                                    in_external_tree,
+                                    visited,
+                                    out,
+                                );
+                            } else {
+                                out.has_dynamic_include = true;
+                            }
+                        } else {
+                            out.has_dynamic_include = true;
+                        }
+                    }
+                } else {
+                    out.has_dynamic_include = true;
+                }
+            }
+            _ => {
+                if token_stream_has_include_bang(item.to_token_stream(), &out.include_aliases) {
+                    out.has_dynamic_include = true;
+                }
+            }
+        }
+    }
+}
+
+enum ParsedPathAttr {
+    Literal(String),
+    Dynamic,
+}
+
+fn extract_cfg_attr_path_attrs(
+    tokens: proc_macro2::TokenStream,
+    out: &mut Vec<ParsedPathAttr>,
+) {
+    let tts: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    let Some(first_comma) = tts
+        .iter()
+        .position(|t| matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ','))
+    else {
+        return;
+    };
+    let mut start = first_comma + 1;
+    while start < tts.len() {
+        let mut end = start;
+        while end < tts.len()
+            && !matches!(&tts[end], proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')
+        {
+            end += 1;
+        }
+        let slice = &tts[start..end];
+        if let Some(proc_macro2::TokenTree::Ident(id)) = slice.first() {
+            if id == "cfg_attr" {
+                if let [_, proc_macro2::TokenTree::Group(g)] = slice {
+                    extract_cfg_attr_path_attrs(g.stream(), out);
+                }
+            } else if id == "path" {
+                if let [_, proc_macro2::TokenTree::Punct(eq), val] = slice
+                    && eq.as_char() == '='
+                    && let Ok(lit) = syn::parse2::<syn::LitStr>(val.clone().into())
+                {
+                    out.push(ParsedPathAttr::Literal(lit.value()));
+                } else {
+                    out.push(ParsedPathAttr::Dynamic);
+                }
+            }
+        }
+        start = end + 1;
+    }
+}
+
+fn extract_path_attrs(attrs: &[syn::Attribute]) -> Vec<ParsedPathAttr> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("path") {
+            match &attr.meta {
+                syn::Meta::NameValue(nv) => {
+                    if let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) = &nv.value
+                    {
+                        out.push(ParsedPathAttr::Literal(s.value()));
+                    } else {
+                        out.push(ParsedPathAttr::Dynamic);
+                    }
+                }
+                _ => out.push(ParsedPathAttr::Dynamic),
+            }
+        } else if attr.path().is_ident("cfg_attr")
+            && let syn::Meta::List(ml) = &attr.meta
+        {
+            extract_cfg_attr_path_attrs(ml.tokens.clone(), &mut out);
+        }
+    }
+    out
+}
+
+fn join_mod_ident_dir(base: &Path, ident: &syn::Ident) -> PathBuf {
+    let mut name = String::new();
+    let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{ident}"));
+    base.join(name)
+}
+
+fn resolve_external_mod_file(
+    mod_dir: &Path,
+    file_dir: &Path,
+    ident: &syn::Ident,
+) -> Option<PathBuf> {
+    let mut name = String::new();
+    let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{ident}"));
+    let mut rs_name = String::with_capacity(name.len() + 3);
+    rs_name.push_str(&name);
+    rs_name.push_str(".rs");
+    let candidates = [
+        mod_dir.join(&rs_name),
+        mod_dir.join(&name).join("mod.rs"),
+        file_dir.join(&rs_name),
+        file_dir.join(&name).join("mod.rs"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn collect_path_attr_refs_in_items(
+    items: &[syn::Item],
+    file_dir: &Path,
+    mod_dir: &Path,
+    in_external_tree: bool,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut SourceDiscovery,
+) {
+    for item in items {
+        let syn::Item::Mod(m) = item else { continue };
+        let path_attrs = extract_path_attrs(&m.attrs);
+        if !path_attrs.is_empty() {
+            for pa in path_attrs {
+                match pa {
+                    ParsedPathAttr::Dynamic => out.has_unresolved_path = true,
+                    ParsedPathAttr::Literal(rel) => {
+                        if let Some((_, sub)) = &m.content {
+                            if let Some(next_dir) = [mod_dir, file_dir].into_iter().map(|b| b.join(&rel)).find(|p| p.is_dir()) {
+                                collect_path_attr_refs_in_items(sub, &next_dir, &next_dir, true, visited, out);
+                            } else {
+                                out.has_unresolved_path = true;
+                            }
+                        } else if let Some(target) = [mod_dir, file_dir].into_iter().map(|b| b.join(&rel)).find(|p| p.is_file()) {
+                            let canon = fs::canonicalize(&target).unwrap_or(target);
+                            out.path_attr_files.insert(canon.clone());
+                            if visited.insert(canon.clone()) && let Ok(nested_src) = fs::read_to_string(&canon) {
+                                discover_source_refs(&canon, &nested_src, true, visited, out);
+                            }
+                        } else {
+                            out.has_unresolved_path = true;
+                        }
+                    }
+                }
+            }
+        } else if let Some((_, sub)) = &m.content {
+            let next_mod_dir = join_mod_ident_dir(mod_dir, &m.ident);
+            collect_path_attr_refs_in_items(sub, file_dir, &next_mod_dir, in_external_tree, visited, out);
+        } else if in_external_tree {
+            if let Some(target) = resolve_external_mod_file(mod_dir, file_dir, &m.ident) {
+                let canon = fs::canonicalize(&target).unwrap_or(target);
+                out.path_attr_files.insert(canon.clone());
+                if visited.insert(canon.clone()) && let Ok(nested_src) = fs::read_to_string(&canon) {
+                    discover_source_refs(&canon, &nested_src, true, visited, out);
+                }
+            } else {
+                out.has_unresolved_path = true;
+            }
+        }
+    }
+}
+
+fn discover_source_refs(
+    path: &Path, src: &str, in_external_tree: bool, visited: &mut BTreeSet<PathBuf>, out: &mut SourceDiscovery,
+) {
+    let Some(dir) = path.parent() else { return };
+    let Ok(parsed) = syn::parse_file(src) else {
+        if let Ok(ts) = src.parse::<proc_macro2::TokenStream>() && token_stream_has_include_bang(ts, &out.include_aliases) {
+            out.has_dynamic_include = true;
+        }
+        return;
+    };
+    collect_include_aliases(&parsed, &mut out.include_aliases);
+    if parsed.attrs.iter().any(|a| token_stream_has_include_bang(a.to_token_stream(), &out.include_aliases)) {
+        out.has_dynamic_include = true;
+    }
+    collect_include_refs_in_items(&parsed.items, dir, in_external_tree, visited, out);
+    let mod_dir = match path.file_stem().and_then(|s| s.to_str()) {
+        Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
+        Some(stem) => {
+            let sub = dir.join(stem);
+            if sub.is_dir() { sub } else { dir.to_path_buf() }
+        }
+    };
+    collect_path_attr_refs_in_items(&parsed.items, dir, &mod_dir, in_external_tree, visited, out);
+}
+
+fn collect_rs_entries(
+    dir: &Path, entries: &mut dyn Iterator<Item = std::io::Result<fs::DirEntry>>, out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     for entry in entries {
-        let p = entry
-            .map_err(|e| format!("read entry in {}: {e}", dir.display()))?
-            .path();
-        if p.metadata()
-            .map_err(|e| format!("{}: {e}", p.display()))?
-            .is_dir()
-        {
+        let p = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?.path();
+        if p.metadata().map_err(|e| format!("{}: {e}", p.display()))?.is_dir() {
             collect_rs_files(&p, out)?;
         } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(p);
@@ -507,222 +1183,4 @@ fn collect_rs_entries(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discover_structure_includes_ffi_libraries() {
-        let root = std::env::temp_dir().join(format!("carnage-ffi-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = ['ffi', 'dynamic']",
-        )
-        .unwrap();
-        for (name, kind) in [("ffi", "staticlib"), ("dynamic", "cdylib")] {
-            let dir = root.join(name);
-            fs::create_dir_all(dir.join("src")).unwrap();
-            fs::write(
-                dir.join("Cargo.toml"),
-                format!(
-                    "[package]\nname = '{name}'\nversion = '0.1.0'\n[lib]\ncrate-type = ['{kind}']"
-                ),
-            )
-            .unwrap();
-            fs::write(dir.join("src/lib.rs"), "").unwrap();
-        }
-        let state = WorkspaceState::discover_structure(&root);
-        fs::remove_dir_all(&root).unwrap();
-        let state = state.unwrap();
-        for name in ["ffi", "dynamic"] {
-            let info = &state.crates[name];
-            assert!(!info.is_bin_only);
-            assert_eq!(info.src_root, state.root.join(name).join("src/lib.rs"));
-            assert!(info.rs_files.contains(&info.src_root));
-        }
-    }
-
-    #[test]
-    fn source_walk_reports_failed_entry() {
-        let mut entries = std::iter::once(Err(std::io::Error::other("entry failed")));
-        let error =
-            collect_rs_entries(Path::new("src"), &mut entries, &mut Vec::new()).unwrap_err();
-        assert_eq!(error, "read entry in src: entry failed");
-    }
-
-    #[test]
-    fn source_walk_reports_unreadable_directory() {
-        assert!(collect_rs_files(Path::new(file!()), &mut Vec::new()).is_err());
-    }
-
-    #[test]
-    fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
-        let mut env = BTreeMap::new();
-        env.insert("CARGO_PKG_NAME".into(), "cli".into());
-        env.insert("CARGO_PKG_VERSION".into(), "0.1.0".into());
-
-        let mut rustc_invocations = BTreeMap::new();
-        rustc_invocations.insert(
-            "bazel_rs".into(),
-            CapturedRustc {
-                rustc: "rustc".into(),
-                args: vec!["--crate-name".into(), "bazel_rs".into()],
-                env,
-                cwd: PathBuf::from("."),
-            },
-        );
-
-        let state = WorkspaceState {
-            root: PathBuf::from("."),
-            target_dir: PathBuf::from("target"),
-            crates: BTreeMap::new(),
-            file_to_crate: BTreeMap::new(),
-            fingerprints: BTreeMap::new(),
-            stamps: BTreeMap::new(),
-            rustc_invocations,
-        };
-
-        let cinfo = CrateInfo {
-            name: "cli".into(),
-            lib_name: "cli".into(),
-            edition: "2021".into(),
-            manifest_dir: PathBuf::from("crates/cli"),
-            src_root: PathBuf::from("crates/cli/src/main.rs"),
-            is_bin_only: true,
-            deps: Vec::new(),
-            rdeps: Vec::new(),
-            rs_files: Vec::new(),
-            integration_test_files: Vec::new(),
-        };
-
-        let cap = state
-            .captured_rustc_for(&cinfo)
-            .expect("should match via CARGO_PKG_NAME");
-        assert_eq!(
-            cap.env.get("CARGO_PKG_VERSION").map(String::as_str),
-            Some("0.1.0")
-        );
-    }
-
-    #[test]
-    fn resolve_cache_base_dir_precedence() {
-        let tmp = PathBuf::from("/tmp/fallback");
-        assert_eq!(
-            resolve_cache_base_dir(Some("/custom"), Some("/xdg"), Some("/home/u"), tmp.clone()),
-            PathBuf::from("/custom")
-        );
-        assert_eq!(
-            resolve_cache_base_dir(Some(""), Some("/xdg"), Some("/home/u"), tmp.clone()),
-            PathBuf::from("/xdg/carnage")
-        );
-        assert_eq!(
-            resolve_cache_base_dir(None, Some(""), Some("/home/u"), tmp.clone()),
-            PathBuf::from("/home/u/.cache/carnage")
-        );
-        assert_eq!(
-            resolve_cache_base_dir(None, None, Some(""), tmp.clone()),
-            PathBuf::from("/tmp/fallback/carnage")
-        );
-        assert_eq!(
-            resolve_cache_base_dir(None, None, None, tmp),
-            PathBuf::from("/tmp/fallback/carnage")
-        );
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_types)]
-    fn ensure_cache_dir_creates_markers_and_matches_socket_hash() {
-        let uniq = format!(
-            "carnage-cache-marker-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let base = std::env::temp_dir().join(&uniq).join("cache-base");
-        let ws = std::env::temp_dir().join(&uniq).join("ws");
-        fs::create_dir_all(&ws).unwrap();
-
-        let ws_cache = ensure_cache_dir_in_base(&base, &ws).unwrap();
-        assert!(ws_cache.is_dir());
-
-        let tag_path = base.join("CACHEDIR.TAG");
-        assert!(tag_path.is_file());
-        let tag_contents = fs::read_to_string(&tag_path).unwrap();
-        assert_eq!(tag_contents, CACHEDIR_TAG_CONTENT);
-
-        let no_index = base.join(".metadata_never_index");
-        assert!(no_index.is_file());
-        assert_eq!(fs::read(&no_index).unwrap(), b"");
-
-        // Verify socket_path and cache_dir agree on the exact same 16-hex workspace hash.
-        let hash = workspace_hash(&ws);
-        assert_eq!(hash.len(), 16);
-        assert_eq!(
-            ws_cache.file_name().and_then(|s| s.to_str()),
-            Some(hash.as_str())
-        );
-        let sock = crate::daemon::socket_path(&ws);
-        assert_eq!(
-            sock.file_name().and_then(|s| s.to_str()),
-            Some(format!("carnage-{hash}.sock").as_str())
-        );
-
-        // Also exercise public ensure_cache_dir directly and verify markers in the real base dir.
-        let real_ws_cache = ensure_cache_dir(&ws).unwrap();
-        assert!(real_ws_cache.is_dir());
-        assert!(cache_base_dir().join("CACHEDIR.TAG").is_file());
-        assert!(cache_base_dir().join(".metadata_never_index").is_file());
-        assert!(!ws.join(".carnage").exists());
-
-        let _ = fs::remove_dir_all(&real_ws_cache);
-        let _ = fs::remove_dir_all(std::env::temp_dir().join(&uniq));
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_types)]
-    fn workspace_state_save_is_atomic_and_leaves_no_tmp_files() {
-        let uniq = format!(
-            "carnage-atomic-save-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(&ws).unwrap();
-
-        let state = WorkspaceState {
-            root: ws.clone(),
-            target_dir: ws.join("target"),
-            crates: BTreeMap::new(),
-            file_to_crate: BTreeMap::new(),
-            fingerprints: BTreeMap::new(),
-            stamps: BTreeMap::new(),
-            rustc_invocations: BTreeMap::new(),
-        };
-
-        state.save().unwrap();
-        let dir = cache_dir(&ws);
-        assert!(dir.join("state.json").is_file());
-        assert!(!ws.join(".carnage").exists());
-
-        // Ensure no leftover `.tmp` files exist in the cache dir.
-        let leftovers: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.contains(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
-
-        // Round-trip load succeeds.
-        let loaded = WorkspaceState::load_cached(&ws).expect("should load saved state");
-        assert_eq!(loaded.root, ws);
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&ws);
-    }
-}
+mod tests;

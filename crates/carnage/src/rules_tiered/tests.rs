@@ -655,7 +655,15 @@ struct BadCounters {
 }
 
 #[repr(align(128))]
+struct PaddedCounter(AtomicU64);
+
 struct GoodCounters {
+    rx: PaddedCounter,
+    tx: PaddedCounter,
+}
+
+#[repr(align(128))]
+struct OuterAlignedOnlyCounters {
     rx: AtomicU64,
     tx: AtomicU64,
 }
@@ -692,6 +700,7 @@ mod tests {
         .collect();
 
     assert!(rules.contains("BadCounters::unpadded_shared_atomic"));
+    assert!(rules.contains("OuterAlignedOnlyCounters::unpadded_shared_atomic"));
     assert!(!rules.contains("GoodCounters::unpadded_shared_atomic"));
     assert!(rules.contains("BadCatalog::boxed_collection"));
     assert!(rules.contains("hot_bad::clock_in_loop"));
@@ -1094,5 +1103,362 @@ fn core_long_fn_enforces_tigerstyle_cap_only_in_pure_core() {
             }
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn vendor_simd_and_unpadded_shared_atomic_calibration() {
+    let src = r#"
+use std::arch::x86_64::{_mm256_cmpeq_epi8, __m256i, __cpuid};
+use std::arch as isa;
+use core::arch::asm;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Mutex;
+
+struct CompletionSlot {
+    done: AtomicBool,
+    value: AtomicU64,
+}
+
+#[repr(align(128))]
+struct OuterAlignedOnlySlot {
+    done: AtomicBool,
+    value: AtomicU64,
+}
+
+#[repr(C)]
+struct PaddedSlot {
+    done: AtomicBool,
+    _pad: [u8; 128],
+    value: AtomicU64,
+}
+
+struct CachePaddedSlot {
+    done: CachePadded<AtomicBool>,
+    value: CachePadded<AtomicU64>,
+}
+
+struct SharedPool {
+    queue: Mutex<u64>,
+    workers: Mutex<u64>,
+}
+
+fn scalar_cpuid_only() {
+    unsafe {
+        let _ = std::arch::x86_64::__cpuid(0);
+        let _ = isa::x86_64::__cpuid(1);
+        let _ = __cpuid(2);
+    }
+}
+
+fn aliased_simd_call() {
+    unsafe {
+        let _ = isa::x86_64::_mm256_setzero_si256();
+    }
+}
+"#;
+    let parsed = syn::parse_file(src).unwrap();
+    let findings = audit_hot_file("demo_hot", "src/lib.rs", &parsed);
+    let pairs: BTreeSet<(String, String)> = findings
+        .iter()
+        .map(|f| (f.item.clone(), f.rule.to_string()))
+        .collect();
+    assert!(
+        pairs.contains(&("<module>".into(), "vendor_simd".into())),
+        "expected vendor_simd on top-level SIMD import: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("aliased_simd_call".into(), "vendor_simd".into())),
+        "expected vendor_simd via `use std::arch as isa` alias: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("scalar_cpuid_only".into(), "vendor_simd".into())),
+        "scalar __cpuid must not emit vendor_simd: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("CompletionSlot".into(), "unpadded_shared_atomic".into())),
+        "unpadded AtomicBool+AtomicU64 struct must emit unpadded_shared_atomic (no blanket suppression): {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&(
+            "OuterAlignedOnlySlot".into(),
+            "unpadded_shared_atomic".into()
+        )),
+        "outer #[repr(align(128))] cannot separate adjacent atomics inside a struct: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("PaddedSlot".into(), "unpadded_shared_atomic".into())),
+        "#[repr(C)] struct with explicit cache-line padding between atomics must not emit unpadded_shared_atomic: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("CachePaddedSlot".into(), "unpadded_shared_atomic".into())),
+        "per-field CachePadded<Atomic*> struct must not emit unpadded_shared_atomic: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("SharedPool".into(), "unpadded_shared_atomic".into())),
+        "multi-Mutex struct must still emit unpadded_shared_atomic: {pairs:?}"
+    );
+}
+
+#[test]
+fn vendor_simd_ignores_cpuid_only_import() {
+    let src = r#"
+use std::arch::x86_64::{__cpuid, __cpuid_count, CpuidResult};
+use core::arch::asm;
+
+fn probe() -> CpuidResult {
+    unsafe { __cpuid(0) }
+}
+"#;
+    let parsed = syn::parse_file(src).unwrap();
+    let findings = audit_hot_file("demo_cpuid", "src/lib.rs", &parsed);
+    assert!(
+        findings.iter().all(|f| f.rule != "vendor_simd"),
+        "cpuid-only and asm imports must not emit vendor_simd: {findings:?}"
+    );
+}
+
+#[test]
+fn live_catches_mutex_around_mpsc_receiver_in_structs_tuples_and_locals_ignoring_oneshot_watch_broadcast() {
+    let src = r#"
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
+use tokio::sync::{broadcast, oneshot, watch};
+
+struct BadPool {
+    receive: Arc<Mutex<mpsc::Receiver<u64>>>,
+}
+
+struct BadTuple(u64, Mutex<mpsc::Receiver<u8>>);
+
+struct BadNestedTuple {
+    pair: (u64, Arc<Mutex<mpsc::Receiver<u8>>>),
+}
+
+struct GoodNonMpsc {
+    one: Mutex<oneshot::Receiver<u8>>,
+    watched: Mutex<watch::Receiver<u64>>,
+    bcast: Mutex<broadcast::Receiver<u64>>,
+    flights: Mutex<HashMap<u64, watch::Receiver<u64>>>,
+}
+
+fn bad_local_mpsc() {
+    let (_tx, inbox) = mpsc::channel::<u64>();
+    let _wrapped = Arc::new(Mutex::new(inbox));
+}
+
+fn bad_local_sync_channel() {
+    use std::sync::mpsc::sync_channel;
+    let (_tx, rx) = sync_channel::<u64>(8);
+    let _wrapped = Arc::new(Mutex::new(rx));
+}
+
+fn good_local_oneshot_watch_broadcast() {
+    let (_tx1, rx1) = oneshot::channel::<u8>();
+    let _m1 = Mutex::new(rx1);
+    let (_tx2, rx2) = watch::channel(0u8);
+    let _m2 = Mutex::new(rx2);
+    let (_tx3, rx3) = broadcast::channel::<u8>(4);
+    let _m3 = Mutex::new(rx3);
+}
+"#;
+    let keys = pack_keys(
+        src,
+        TieredOptions {
+            live: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        keys.contains("live lib.rs::BadPool::mutex_around_mpsc_receiver"),
+        "missing BadPool: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::BadTuple::mutex_around_mpsc_receiver"),
+        "missing BadTuple: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::BadNestedTuple::mutex_around_mpsc_receiver"),
+        "missing BadNestedTuple: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_local_mpsc::mutex_around_mpsc_receiver"),
+        "missing bad_local_mpsc: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_local_sync_channel::mutex_around_mpsc_receiver"),
+        "missing bad_local_sync_channel: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("GoodNonMpsc")),
+        "oneshot/watch/broadcast struct fields must not trigger: {keys:?}"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.contains("good_local_oneshot_watch_broadcast")),
+        "oneshot/watch/broadcast local Mutex::new(rx) must not trigger: {keys:?}"
+    );
+}
+
+#[test]
+fn live_catches_mutex_around_renamed_mpsc_module_alias() {
+    let src = r#"
+use std::sync::{Arc, Mutex, mpsc as chan};
+use tokio::sync::mpsc as mq;
+use tokio::sync::oneshot as os;
+
+struct AliasedStruct {
+    inbox: Arc<Mutex<chan::Receiver<u64>>>,
+}
+
+struct AliasedTokioStruct {
+    inbox: Mutex<mq::UnboundedReceiver<u8>>,
+}
+
+struct AliasedOneshotOk {
+    done: Mutex<os::Receiver<u8>>,
+}
+
+fn bad_aliased_mpsc_local() {
+    let (_tx, rx) = chan::channel::<u64>();
+    let _guard = Arc::new(Mutex::new(rx));
+}
+
+fn bad_aliased_sync_channel_local() {
+    let (_tx, rx) = chan::sync_channel::<u64>(4);
+    let _guard = Mutex::new(rx);
+}
+
+fn bad_aliased_reimported_mpsc_glob() {
+    use chan::*;
+    let (_tx, rx) = channel::<u64>();
+    let _guard = Mutex::new(rx);
+}
+
+fn good_aliased_oneshot_local() {
+    let (_tx, rx) = os::channel::<u8>();
+    let _guard = Mutex::new(rx);
+}
+"#;
+    let keys = pack_keys(
+        src,
+        TieredOptions {
+            live: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        keys.contains("live lib.rs::AliasedStruct::mutex_around_mpsc_receiver"),
+        "renamed mpsc struct field must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::AliasedTokioStruct::mutex_around_mpsc_receiver"),
+        "renamed tokio mpsc struct field must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_aliased_mpsc_local::mutex_around_mpsc_receiver"),
+        "Mutex::new(rx) from renamed `use std::sync::mpsc as chan` must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_aliased_sync_channel_local::mutex_around_mpsc_receiver"),
+        "Mutex::new(rx) from chan::sync_channel must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_aliased_reimported_mpsc_glob::mutex_around_mpsc_receiver"),
+        "Mutex::new(rx) from glob import of aliased mpsc module must be caught: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("AliasedOneshotOk")),
+        "aliased oneshot struct must not trigger: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("good_aliased_oneshot_local")),
+        "aliased oneshot local must not trigger: {keys:?}"
+    );
+}
+
+#[test]
+fn live_catches_mutex_around_mpsc_self_rename_alias() {
+    let src = r#"
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self as chan};
+use tokio::sync::oneshot::{self as os};
+
+struct SelfAliasedStruct {
+    inbox: Arc<Mutex<chan::Receiver<u64>>>,
+}
+
+struct SelfAliasedOneshotOk {
+    done: Mutex<os::Receiver<u8>>,
+}
+
+fn bad_self_aliased_mpsc_local() {
+    let (_tx, rx) = chan::channel::<u64>();
+    let _guard = Arc::new(Mutex::new(rx));
+}
+
+fn good_self_aliased_oneshot_local() {
+    let (_tx, rx) = os::channel::<u8>();
+    let _guard = Mutex::new(rx);
+}
+"#;
+    let keys = pack_keys(
+        src,
+        TieredOptions {
+            live: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        keys.contains("live lib.rs::SelfAliasedStruct::mutex_around_mpsc_receiver"),
+        "mpsc::{{self as chan}} struct field must be caught: {keys:?}"
+    );
+    assert!(
+        keys.contains("live lib.rs::bad_self_aliased_mpsc_local::mutex_around_mpsc_receiver"),
+        "mpsc::{{self as chan}} chan::channel() local must be caught: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("SelfAliasedOneshotOk")),
+        "oneshot::{{self as os}} struct must not trigger: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("good_self_aliased_oneshot_local")),
+        "oneshot::{{self as os}} local must not trigger: {keys:?}"
+    );
+}
+
+#[test]
+fn unpadded_shared_atomic_requires_128_byte_cache_line_pad() {
+    let src = r#"
+use std::sync::atomic::AtomicU64;
+
+#[repr(C)]
+struct Underpadded64 {
+    a: AtomicU64,
+    _pad: [u8; 64],
+    b: AtomicU64,
+}
+
+#[repr(C)]
+struct Padded128 {
+    a: AtomicU64,
+    _pad: [u8; 128],
+    b: AtomicU64,
+}
+"#;
+    let parsed = syn::parse_file(src).unwrap();
+    let findings = audit_hot_file("demo_hot", "src/lib.rs", &parsed);
+    let pairs: BTreeSet<(String, String)> = findings
+        .iter()
+        .map(|f| (f.item.clone(), f.rule.to_string()))
+        .collect();
+    assert!(
+        pairs.contains(&("Underpadded64".into(), "unpadded_shared_atomic".into())),
+        "64-byte pad is insufficient on 128-byte cache lines: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("Padded128".into(), "unpadded_shared_atomic".into())),
+        "128-byte pad separates adjacent atomics cleanly: {pairs:?}"
     );
 }

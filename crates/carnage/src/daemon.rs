@@ -10,7 +10,10 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::callgraph::{CallGraph, SymbolIndex, file_mod_prefix, impacted_crates_for_symbol_diff};
+use crate::callgraph::{
+    CallGraph, SymbolIndex, TestId, TestTarget, collect_unresolved_test_macro_crates,
+    file_mod_prefix, impacted_crates_for_symbol_diff,
+};
 use crate::check::{
     CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_with_color,
     run_direct_rustc_check_with_color,
@@ -346,8 +349,8 @@ struct ScanChanges {
     edited_crates: Vec<String>,
     /// (qual_fn_name, file_path, new_body_hash)
     changed_fn_details: Vec<(String, PathBuf, String)>,
-    /// (crate_name, test_target, libtest_path, callgraph_qualified)
-    changed_tests: Vec<(String, Option<String>, String, String)>,
+    /// (crate_name, target, libtest_path, callgraph_qualified)
+    changed_tests: Vec<(String, TestTarget, String, String)>,
     fallback: Option<String>,
 }
 
@@ -716,7 +719,15 @@ struct ResidentWorker {
     started_at: Instant,
     state: WorkspaceState,
     stamps: BTreeMap<PathBuf, FileStamp>,
+    cargo_config_hashes: BTreeMap<PathBuf, [u8; 32]>,
     callgraph: CallGraph,
+    file_to_crates: BTreeMap<PathBuf, BTreeSet<String>>,
+    included_files: BTreeSet<PathBuf>,
+    path_attr_files: BTreeSet<PathBuf>,
+    dynamic_include_crates: BTreeSet<String>,
+    unresolved_path_crates: BTreeSet<String>,
+    ambiguous_test_target_crates: BTreeSet<String>,
+    unresolved_test_macro_crates: BTreeSet<String>,
     /// Exported symbol hashes + reverse crate refs for Salsa-style early cutoff on signature edits.
     symbols: SymbolIndex,
     clif: CraneliftCache,
@@ -745,8 +756,12 @@ impl ResidentWorker {
 
         let state = WorkspaceState::discover(&root)?;
         state.save()?;
-        let stamps = collect_stamps(&state);
+        let extras = state.collect_extras();
+        let stamps = collect_stamps(&state, &extras.file_to_crates);
+        let cargo_config_hashes =
+            crate::workspace::snapshot_cargo_configs(&root, &state.crates);
         let callgraph = CallGraph::build(&state);
+        let unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&state);
         let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
         let (driver, driver_issue) = match DriverClient::spawn(&root, &scratch_dir) {
@@ -759,7 +774,15 @@ impl ResidentWorker {
             started_at: Instant::now(),
             state,
             stamps,
+            cargo_config_hashes,
             callgraph,
+            file_to_crates: extras.file_to_crates,
+            included_files: extras.included_files,
+            path_attr_files: extras.path_attr_files,
+            dynamic_include_crates: extras.dynamic_include_crates,
+            unresolved_path_crates: extras.unresolved_path_crates,
+            ambiguous_test_target_crates: extras.ambiguous_test_target_crates,
+            unresolved_test_macro_crates,
             symbols,
             clif,
             hot_runner: None,
@@ -800,8 +823,19 @@ impl ResidentWorker {
         }
     }
 
+    /// Invalidate any loaded or in-flight `HotRunner` harness so stale compiled test or
+    /// production bodies can never execute on a subsequent hot-patch run.
+    fn invalidate_hot_runner(&mut self) {
+        self.hot_runner = None;
+        self.hot_runner_error = None;
+        self.hot_runner_rx = None;
+    }
+
     /// Spawn a background thread to compile & load `HotRunner` without blocking daemon startup.
     fn start_hot_runner_build(&mut self) {
+        if let Some(handle) = self.hot_runner_thread.take() {
+            let _ = handle.join();
+        }
         let state_clone = self.state.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.hot_runner_rx = Some(rx);
@@ -901,27 +935,79 @@ impl ResidentWorker {
         Some(closure)
     }
 
+    /// True if any crate inside `scope` (or any workspace crate for workspace scope) belongs
+    /// to `crates`.
+    fn scope_intersects(&self, scope: &TestScope, crates: &BTreeSet<String>) -> bool {
+        if crates.is_empty() {
+            return false;
+        }
+        match self.scope_closure(scope) {
+            Some(closure) => closure.iter().any(|c| crates.contains(c)),
+            None => true,
+        }
+    }
+
+    fn cargo_config_changed(&self) -> bool {
+        crate::workspace::snapshot_cargo_configs(&self.root, &self.state.crates)
+            != self.cargo_config_hashes
+    }
+
+    /// Refresh call graph, workspace extras, and macro audit after absorbing body-only or
+    /// test-only edits so newly added callees, includes, or macros are never missed on
+    /// subsequent edits (NEW P0 stale call graph fix).
+    fn refresh_analysis_after_edit(&mut self) {
+        let extras = self.state.collect_extras();
+        for p in extras.file_to_crates.keys() {
+            if !self.stamps.contains_key(p)
+                && let Some(st) = read_stamp(p)
+            {
+                self.stamps.insert(p.clone(), st);
+            }
+        }
+        self.file_to_crates = extras.file_to_crates;
+        self.included_files = extras.included_files;
+        self.path_attr_files = extras.path_attr_files;
+        self.dynamic_include_crates = extras.dynamic_include_crates;
+        self.unresolved_path_crates = extras.unresolved_path_crates;
+        self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&self.state);
+        self.callgraph = CallGraph::build(&self.state);
+        self.enrich_callgraph_from_driver();
+    }
+
     /// Fast synchronous refresh after a fallback check/test when no files were
     /// added/deleted and Cargo manifests did not change: only re-fingerprints
     /// the files whose `(mtime, len)` actually changed, skipping `cargo metadata`
     /// and re-parsing all unchanged workspace files. Falls back to `refresh_full()`
     /// if any manifest changed, any file disappeared, or any parse fails.
     fn refresh_after_fallback(&mut self) -> Result<Vec<String>, String> {
-        let mut changed_files: Vec<(PathBuf, String)> = Vec::new();
-        for (path, crate_name) in &self.state.file_to_crate {
+        if self.cargo_config_changed() {
+            return self.refresh_full();
+        }
+        let mut changed_files: Vec<(PathBuf, BTreeSet<String>)> = Vec::new();
+        for (path, owners) in &self.file_to_crates {
             let Some(new_stamp) = read_stamp(path) else {
                 return self.refresh_full();
             };
             if self.stamps.get(path) != Some(&new_stamp) {
-                changed_files.push((path.clone(), crate_name.clone()));
+                changed_files.push((path.clone(), owners.clone()));
             }
         }
-        // If no tracked .rs file changed (e.g. Cargo.toml edit or new file), do a full discovery.
-        if changed_files.is_empty() {
+        // If no tracked .rs file changed (e.g. Cargo.toml edit or new file), or if any
+        // non-.rs / `include!`-referenced / `#[path]` / multi-crate shared file changed,
+        // do a full discovery so included file graphs and stamps stay exact.
+        if changed_files.is_empty()
+            || changed_files.iter().any(|(p, owners)| {
+                owners.len() > 1
+                    || p.extension().and_then(|s| s.to_str()) != Some("rs")
+                    || self.included_files.contains(p)
+                    || self.path_attr_files.contains(p)
+            })
+        {
             return self.refresh_full();
         }
         let mut changed_crates: Vec<String> = Vec::new();
-        for (path, crate_name) in &changed_files {
+        for (path, owners) in &changed_files {
             let Ok(src) = fs::read_to_string(path) else {
                 return self.refresh_full();
             };
@@ -933,28 +1019,52 @@ impl ResidentWorker {
             };
             self.state.fingerprints.insert(path.clone(), fp);
             self.stamps.insert(path.clone(), stamp);
-            if !changed_crates.contains(crate_name) {
-                changed_crates.push(crate_name.clone());
+            for crate_name in owners {
+                if !changed_crates.contains(crate_name) {
+                    changed_crates.push(crate_name.clone());
+                }
             }
         }
-        // Only rebuild lightweight callgraph/symbols when needed; hot_runner rebuilds async.
+        // Rebuild lightweight callgraph/extras/symbols; hot_runner rebuilds async.
+        let extras = self.state.collect_extras();
+        self.file_to_crates = extras.file_to_crates;
+        self.included_files = extras.included_files;
+        self.path_attr_files = extras.path_attr_files;
+        self.dynamic_include_crates = extras.dynamic_include_crates;
+        self.unresolved_path_crates = extras.unresolved_path_crates;
+        self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&self.state);
         self.callgraph = CallGraph::build(&self.state);
         self.symbols = SymbolIndex::build(&self.state);
-        self.hot_runner = None;
-        self.hot_runner_error = None;
+        self.enrich_callgraph_from_driver();
+        self.invalidate_hot_runner();
         self.start_hot_runner_build();
         Ok(changed_crates)
     }
 
     fn refresh_full(&mut self) -> Result<Vec<String>, String> {
         let state = WorkspaceState::discover(&self.root)?;
-        let changed_crates = diff_changed_crates(&self.state, &state);
+        let extras = state.collect_extras();
+        let changed_crates = diff_changed_crates(
+            &self.state,
+            &self.file_to_crates,
+            &state,
+            &extras.file_to_crates,
+        );
         state.save()?;
-        self.stamps = collect_stamps(&state);
+        self.stamps = collect_stamps(&state, &extras.file_to_crates);
+        self.cargo_config_hashes =
+            crate::workspace::snapshot_cargo_configs(&self.root, &state.crates);
         self.callgraph = CallGraph::build(&state);
+        self.file_to_crates = extras.file_to_crates;
+        self.included_files = extras.included_files;
+        self.path_attr_files = extras.path_attr_files;
+        self.dynamic_include_crates = extras.dynamic_include_crates;
+        self.unresolved_path_crates = extras.unresolved_path_crates;
+        self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        self.unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&state);
         self.symbols = SymbolIndex::build(&state);
-        self.hot_runner = None;
-        self.hot_runner_error = None;
+        self.invalidate_hot_runner();
         self.state = state;
         self.enrich_callgraph_from_driver();
         self.start_hot_runner_build();
@@ -968,16 +1078,25 @@ impl ResidentWorker {
         &self,
         scope_crates: Option<&BTreeSet<String>>,
     ) -> Result<ScanChanges, String> {
+        if self.cargo_config_changed() {
+            return Ok(ScanChanges {
+                updated_fps: Vec::new(),
+                edited_crates: Vec::new(),
+                changed_fn_details: Vec::new(),
+                changed_tests: Vec::new(),
+                fallback: Some("Cargo config (.cargo/config.toml) changed".into()),
+            });
+        }
         let mut updated_fps = Vec::new();
         let mut edited_crates = Vec::new();
         // (qual_fn_name, file_path, new_body_hash)
         let mut changed_fn_details = Vec::new();
-        // (crate_name, libtest_path, callgraph_qualified)
+        // (crate_name, target, libtest_path, callgraph_qualified)
         let mut changed_tests = Vec::new();
 
-        for (path, crate_name) in &self.state.file_to_crate {
+        for (path, owners) in &self.file_to_crates {
             if let Some(allowed) = scope_crates
-                && !allowed.contains(crate_name)
+                && !owners.iter().any(|c| allowed.contains(c))
             {
                 continue;
             }
@@ -993,6 +1112,38 @@ impl ResidentWorker {
             if self.stamps.get(path) == Some(&new_stamp) {
                 continue;
             }
+            if owners.len() > 1 {
+                return Ok(ScanChanges {
+                    updated_fps: Vec::new(),
+                    edited_crates: Vec::new(),
+                    changed_fn_details: Vec::new(),
+                    changed_tests: Vec::new(),
+                    fallback: Some(format!("shared included file changed: {}", path.display())),
+                });
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("rs")
+                || self.included_files.contains(path)
+            {
+                return Ok(ScanChanges {
+                    updated_fps: Vec::new(),
+                    edited_crates: Vec::new(),
+                    changed_fn_details: Vec::new(),
+                    changed_tests: Vec::new(),
+                    fallback: Some(format!("included file changed: {}", path.display())),
+                });
+            }
+            if self.path_attr_files.contains(path) {
+                return Ok(ScanChanges {
+                    updated_fps: Vec::new(),
+                    edited_crates: Vec::new(),
+                    changed_fn_details: Vec::new(),
+                    changed_tests: Vec::new(),
+                    fallback: Some(format!("#[path] module file changed: {}", path.display())),
+                });
+            }
+            let Some(crate_name) = owners.iter().next() else {
+                continue;
+            };
             let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
             let curr_fp = match fingerprint_source(&src) {
                 Ok(fp) => fp,
@@ -1057,28 +1208,49 @@ impl ResidentWorker {
                                 )),
                             });
                         };
+                        let test_target = TestTarget::Integration(target);
                         for t in tests {
                             let libtest_path = if mod_prefix.is_empty() {
                                 t
                             } else {
                                 format!("{mod_prefix}::{t}")
                             };
-                            let cg_qual =
-                                format!("{crate_name}::test::{target}::{libtest_path}");
+                            let cg_qual = test_target.qualified(crate_name, "", &libtest_path);
                             changed_tests.push((
                                 crate_name.clone(),
-                                Some(target.clone()),
+                                test_target.clone(),
                                 libtest_path,
                                 cg_qual,
                             ));
                         }
+                    } else if let Some(c) = cinfo
+                        && !c.bin_targets_for_file(path).is_empty()
+                    {
+                        let bins = c.bin_targets_for_file(path);
+                        for (bin_name, mod_prefix) in bins {
+                            let test_target = TestTarget::Bin(bin_name);
+                            for t in &tests {
+                                let libtest_path = if mod_prefix.is_empty() {
+                                    t.clone()
+                                } else {
+                                    format!("{mod_prefix}::{t}")
+                                };
+                                let cg_qual = test_target.qualified(crate_name, "", &libtest_path);
+                                changed_tests.push((
+                                    crate_name.clone(),
+                                    test_target.clone(),
+                                    libtest_path,
+                                    cg_qual,
+                                ));
+                            }
+                        }
                     } else {
                         for t in tests {
                             let libtest_path = libtest_path_for_file(cinfo, path, &t);
-                            let cg_qual = format!("{crate_name}::{libtest_path}");
+                            let cg_qual = TestTarget::Lib.qualified(crate_name, "", &libtest_path);
                             changed_tests.push((
                                 crate_name.clone(),
-                                None,
+                                TestTarget::Lib,
                                 libtest_path,
                                 cg_qual,
                             ));
@@ -1118,13 +1290,23 @@ impl ResidentWorker {
         } = self.scan_changes_for(None)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
         let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
+        let fallback = fallback.or_else(|| {
+            if !self.dynamic_include_crates.is_empty() {
+                Some("workspace uses dynamic or missing include!(...)".into())
+            } else if !self.unresolved_path_crates.is_empty() {
+                Some("workspace uses unresolved #[path = ...]".into())
+            } else {
+                None
+            }
+        });
 
         if let Some(reason) = fallback {
             // Salsa-style early cutoff (credit: https://salsa-rs.github.io/salsa/):
             // if only exported symbol signatures changed and a strict subset of downstream
             // crates reference them, run scoped `cargo check -p ...` instead of `--workspace`.
             // Skip full workspace SymbolIndex rebuild on single-crate workspaces.
-            let (new_symbols, scoped) = if self.state.crates.len() > 1 {
+            let (new_symbols, scoped) =
+                if self.state.crates.len() > 1 && !self.cargo_config_changed() {
                 let ns = SymbolIndex::build(&self.state);
                 let impacted = impacted_crates_for_symbol_diff(&self.symbols, &ns);
                 let mut sc: Vec<String> = edited_crates.clone();
@@ -1165,6 +1347,7 @@ impl ResidentWorker {
                     if color {
                         cmd.arg("--color=always");
                     }
+                    crate::check::apply_cached_macos_sdkroot(&mut cmd);
                     let out = cmd
                         .current_dir(&self.root)
                         .output()
@@ -1178,7 +1361,8 @@ impl ResidentWorker {
                 let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
                 if ok {
                     self.symbols = new_symbols;
-                    self.stamps = collect_stamps(&self.state);
+                    self.stamps = collect_stamps(&self.state, &self.file_to_crates);
+                    self.invalidate_hot_runner();
                     let affected = self.affected_crates(&scoped);
                     self.test_session.demote_affected(&affected, None);
                 }
@@ -1250,7 +1434,7 @@ impl ResidentWorker {
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
 
         let mut skipped_rdeps = Vec::new();
-        let mut used_driver = false;
+        let mut all_used_driver = !edited_crates.is_empty();
         let mut combined_stderr = String::new();
         for cname in &edited_crates {
             let cinfo = self
@@ -1275,14 +1459,16 @@ impl ResidentWorker {
                 .filter_map(|(q, _, _)| q.strip_prefix(&format!("{cname}::")).map(str::to_string))
                 .collect();
 
+            let mut crate_used_driver = false;
             let (ok, stderr) = self.check_single_crate(
                 &cinfo,
                 &scratch_dir,
                 &crate_fns,
                 &crate_files,
-                &mut used_driver,
+                &mut crate_used_driver,
                 color,
             )?;
+            all_used_driver &= crate_used_driver;
             combined_stderr.push_str(&stderr);
             if !ok {
                 let mut report_fns: Vec<String> =
@@ -1291,7 +1477,7 @@ impl ResidentWorker {
                 return Ok(CheckReport {
                     mode: if is_test_only {
                         "daemon-test-only-error".into()
-                    } else if used_driver {
+                    } else if crate_used_driver {
                         "daemon-driver-error".into()
                     } else {
                         "daemon-body-only-error".into()
@@ -1316,6 +1502,10 @@ impl ResidentWorker {
             }
             self.state.fingerprints.insert(p, fp);
         }
+        // Refresh call graph and workspace extras so any newly added callees/includes stay live.
+        self.refresh_analysis_after_edit();
+        // Disk source changed without patching HotRunner; evict so next test run never uses stale code.
+        self.invalidate_hot_runner();
         self.edits_handled += 1;
         let affected = self.affected_crates(&edited_crates);
         self.test_session.demote_affected(&affected, None);
@@ -1327,7 +1517,7 @@ impl ResidentWorker {
         Ok(CheckReport {
             mode: if is_test_only {
                 "daemon-test-only".into()
-            } else if used_driver {
+            } else if all_used_driver {
                 "daemon-driver-targeted".into()
             } else {
                 "daemon-body-only".into()
@@ -1365,6 +1555,62 @@ impl ResidentWorker {
                 &[],
                 true,
                 true,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+
+        // Soundness guard (P0 #5 & #6): dynamic/missing `include!(...)` or unresolved `#[path]`
+        // files escape stamp tracking, so fail closed even when no tracked file changed.
+        if self.scope_intersects(&scope, &self.dynamic_include_crates) {
+            return self.full_cargo_test(
+                &scope,
+                "crate contains dynamic or missing include!(...)".into(),
+                &[],
+                true,
+                true,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+        if self.scope_intersects(&scope, &self.unresolved_path_crates) {
+            return self.full_cargo_test(
+                &scope,
+                "crate contains unresolved #[path = ...]".into(),
+                &[],
+                true,
+                true,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+        if self.scope_intersects(&scope, &self.ambiguous_test_target_crates) {
+            return self.full_cargo_test(
+                &scope,
+                "crate has multiple [[test]] targets sharing one source file".into(),
+                &[],
+                true,
+                true,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+
+        // Soundness guard (P0 #4): unresolved custom macros in `#[cfg(test)]` / `proptest!`
+        // strategy positions hide callees from static call-graph analysis -> fail closed on edits.
+        if (!edited_crates.is_empty() || !changed_tests.is_empty())
+            && self.scope_intersects(&scope, &self.unresolved_test_macro_crates)
+        {
+            return self.full_cargo_test(
+                &scope,
+                "crate contains unresolved custom macro in test/proptest scope".into(),
+                &[],
+                true,
+                false,
                 total_t0,
                 gate_ms,
                 stream_opts,
@@ -1520,7 +1766,6 @@ impl ResidentWorker {
         fs::create_dir_all(&scratch_dir).map_err(|e| format!("scratch dir: {e}"))?;
         let changed_fn_names: Vec<String> =
             changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();
-        let mut used_driver = false;
 
         for cname in &edited_crates {
             let cinfo = self
@@ -1538,17 +1783,18 @@ impl ResidentWorker {
                 .filter(|(_, c, _)| c == cname)
                 .map(|(p, _, _)| p.clone())
                 .collect();
+            let mut crate_used_driver = false;
             let (ok, stderr) = self.check_single_crate(
                 &cinfo,
                 &scratch_dir,
                 &crate_fns,
                 &crate_files,
-                &mut used_driver,
+                &mut crate_used_driver,
                 stream_opts.color,
             )?;
             if !ok {
                 return Ok(TestReport {
-                    mode: if used_driver {
+                    mode: if crate_used_driver {
                         "daemon-driver-error".into()
                     } else {
                         "daemon-rustc-error".into()
@@ -1576,45 +1822,59 @@ impl ResidentWorker {
         }
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Compute the call-graph-impacted tests for this scope & filter.
+        // Soundness guard (P0 #3): if any compiled baseline test is absent from the static
+        // call graph (e.g. macro-generated tests, dynamic `include!`, `#[path]`), fail closed
+        // to full `cargo test` BEFORE hot patching, scoped execution, or zero-test success.
+        if self.has_unmapped_baseline_tests(&scope) {
+            return self.full_cargo_test(
+                &scope,
+                "baseline contains tests absent from static call graph".into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+
+        // Compute the call-graph-impacted tests for this scope & filter using typed TestId identity.
         let plan = self.callgraph.impacted_tests(&changed_fn_names);
-        let mut scoped_tests_to_run: Vec<String> = plan
-            .impacted_tests
-            .iter()
-            .filter(|t| {
-                scope
-                    .package
-                    .as_ref()
-                    .is_none_or(|pkg| pkg == &t.crate_name)
-                    && filter.matches(&t.test_name)
-            })
-            .map(|t| t.qualified.clone())
-            .collect();
-        for failed_test in self.test_session.failed_tests_for(&scope) {
-            if !scoped_tests_to_run.contains(&failed_test) {
-                scoped_tests_to_run.push(failed_test);
+        let mut scoped_test_ids: Vec<TestId> = Vec::new();
+        for t in &plan.impacted_tests {
+            if scope
+                .package
+                .as_ref()
+                .is_none_or(|pkg| pkg == &t.crate_name)
+                && filter.matches(&t.test_name)
+            {
+                let id = t.id();
+                if !scoped_test_ids.contains(&id) {
+                    scoped_test_ids.push(id);
+                }
             }
         }
+        let open_failed = self.test_session.failed_tests_for(&scope);
 
         // Step 2: Check if all changed functions are patchable and every impacted/open test in
         // this scope is registered in HotRunner (fail closed to cargo test otherwise).
-        // HotRunner only executes `--lib` unit tests, so any impacted integration test disables it.
-        let has_impacted_integration_test = plan.impacted_tests.iter().any(|t| {
-            t.test_target.is_some()
-                && scope
-                    .package
-                    .as_ref()
-                    .is_none_or(|pkg| pkg == &t.crate_name)
-                && filter.matches(&t.test_name)
-        }) || scoped_tests_to_run.iter().any(|t| t.contains("::test::"));
-        let can_hot_patch = !has_impacted_integration_test
+        // HotRunner only executes `--lib` unit tests, so any impacted bin/integration test disables it.
+        let has_non_lib_test = scoped_test_ids
+            .iter()
+            .any(|id| id.target != TestTarget::Lib)
+            || open_failed
+                .iter()
+                .any(|f| f.contains("#test:") || f.contains("#bin:"));
+        let can_hot_patch = !has_non_lib_test
             && self.hot_runner.as_ref().is_some_and(|hr| {
                 changed_fn_details
                     .iter()
                     .all(|(q, _, _)| hr.patchable_fns.contains(q))
-                    && scoped_tests_to_run
-                        .iter()
-                        .all(|t| hr.registered_tests.contains(t))
+                    && scoped_test_ids.iter().all(|id| {
+                        id.target == TestTarget::Lib
+                            && hr.registered_tests.contains(&id.edge_key())
+                    })
+                    && open_failed.iter().all(|f| hr.registered_tests.contains(f))
             });
 
         if can_hot_patch {
@@ -1677,6 +1937,16 @@ impl ResidentWorker {
 
                 // Step 3: Call-graph-scoped, filter-respecting test execution in warm runner.
                 let run_t0 = Instant::now();
+                let mut hot_tests_to_run: Vec<String> = scoped_test_ids
+                    .iter()
+                    .map(TestId::edge_key)
+                    .collect();
+                for f in &open_failed {
+                    if !hot_tests_to_run.contains(f) {
+                        hot_tests_to_run.push(f.clone());
+                    }
+                }
+                let scoped_id_set: BTreeSet<&TestId> = scoped_test_ids.iter().collect();
                 let mut tests_run = Vec::new();
                 let mut tests_passed = Vec::new();
                 let mut tests_failed = Vec::new();
@@ -1689,12 +1959,13 @@ impl ResidentWorker {
                             .package
                             .as_ref()
                             .is_none_or(|pkg| pkg == &t.crate_name)
-                            && !scoped_tests_to_run.contains(&t.qualified)
+                            && !scoped_id_set.contains(&t.id())
+                            && !open_failed.contains(&t.edge_key())
                     })
                     .map(|t| t.qualified.clone())
                     .collect();
 
-                for qualified in &scoped_tests_to_run {
+                for qualified in &hot_tests_to_run {
                     tests_run.push(qualified.clone());
                     match hr.run_test(qualified)? {
                         true => tests_passed.push(qualified.clone()),
@@ -1704,13 +1975,14 @@ impl ResidentWorker {
                 let run_ms = run_t0.elapsed().as_secs_f64() * 1000.0;
                 let ok = tests_failed.is_empty();
 
-                // Update stamps/fingerprints so subsequent edits diff cleanly
+                // Update stamps/fingerprints and refresh callgraph so subsequent edits diff cleanly
                 for (p, _, fp) in updated_fps {
                     if let Some(st) = read_stamp(&p) {
                         self.stamps.insert(p.clone(), st);
                     }
                     self.state.fingerprints.insert(p, fp);
                 }
+                self.refresh_analysis_after_edit();
                 self.edits_handled += 1;
                 let affected = self.affected_crates(&edited_crates);
                 self.test_session.record_hot_patch_test(
@@ -1761,7 +2033,7 @@ impl ResidentWorker {
                 &updated_fps,
                 &edited_crates,
                 &changed_fn_names,
-                &scoped_tests_to_run,
+                &scoped_test_ids,
                 had_impacted_in_scope,
                 total_t0,
                 gate_ms,
@@ -1855,23 +2127,339 @@ impl ResidentWorker {
         false
     }
 
-    /// Resolve every entry in `scoped_tests` (either call-graph qualified `"crate::mod::t"` /
-    /// `"crate::test::<target>::t"` or `libtest` path `"mod::t"`) to
-    /// `((crate_name, test_target) -> BTreeSet<libtest_path>, resolved_qualifieds)`.
-    /// Returns `None` if any entry cannot be resolved cleanly, so callers fail closed.
+    /// True if any compiled test in `scope`'s verified baseline is absent from the static
+    /// call graph (e.g. macro-generated tests, dynamic `include!`, `#[path = ...]`, or
+    /// incomplete target attribution). Compares target-qualified `edge_key` identities so a
+    /// visible integration/bin test can never mask a same-named generated library test.
+    fn has_unmapped_baseline_tests(&self, scope: &TestScope) -> bool {
+        let baseline_known_tests = self.test_session.known_tests_for(scope);
+        if baseline_known_tests.is_empty() {
+            return false;
+        }
+        let cg_known_keys: BTreeSet<String> = self
+            .callgraph
+            .tests
+            .iter()
+            .filter(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+            })
+            .map(|t| t.edge_key())
+            .collect();
+        baseline_known_tests
+            .iter()
+            .any(|bt| !cg_known_keys.contains(bt))
+    }
+
+    /// Parse Cargo `stderr` target headers (`Running unittests ...`, `Running tests/...`,
+    /// `Doc-tests ...`) alongside `libtest` `stdout` sections (`running N test(s)`) into
+    /// target-qualified `TestId::edge_key()` identities. Fails closed with an unattributed
+    /// sentinel whenever section counts mismatch or any non-doctest target cannot be resolved.
+    fn attribute_cargo_test_output(
+        &self,
+        scope: &TestScope,
+        stdout: &str,
+        stderr: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        enum ParsedTarget {
+            Crate(String, TestTarget),
+            DocTests,
+            Unknown,
+        }
+
+        let extract_exe_stem = |exe_path: &str| -> String {
+            let base = Path::new(exe_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let no_ext = base.strip_suffix(".exe").unwrap_or(base);
+            if let Some((prefix, suffix)) = no_ext.rsplit_once('-')
+                && suffix.len() >= 8
+                && suffix.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return prefix.to_string();
+            }
+            no_ext.to_string()
+        };
+
+        let candidate_crates: Vec<&crate::workspace::CrateInfo> = match &scope.package {
+            Some(pkg) => self.state.crates.get(pkg).into_iter().collect(),
+            None => self.state.crates.values().collect(),
+        };
+
+        let resolve_running_header =
+            |is_unittests: bool, rel_src: &str, exe_stem: &str| -> ParsedTarget {
+                let mut matches: Vec<(String, TestTarget)> = Vec::new();
+                // 1. Try resolving `rel_src` directly from workspace root (`crates/foo/src/lib.rs`).
+                let ws_abs = self.root.join(rel_src);
+                if ws_abs.is_file() {
+                    let canon = fs::canonicalize(&ws_abs).unwrap_or_else(|_| ws_abs.clone());
+                    let cinfo_opt = self
+                        .state
+                        .file_to_crate
+                        .get(&canon)
+                        .and_then(|c| self.state.crates.get(c))
+                        .or_else(|| {
+                            candidate_crates
+                                .iter()
+                                .copied()
+                                .filter(|c| {
+                                    let canon_dir = fs::canonicalize(&c.manifest_dir)
+                                        .unwrap_or_else(|_| c.manifest_dir.clone());
+                                    canon.starts_with(&canon_dir)
+                                        || ws_abs.starts_with(&c.manifest_dir)
+                                })
+                                .max_by_key(|c| c.manifest_dir.components().count())
+                        });
+                    if let Some(cinfo) = cinfo_opt {
+                        if is_unittests {
+                            if let Some(bin_name) =
+                                cinfo.resolve_bin_name_for_exe(&canon, exe_stem)
+                            {
+                                matches.push((cinfo.name.clone(), TestTarget::Bin(bin_name)));
+                            } else if !cinfo.is_bin_only {
+                                matches.push((cinfo.name.clone(), TestTarget::Lib));
+                            }
+                        } else if let Some((target, _)) =
+                            cinfo.integration_test_target_and_prefix(&canon)
+                        {
+                            matches.push((cinfo.name.clone(), TestTarget::Integration(target)));
+                        }
+                    }
+                }
+
+                // 2. Cargo prints paths relative to each package's `manifest_dir`
+                //    (e.g. `Running unittests src/lib.rs (target/debug/deps/foo-xxxx)`).
+                if matches.is_empty() {
+                    for &cinfo in &candidate_crates {
+                        let pkg_abs = cinfo.manifest_dir.join(rel_src);
+                        if !pkg_abs.is_file() {
+                            continue;
+                        }
+                        let canon = fs::canonicalize(&pkg_abs).unwrap_or(pkg_abs);
+                        if is_unittests {
+                            if let Some(bin_name) =
+                                cinfo.resolve_bin_name_for_exe(&canon, exe_stem)
+                            {
+                                if bin_name.replace('-', "_") == exe_stem
+                                    || bin_name == exe_stem
+                                    || candidate_crates.len() == 1
+                                {
+                                    matches.push((cinfo.name.clone(), TestTarget::Bin(bin_name)));
+                                }
+                            } else if !cinfo.is_bin_only
+                                && (cinfo.lib_name == exe_stem
+                                    || cinfo.name.replace('-', "_") == exe_stem
+                                    || candidate_crates.len() == 1)
+                            {
+                                matches.push((cinfo.name.clone(), TestTarget::Lib));
+                            }
+                        } else if let Some((target, _)) =
+                            cinfo.integration_test_target_and_prefix(&canon)
+                            && (target.replace('-', "_") == exe_stem
+                                || target == exe_stem
+                                || candidate_crates.len() == 1)
+                        {
+                            matches.push((cinfo.name.clone(), TestTarget::Integration(target)));
+                        }
+                    }
+                }
+
+                if matches.len() == 1
+                    && let Some((cname, target)) = matches.pop()
+                {
+                    ParsedTarget::Crate(cname, target)
+                } else {
+                    ParsedTarget::Unknown
+                }
+            };
+
+        let push_prefixed = |out: &mut Vec<String>, prefix: &str, name: &str| {
+            let mut s = String::with_capacity(prefix.len() + name.len());
+            s.push_str(prefix);
+            s.push_str(name);
+            out.push(s);
+        };
+
+        let mut headers = Vec::new();
+        for line in stderr.lines() {
+            let clean: std::borrow::Cow<'_, str> = if line.as_bytes().contains(&0x1b) {
+                std::borrow::Cow::Owned(strip_ansi_codes(line))
+            } else {
+                std::borrow::Cow::Borrowed(line)
+            };
+            let trimmed = clean.trim();
+            if trimmed.starts_with("Doc-tests ") {
+                headers.push(ParsedTarget::DocTests);
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix("Running ") else {
+                continue;
+            };
+            let (is_unittests, body) = if let Some(u) = rest.strip_prefix("unittests ") {
+                (true, u)
+            } else {
+                (false, rest)
+            };
+            let Some((rel_src, paren_rest)) = body.rsplit_once(" (") else {
+                headers.push(ParsedTarget::Unknown);
+                continue;
+            };
+            let exe_path = paren_rest.trim_end_matches(')');
+            let exe_stem = extract_exe_stem(exe_path);
+            headers.push(resolve_running_header(
+                is_unittests,
+                rel_src.trim(),
+                &exe_stem,
+            ));
+        }
+
+        #[derive(Default)]
+        struct Section {
+            run: Vec<String>,
+            failed: Vec<String>,
+        }
+        let mut sections: Vec<Section> = Vec::new();
+        let mut in_section = false;
+        let mut seen_result = false;
+        for line in stdout.lines() {
+            let clean: std::borrow::Cow<'_, str> = if line.as_bytes().contains(&0x1b) {
+                std::borrow::Cow::Owned(strip_ansi_codes(line))
+            } else {
+                std::borrow::Cow::Borrowed(line)
+            };
+            let trimmed = clean.trim();
+            if let Some(rest) = trimmed.strip_prefix("running ")
+                && let Some(num) = rest
+                    .strip_suffix(" tests")
+                    .or_else(|| rest.strip_suffix(" test"))
+                && num.trim().parse::<usize>().is_ok()
+            {
+                sections.push(Section::default());
+                in_section = true;
+                seen_result = false;
+                continue;
+            }
+            if !in_section || seen_result {
+                continue;
+            }
+            if trimmed.starts_with("test result:") {
+                seen_result = true;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("test ")
+                && let Some((name, status)) = rest.rsplit_once(" ... ")
+                && let Some(sec) = sections.last_mut()
+            {
+                let trimmed_name = name.trim();
+                match status.trim() {
+                    "ok" => push_prefixed(&mut sec.run, "", trimmed_name),
+                    "FAILED" => {
+                        push_prefixed(&mut sec.run, "", trimmed_name);
+                        push_prefixed(&mut sec.failed, "", trimmed_name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut attributed_run = Vec::new();
+        let mut attributed_failed = Vec::new();
+        if headers.len() != sections.len() {
+            let (raw_run, _, raw_failed) = parse_libtest_output(stdout);
+            attributed_run.push("__unattributed_baseline__".to_string());
+            for name in &raw_run {
+                push_prefixed(&mut attributed_run, "__unattributed__::", name);
+            }
+            attributed_failed.extend(raw_failed);
+            return (attributed_run, attributed_failed);
+        }
+
+        for (header, section) in headers.into_iter().zip(sections) {
+            match header {
+                ParsedTarget::Crate(crate_name, target) => {
+                    for name in section.run {
+                        attributed_run.push(
+                            TestId {
+                                crate_name: crate_name.clone(),
+                                target: target.clone(),
+                                test_name: name,
+                            }
+                            .edge_key(),
+                        );
+                    }
+                    for name in section.failed {
+                        attributed_failed.push(
+                            TestId {
+                                crate_name: crate_name.clone(),
+                                target: target.clone(),
+                                test_name: name,
+                            }
+                            .edge_key(),
+                        );
+                    }
+                }
+                ParsedTarget::DocTests => {
+                    for name in &section.run {
+                        push_prefixed(&mut attributed_run, "__doctest__::", name);
+                    }
+                    for name in &section.failed {
+                        push_prefixed(&mut attributed_failed, "__doctest__::", name);
+                    }
+                }
+                ParsedTarget::Unknown => {
+                    push_prefixed(&mut attributed_run, "__unattributed_baseline__", "");
+                    for name in &section.run {
+                        push_prefixed(&mut attributed_run, "__unattributed__::", name);
+                    }
+                    attributed_failed.extend(section.failed);
+                }
+            }
+        }
+
+        (attributed_run, attributed_failed)
+    }
+
+    /// True if any edited file is loaded via a `#[path = "..."]` module attribute.
+    fn has_path_attr_edit(
+        &self,
+        updated_fps: &[(PathBuf, String, crate::gate::FileFingerprint)],
+    ) -> bool {
+        updated_fps.iter().any(|(path, _, _)| {
+            self.path_attr_files.contains(path)
+                || fs::canonicalize(path)
+                    .ok()
+                    .is_some_and(|c| self.path_attr_files.contains(&c))
+        })
+    }
+
+    /// Resolve every impacted `TestId` and open failed test entry to
+    /// `((crate_name, target) -> BTreeSet<libtest_path>, resolved_ids)`.
+    /// Returns `None` if any open failed entry cannot be resolved cleanly, so callers fail closed.
     #[allow(clippy::type_complexity)]
     fn resolve_scoped_tests(
         &self,
         scope: &TestScope,
-        scoped_tests: &[String],
+        scoped_test_ids: &[TestId],
+        open_failed: &BTreeSet<String>,
     ) -> Option<(
-        BTreeMap<(String, Option<String>), BTreeSet<String>>,
-        BTreeSet<String>,
+        BTreeMap<(String, TestTarget), BTreeSet<String>>,
+        BTreeSet<TestId>,
     )> {
-        let mut by_target: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
-        let mut resolved_quals = BTreeSet::new();
+        let mut by_target: BTreeMap<(String, TestTarget), BTreeSet<String>> = BTreeMap::new();
+        let mut resolved_ids = BTreeSet::new();
 
-        for entry in scoped_tests {
+        for id in scoped_test_ids {
+            by_target
+                .entry((id.crate_name.clone(), id.target.clone()))
+                .or_default()
+                .insert(id.test_name.clone());
+            resolved_ids.insert(id.clone());
+        }
+
+        for entry in open_failed {
             let mut matched = false;
             for t in &self.callgraph.tests {
                 if scope
@@ -1881,12 +2469,12 @@ impl ResidentWorker {
                 {
                     continue;
                 }
-                if t.qualified == *entry {
+                if t.edge_key() == *entry {
                     by_target
-                        .entry((t.crate_name.clone(), t.test_target.clone()))
+                        .entry((t.crate_name.clone(), t.target()))
                         .or_default()
                         .insert(t.test_name.clone());
-                    resolved_quals.insert(t.qualified.clone());
+                    resolved_ids.insert(t.id());
                     matched = true;
                 }
             }
@@ -1903,10 +2491,10 @@ impl ResidentWorker {
                 }
                 if t.test_name == *entry {
                     by_target
-                        .entry((t.crate_name.clone(), t.test_target.clone()))
+                        .entry((t.crate_name.clone(), t.target()))
                         .or_default()
                         .insert(t.test_name.clone());
-                    resolved_quals.insert(t.qualified.clone());
+                    resolved_ids.insert(t.id());
                     matched = true;
                 }
             }
@@ -1915,7 +2503,7 @@ impl ResidentWorker {
             }
         }
 
-        Some((by_target, resolved_quals))
+        Some((by_target, resolved_ids))
     }
 
     /// Attempt Path B call-graph-scoped test execution via `cargo test -p <crate> -- --exact ...`.
@@ -1928,14 +2516,14 @@ impl ResidentWorker {
         updated_fps: &[(PathBuf, String, crate::gate::FileFingerprint)],
         edited_crates: &[String],
         changed_fn_names: &[String],
-        scoped_tests_to_run: &[String],
+        scoped_test_ids: &[TestId],
         had_impacted_in_scope: bool,
         total_t0: Instant,
         gate_ms: f64,
         rustc_ms: f64,
         stream_opts: StreamOptions<'_>,
     ) -> Result<Option<TestReport>, String> {
-        if self.has_mixed_bin_edit(updated_fps) {
+        if self.has_mixed_bin_edit(updated_fps) || self.has_unmapped_baseline_tests(scope) {
             return Ok(None);
         }
 
@@ -1949,6 +2537,8 @@ impl ResidentWorker {
                 }
                 worker.state.fingerprints.insert(p.clone(), fp.clone());
             }
+            worker.refresh_analysis_after_edit();
+            worker.invalidate_hot_runner();
             let _ = worker.state.save();
             worker.edits_handled += 1;
             let affected = worker.affected_crates(edited_crates);
@@ -1993,35 +2583,37 @@ impl ResidentWorker {
         // Case 2: Every impacted test in this scope was excluded by the user's filter (e.g. `--skip`),
         // and there are no open failed tests for this scope. If `plan.impacted_tests` had zero tests
         // in scope even before filtering, fail closed (0 false greens for macro/trait callers).
-        if scoped_tests_to_run.is_empty() {
-            if !open_failed.is_empty() || !had_impacted_in_scope {
+        if scoped_test_ids.is_empty() && open_failed.is_empty() {
+            if !had_impacted_in_scope {
                 return Ok(None);
             }
             return Ok(Some(finish_zero_run(self)));
         }
 
-        // Case 1: Resolve every entry in `scoped_tests_to_run` to `((crate_name, test_target), libtest_path)`.
-        let Some((mut by_target, mut resolved_quals)) =
-            self.resolve_scoped_tests(scope, scoped_tests_to_run)
+        // Case 1: Resolve every entry in `scoped_test_ids` + `open_failed` to typed targets.
+        let Some((mut by_target, mut resolved_ids)) =
+            self.resolve_scoped_tests(scope, scoped_test_ids, &open_failed)
         else {
             return Ok(None);
         };
 
-        // Exclude `#[cfg]`-disabled or `--skip`'d tests not present in the verified baseline's
-        // compiled test set (while keeping any open failed tests) so `run.len() < libtest_paths.len()`
-        // does not false-trigger a `full_cargo_test` double-run.
+        // Exclude `#[cfg]`-disabled tests not present in the verified baseline's compiled test set.
+        // We already checked `!has_unmapped_baseline_tests(scope)` above, so every compiled test
+        // in the baseline is represented in the static call graph with target identity.
         if !baseline_known_tests.is_empty() {
             for ((cname, target), libtest_paths) in &mut by_target {
                 libtest_paths.retain(|p| {
-                    let qual = match target {
-                        Some(t) => format!("{cname}::test::{t}::{p}"),
-                        None => format!("{cname}::{p}"),
+                    let id = TestId {
+                        crate_name: cname.clone(),
+                        target: target.clone(),
+                        test_name: p.clone(),
                     };
-                    let keep = baseline_known_tests.contains(p)
+                    let key = id.edge_key();
+                    let keep = baseline_known_tests.contains(&key)
                         || open_failed.contains(p)
-                        || open_failed.contains(&qual);
+                        || open_failed.contains(&key);
                     if !keep {
-                        resolved_quals.remove(&qual);
+                        resolved_ids.remove(&id);
                     }
                     keep
                 });
@@ -2037,7 +2629,7 @@ impl ResidentWorker {
         }
 
         // Order edited crates first for fail-fast feedback before downstream crates.
-        let mut ordered_targets: Vec<(String, Option<String>)> =
+        let mut ordered_targets: Vec<(String, TestTarget)> =
             Vec::with_capacity(by_target.len());
         for c in edited_crates {
             for key in by_target.keys() {
@@ -2057,6 +2649,7 @@ impl ResidentWorker {
         let mut tests_passed = Vec::new();
         let mut tests_failed = Vec::new();
         let mut session_passed = Vec::new();
+        let mut session_failed = Vec::new();
         let mut combined_out = Vec::new();
         let mut all_ok = true;
         let mut exit_code = 0;
@@ -2066,10 +2659,13 @@ impl ResidentWorker {
             let mut cmd = Command::new("cargo");
             cmd.arg("test").args(["-p", cname]);
             match target {
-                Some(t) => {
+                TestTarget::Integration(t) => {
                     cmd.args(["--test", t]);
                 }
-                None => {
+                TestTarget::Bin(b) => {
+                    cmd.args(["--bin", b]);
+                }
+                TestTarget::Lib => {
                     if self
                         .state
                         .crates
@@ -2085,6 +2681,7 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            crate::check::apply_cached_macos_sdkroot(&mut cmd);
             if stream_opts.color {
                 cmd.arg("--color=always");
             }
@@ -2119,10 +2716,24 @@ impl ResidentWorker {
             }
             for p in &passed {
                 session_passed.push(p.clone());
-                match target {
-                    Some(t) => session_passed.push(format!("{cname}::test::{t}::{p}")),
-                    None => session_passed.push(format!("{cname}::{p}")),
-                }
+                session_passed.push(
+                    TestId {
+                        crate_name: cname.clone(),
+                        target: target.clone(),
+                        test_name: p.clone(),
+                    }
+                    .edge_key(),
+                );
+            }
+            for f in &failed {
+                session_failed.push(
+                    TestId {
+                        crate_name: cname.clone(),
+                        target: target.clone(),
+                        test_name: f.clone(),
+                    }
+                    .edge_key(),
+                );
             }
             tests_run.extend(run);
             tests_passed.extend(passed);
@@ -2145,7 +2756,7 @@ impl ResidentWorker {
                     .package
                     .as_ref()
                     .is_none_or(|pkg| pkg == &t.crate_name)
-                    && !resolved_quals.contains(&t.qualified)
+                    && !resolved_ids.contains(&t.id())
             })
             .map(|t| t.qualified.clone())
             .collect();
@@ -2156,6 +2767,9 @@ impl ResidentWorker {
             }
             self.state.fingerprints.insert(p.clone(), fp.clone());
         }
+        self.refresh_analysis_after_edit();
+        // Disk source changed without patching HotRunner; evict so next edit never uses stale bodies.
+        self.invalidate_hot_runner();
         let _ = self.state.save();
         self.edits_handled += 1;
         let affected = self.affected_crates(edited_crates);
@@ -2163,7 +2777,7 @@ impl ResidentWorker {
             scope,
             all_ok,
             &session_passed,
-            &tests_failed,
+            &session_failed,
             &affected,
         );
 
@@ -2197,7 +2811,7 @@ impl ResidentWorker {
         filter: &TestFilter,
         updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
         edited_crates: Vec<String>,
-        changed_tests: Vec<(String, Option<String>, String, String)>,
+        changed_tests: Vec<(String, TestTarget, String, String)>,
         total_t0: Instant,
         gate_ms: f64,
         stream_opts: StreamOptions<'_>,
@@ -2216,30 +2830,68 @@ impl ResidentWorker {
                 stream_opts,
             );
         }
+        // Fail closed when editing a file loaded via `#[path = ...]` or when the compiled
+        // baseline contains tests absent from the static call graph (e.g. `--exact suite::t`
+        // where filename-derived `case::t` would be filtered out and falsely absorbed).
+        if self.has_path_attr_edit(&updated_fps) || self.has_unmapped_baseline_tests(scope) {
+            return self.full_cargo_test(
+                scope,
+                "test-only edit requires compiled module resolution (#[path] or unmapped baseline)"
+                    .into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
 
         let run_t0 = Instant::now();
-        let mut by_target: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
-        let mut changed_cg_quals = BTreeSet::new();
+        let mut by_target: BTreeMap<(String, TestTarget), Vec<String>> = BTreeMap::new();
+        let mut changed_ids = BTreeSet::new();
         let mut changed_names = Vec::new();
+        let mut skipped_unmapped_test = false;
         for (cname, test_target, libtest_path, cg_qual) in &changed_tests {
             if scope.package.as_ref().is_some_and(|pkg| pkg != cname) {
                 continue;
             }
+            let id = TestId {
+                crate_name: cname.clone(),
+                target: test_target.clone(),
+                test_name: libtest_path.clone(),
+            };
             if !filter.matches(libtest_path) {
+                if !self.callgraph.tests.iter().any(|t| t.id() == id) {
+                    skipped_unmapped_test = true;
+                }
                 continue;
             }
             by_target
                 .entry((cname.clone(), test_target.clone()))
                 .or_default()
                 .push(libtest_path.clone());
-            changed_cg_quals.insert(cg_qual.clone());
+            changed_ids.insert(id);
             changed_names.push(cg_qual.clone());
+        }
+        if by_target.is_empty() && skipped_unmapped_test {
+            return self.full_cargo_test(
+                scope,
+                "test-only edit did not match known callgraph test under active filter".into(),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
         }
 
         let mut tests_run = Vec::new();
         let mut tests_passed = Vec::new();
         let mut tests_failed = Vec::new();
         let mut session_passed = Vec::new();
+        let mut session_failed = Vec::new();
         let mut combined_out = Vec::new();
         let mut all_ok = true;
         let mut exit_code = 0;
@@ -2248,10 +2900,13 @@ impl ResidentWorker {
             let mut cmd = Command::new("cargo");
             cmd.arg("test").args(["-p", cname]);
             match target {
-                Some(t) => {
+                TestTarget::Integration(t) => {
                     cmd.args(["--test", t]);
                 }
-                None => {
+                TestTarget::Bin(b) => {
+                    cmd.args(["--bin", b]);
+                }
+                TestTarget::Lib => {
                     if self
                         .state
                         .crates
@@ -2267,6 +2922,7 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            crate::check::apply_cached_macos_sdkroot(&mut cmd);
             if stream_opts.color {
                 cmd.arg("--color=always");
             }
@@ -2307,10 +2963,24 @@ impl ResidentWorker {
             }
             for p in &passed {
                 session_passed.push(p.clone());
-                match target {
-                    Some(t) => session_passed.push(format!("{cname}::test::{t}::{p}")),
-                    None => session_passed.push(format!("{cname}::{p}")),
-                }
+                session_passed.push(
+                    TestId {
+                        crate_name: cname.clone(),
+                        target: target.clone(),
+                        test_name: p.clone(),
+                    }
+                    .edge_key(),
+                );
+            }
+            for f in &failed {
+                session_failed.push(
+                    TestId {
+                        crate_name: cname.clone(),
+                        target: target.clone(),
+                        test_name: f.clone(),
+                    }
+                    .edge_key(),
+                );
             }
             tests_run.extend(run);
             tests_passed.extend(passed);
@@ -2333,10 +3003,14 @@ impl ResidentWorker {
                     .package
                     .as_ref()
                     .is_none_or(|pkg| pkg == &t.crate_name)
-                    && !changed_cg_quals.contains(&t.qualified)
+                    && !changed_ids.contains(&t.id())
             })
             .map(|t| t.qualified.clone())
             .collect();
+
+        // Soundness guard (NEW P0): a test-only edit changes compiled test bodies on disk;
+        // always evict HotRunner so a subsequent production edit NEVER runs a stale test body.
+        self.invalidate_hot_runner();
 
         let absorbed = if all_ok || !tests_failed.is_empty() {
             for (p, _, fp) in updated_fps {
@@ -2345,6 +3019,7 @@ impl ResidentWorker {
                 }
                 self.state.fingerprints.insert(p, fp);
             }
+            self.refresh_analysis_after_edit();
             self.edits_handled += 1;
             self.affected_crates(&edited_crates)
         } else {
@@ -2354,7 +3029,7 @@ impl ResidentWorker {
             scope,
             all_ok,
             &session_passed,
-            &tests_failed,
+            &session_failed,
             &absorbed,
         );
 
@@ -2421,6 +3096,7 @@ impl ResidentWorker {
             cmd.args(&scope.test_args);
         }
         cmd.current_dir(&self.root);
+        crate::check::apply_cached_macos_sdkroot(&mut cmd);
         let (status, stdout, stderr_raw) =
             run_command_capturing(&mut cmd, stream_opts.sink, "cargo test")?;
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2431,6 +3107,8 @@ impl ResidentWorker {
             status.code().unwrap_or(101)
         };
         let (tests_run, tests_passed, tests_failed) = parse_libtest_output(&stdout);
+        let (attributed_run, attributed_failed) =
+            self.attribute_cargo_test_output(scope, &stdout, &stderr_raw);
         let combined = if stdout.is_empty() {
             stderr_raw
         } else if stderr_raw.is_empty() {
@@ -2438,9 +3116,13 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
+        let config_changed = self.cargo_config_changed();
         let affected = if ok && refresh_state {
+            if config_changed && !self.state.rustc_invocations.is_empty() {
+                let _ = run_cargo_check_with_capture(&self.root);
+            }
             let changed = self.refresh_after_fallback()?;
-            if was_fallback && changed.is_empty() {
+            if config_changed || (was_fallback && changed.is_empty()) {
                 self.state.crates.keys().cloned().collect()
             } else {
                 self.affected_crates(&changed)
@@ -2453,8 +3135,8 @@ impl ResidentWorker {
             scope,
             ok,
             is_full_for_scope,
-            &tests_run,
-            &tests_failed,
+            &attributed_run,
+            &attributed_failed,
             &affected,
         );
         Ok(TestReport {
@@ -2537,27 +3219,44 @@ impl ResidentWorker {
     }
 }
 
-fn diff_changed_crates(old: &WorkspaceState, new: &WorkspaceState) -> Vec<String> {
+fn diff_changed_crates(
+    old: &WorkspaceState,
+    old_owners: &BTreeMap<PathBuf, BTreeSet<String>>,
+    new: &WorkspaceState,
+    new_owners: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Vec<String> {
     let mut changed = BTreeSet::new();
     for (path, new_fp) in &new.fingerprints {
-        if old.fingerprints.get(path) != Some(new_fp)
-            && let Some(cname) = new.file_to_crate.get(path)
-        {
-            changed.insert(cname.clone());
+        if old.fingerprints.get(path) != Some(new_fp) {
+            if let Some(owners) = new_owners.get(path) {
+                changed.extend(owners.iter().cloned());
+            } else if let Some(cname) = new.file_to_crate.get(path) {
+                changed.insert(cname.clone());
+            }
         }
     }
-    for (path, cname) in &old.file_to_crate {
-        if !new.file_to_crate.contains_key(path) {
-            changed.insert(cname.clone());
+    for (path, owners) in new_owners {
+        if old.stamps.get(path) != new.stamps.get(path) || old_owners.get(path) != Some(owners) {
+            changed.extend(owners.iter().cloned());
+        }
+    }
+    for (path, owners) in old_owners {
+        if !new_owners.contains_key(path) {
+            changed.extend(owners.iter().cloned());
         }
     }
     changed.into_iter().collect()
 }
 
-fn collect_stamps(state: &WorkspaceState) -> BTreeMap<PathBuf, FileStamp> {
+fn collect_stamps(
+    state: &WorkspaceState,
+    file_to_crates: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> BTreeMap<PathBuf, FileStamp> {
     let mut map = BTreeMap::new();
-    for p in state.file_to_crate.keys() {
-        if let Some(st) = read_stamp(p) {
+    for p in state.file_to_crate.keys().chain(file_to_crates.keys()) {
+        if !map.contains_key(p)
+            && let Some(st) = read_stamp(p)
+        {
             map.insert(p.clone(), st);
         }
     }
@@ -2664,8 +3363,12 @@ impl TestDaemonHarness {
     pub(crate) fn new(workspace_dir: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
         let state = WorkspaceState::discover(&root)?;
-        let stamps = collect_stamps(&state);
+        let extras = state.collect_extras();
+        let stamps = collect_stamps(&state, &extras.file_to_crates);
+        let cargo_config_hashes =
+            crate::workspace::snapshot_cargo_configs(&root, &state.crates);
         let callgraph = CallGraph::build(&state);
+        let unresolved_test_macro_crates = collect_unresolved_test_macro_crates(&state);
         let symbols = SymbolIndex::build(&state);
         let clif = CraneliftCache::new()?;
         Ok(Self(ResidentWorker {
@@ -2673,7 +3376,15 @@ impl TestDaemonHarness {
             started_at: Instant::now(),
             state,
             stamps,
+            cargo_config_hashes,
             callgraph,
+            file_to_crates: extras.file_to_crates,
+            included_files: extras.included_files,
+            path_attr_files: extras.path_attr_files,
+            dynamic_include_crates: extras.dynamic_include_crates,
+            unresolved_path_crates: extras.unresolved_path_crates,
+            ambiguous_test_target_crates: extras.ambiguous_test_target_crates,
+            unresolved_test_macro_crates,
             symbols,
             clif,
             hot_runner: None,
@@ -3520,6 +4231,49 @@ mod tests {
     }
 
     #[test]
+    fn e2e_include_macro_tests_run_and_catch_injected_bug() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage-include-bug-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"inc_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let orig = "pub fn compute(x: u64) -> u64 { x + 1 }\n#[cfg(test)]\nmod tests { include!(\"cases.rs\"); }\n";
+        fs::write(&lib_rs, orig).unwrap();
+        fs::write(
+            ws.join("src/cases.rs"),
+            "use super::*;\n#[test]\nfn case_01() { assert_eq!(compute(41), 42); }\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("inc_app"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run, vec!["tests::case_01"]);
+
+        // Breaking `compute()` MUST fail `tests::case_01` (zero false greens on `include!`).
+        fs::write(&lib_rs, orig.replace("x + 1", "0")).unwrap();
+        let r_fail = daemon.test_scoped(Some("inc_app"), &[]).unwrap();
+        assert!(!r_fail.ok, "broken compute() behind include!() must fail!");
+        assert_eq!(r_fail.tests_failed, vec!["tests::case_01"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn check_and_test_write_zero_files_to_workspace_dot_carnage() {
         #[allow(clippy::disallowed_types)]
         let uniq = format!(
@@ -3754,6 +4508,846 @@ fn other_unrelated_works() {
         let r_still_fail = daemon.test_scoped(Some("calc_crate"), &[]).unwrap();
         assert!(!r_still_fail.ok);
         assert_ne!(r_still_fail.mode, "daemon-no-change");
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_integration_test_never_collides_with_mod_test_unit_test() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_integ_collision_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let lib_src = r#"pub fn f() -> u64 { 1 }
+
+#[cfg(test)]
+mod test {
+    mod api {
+        #[test]
+        fn works() {}
+    }
+}
+"#;
+        fs::write(&lib_rs, lib_src).unwrap();
+        fs::write(
+            ws.join("tests/api.rs"),
+            "#[test]\nfn works() {\n    assert_eq!(demo::f(), 1);\n}\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("demo"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run.len(), 2);
+
+        fs::write(&lib_rs, lib_src.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("demo"), &[]).unwrap();
+        assert!(!res.ok, "breaking f() must fail tests/api.rs::works");
+        assert_eq!(res.tests_failed, vec!["works"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_macro_generated_hidden_test_fails_closed_even_when_smoke_passes() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_macro_hidden_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"macro_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let lib_src = r#"pub fn f() -> u64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! cases {
+        () => {
+            #[test]
+            fn hidden() {
+                assert_eq!(f(), 1);
+            }
+        };
+    }
+
+    cases!();
+
+    #[test]
+    fn smoke() {
+        let _ = f();
+    }
+}
+"#;
+        fs::write(&lib_rs, lib_src).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("macro_app"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run.len(), 2);
+
+        fs::write(&lib_rs, lib_src.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("macro_app"), &[]).unwrap();
+        assert!(
+            !res.ok,
+            "macro-generated hidden() test must fail closed even when visible smoke() passes"
+        );
+        assert_eq!(res.mode, "fallback-full-test");
+        assert_eq!(res.tests_failed, vec!["tests::hidden"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_non_rs_include_file_edit_invalidates_green_reuse() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_non_rs_inc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"inc_ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    include!(\"case.inc\");\n}\n",
+        )
+        .unwrap();
+        let inc_path = ws.join("src/case.inc");
+        fs::write(&inc_path, "#[test]\nfn from_inc() { assert_eq!(1, 1); }\n").unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("inc_ext"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run, vec!["tests::from_inc"]);
+
+        let reuse = daemon.test_scoped(Some("inc_ext"), &[]).unwrap();
+        assert!(reuse.ok);
+        assert_eq!(reuse.mode, "daemon-no-change");
+
+        fs::write(
+            &inc_path,
+            "#[test]\nfn from_inc() { assert_eq!(1, 999); }\n",
+        )
+        .unwrap();
+        let broken = daemon.test_scoped(Some("inc_ext"), &[]).unwrap();
+        assert!(
+            !broken.ok,
+            "editing included case.inc must invalidate green reuse and fail"
+        );
+        assert_ne!(broken.mode, "daemon-no-change");
+        assert_eq!(broken.tests_failed, vec!["tests::from_inc"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_exact_filter_with_path_attr_fails_closed_on_test_only_edit() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_exact_path_attr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"path_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(test)]\n#[path = \"case.rs\"]\nmod suite;\n",
+        )
+        .unwrap();
+        let case_rs = ws.join("src/case.rs");
+        fs::write(&case_rs, "#[test]\nfn t() { assert_eq!(1, 1); }\n").unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon
+            .test_scoped(Some("path_app"), &["--exact", "suite::t"])
+            .unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run, vec!["suite::t"]);
+
+        fs::write(&case_rs, "#[test]\nfn t() { assert_eq!(1, 200); }\n").unwrap();
+        let broken = daemon
+            .test_scoped(Some("path_app"), &["--exact", "suite::t"])
+            .unwrap();
+        assert!(
+            !broken.ok,
+            "test-only edit in #[path = \"case.rs\"] mod suite under --exact must fail closed"
+        );
+        assert_eq!(broken.tests_failed, vec!["suite::t"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_stale_hot_runner_evicted_after_test_only_edit() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_stale_hr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"stale_hr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let v1 = r#"pub fn f() -> i64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_f() {
+        assert!(f() > 0);
+    }
+}
+"#;
+        fs::write(&lib_rs, v1).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        // Preload HotRunner built against the initial test body (`assert!(f() > 0)`).
+        let hr = HotRunner::build_and_load(&daemon.0.state).unwrap();
+        daemon.0.hot_runner = Some(hr);
+
+        let base = daemon.test_scoped(Some("stale_hr"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Test-only edit tightens assertion to `assert_eq!(f(), 1)` and passes.
+        let v2 = v1.replace("assert!(f() > 0);", "assert_eq!(f(), 1);");
+        fs::write(&lib_rs, &v2).unwrap();
+        let test_edit = daemon.test_scoped(Some("stale_hr"), &[]).unwrap();
+        assert!(test_edit.ok, "test-only edit failed: {}", test_edit.stderr);
+        assert_eq!(test_edit.mode, "daemon-test-only");
+        assert!(
+            daemon.0.hot_runner.is_none(),
+            "HotRunner must be evicted after test-only edit"
+        );
+
+        // Production edit changes `f()` to `2`: old HotRunner body (`f() > 0`) would have
+        // falsely passed; the new test body (`f() == 1`) MUST fail!
+        let v3 = v2.replace("{ 1 }", "{ 2 }");
+        fs::write(&lib_rs, &v3).unwrap();
+        let prod_edit = daemon.test_scoped(Some("stale_hr"), &[]).unwrap();
+        assert!(
+            !prod_edit.ok,
+            "subsequent production edit must run NEW test body and fail (never stale HotRunner)"
+        );
+        assert_eq!(prod_edit.tests_failed, vec!["tests::check_f"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_lib_and_bin_same_named_test_never_false_greens() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_lib_bin_collision_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"dual_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let lib_src = "pub fn f() -> u64 { 1 }\n\n#[test]\nfn same_name() {}\n";
+        fs::write(&lib_rs, lib_src).unwrap();
+        fs::write(
+            ws.join("src/main.rs"),
+            "fn main() {}\n\n#[test]\nfn same_name() { assert_eq!(dual_bin::f(), 1); }\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("dual_bin"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run.len(), 2);
+
+        fs::write(&lib_rs, lib_src.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("dual_bin"), &[]).unwrap();
+        assert!(
+            !res.ok,
+            "breaking lib fn called only by main.rs::same_name must fail bin test, never silently run only --lib"
+        );
+        assert_eq!(res.tests_failed, vec!["same_name"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_visible_integration_test_never_masks_same_named_macro_lib_test() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_target_baseline_mask_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"mask_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let lib_src = r#"pub fn f() -> u64 { 1 }
+
+#[cfg(test)]
+macro_rules! gen_test {
+    () => {
+        #[test]
+        fn works() {
+            assert_eq!(f(), 1);
+        }
+    };
+}
+
+#[cfg(test)]
+gen_test!();
+"#;
+        fs::write(&lib_rs, lib_src).unwrap();
+        fs::write(
+            ws.join("tests/api.rs"),
+            "#[test]\nfn works() { assert_eq!(1, 1); }\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("mask_app"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run.len(), 2);
+
+        // Even though `tests/api.rs::works` has the same bare name `works`, the baseline
+        // tracks target-qualified identities (`mask_app::works` vs `mask_app#test:api::works`)
+        // and must fail closed to full cargo test when `f()` changes.
+        assert!(daemon
+            .0
+            .has_unmapped_baseline_tests(&TestScope::new(Some("mask_app".into()), vec![])));
+
+        fs::write(&lib_rs, lib_src.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("mask_app"), &[]).unwrap();
+        assert!(
+            !res.ok,
+            "macro-generated lib test `works` must fail closed even when tests/api.rs also has `works`"
+        );
+        assert_eq!(res.mode, "fallback-full-test");
+        assert_eq!(res.tests_failed, vec!["works"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_dynamic_include_concat_fails_closed_on_included_file_edit() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_dyn_include_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"dyn_inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    include!(concat!(\"case\", \".inc\"));\n}\n",
+        )
+        .unwrap();
+        let inc_path = ws.join("src/case.inc");
+        fs::write(&inc_path, "#[test]\nfn from_dyn() { assert_eq!(1, 1); }\n").unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("dyn_inc"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Edit the dynamically included file without touching src/lib.rs.
+        fs::write(
+            &inc_path,
+            "#[test]\nfn from_dyn() { assert_eq!(1, 999); }\n",
+        )
+        .unwrap();
+        let broken = daemon.test_scoped(Some("dyn_inc"), &[]).unwrap();
+        assert!(
+            !broken.ok,
+            "include!(concat!(...)) must fail closed and catch edits to case.inc"
+        );
+        assert_eq!(broken.mode, "fallback-full-test");
+        assert_eq!(broken.tests_failed, vec!["tests::from_dyn"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_shared_include_across_two_crates_invalidates_both() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_shared_inc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("a/src")).unwrap();
+        fs::create_dir_all(ws.join("b/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            fs::write(
+                ws.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+            fs::write(
+                ws.join(name).join("src/lib.rs"),
+                "#[cfg(test)]\nmod tests {\n    include!(\"../../shared.inc\");\n}\n",
+            )
+            .unwrap();
+        }
+        let shared = ws.join("shared.inc");
+        fs::write(&shared, "#[test]\nfn shared_case() { assert_eq!(1, 1); }\n").unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        assert!(daemon.test_scoped(Some("a"), &[]).unwrap().ok);
+        assert!(daemon.test_scoped(Some("b"), &[]).unwrap().ok);
+
+        // Verify both scopes can reuse green before editing shared.inc.
+        assert_eq!(
+            daemon.test_scoped(Some("b"), &[]).unwrap().mode,
+            "daemon-no-change"
+        );
+
+        // Break shared.inc -> crate `b` (discovered second!) MUST fail, never reuse green.
+        fs::write(
+            &shared,
+            "#[test]\nfn shared_case() { assert_eq!(1, 777); }\n",
+        )
+        .unwrap();
+        let b_res = daemon.test_scoped(Some("b"), &[]).unwrap();
+        assert!(
+            !b_res.ok,
+            "editing shared.inc must invalidate crate b as well as crate a"
+        );
+        assert_eq!(b_res.tests_failed, vec!["tests::shared_case"]);
+
+        let a_res = daemon.test_scoped(Some("a"), &[]).unwrap();
+        assert!(
+            !a_res.ok,
+            "editing shared.inc must also fail crate a"
+        );
+        assert_eq!(a_res.tests_failed, vec!["tests::shared_case"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_external_path_attr_outside_src_invalidates_green_reuse() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_ext_path_attr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("fixtures")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"ext_path\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(test)]\n#[path = \"../fixtures/case.rs\"]\nmod ext;\n",
+        )
+        .unwrap();
+        let ext_case = ws.join("fixtures/case.rs");
+        fs::write(&ext_case, "#[test]\nfn ext_case() { assert_eq!(1, 1); }\n").unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("ext_path"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run, vec!["ext::ext_case"]);
+
+        let reuse = daemon.test_scoped(Some("ext_path"), &[]).unwrap();
+        assert!(reuse.ok);
+        assert_eq!(reuse.mode, "daemon-no-change");
+
+        fs::write(
+            &ext_case,
+            "#[test]\nfn ext_case() { assert_eq!(1, 999); }\n",
+        )
+        .unwrap();
+        let broken = daemon.test_scoped(Some("ext_path"), &[]).unwrap();
+        assert!(
+            !broken.ok,
+            "editing external #[path = \"../fixtures/case.rs\"] must invalidate green reuse and fail"
+        );
+        assert_eq!(broken.mode, "fallback-full-test");
+        assert_eq!(broken.tests_failed, vec!["ext::ext_case"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_proptest_strategy_macro_fails_closed_to_cargo_test() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_proptest_strat_macro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"prop_strat\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let lib_src = r#"pub fn f() -> u64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! my_strat {
+        () => { f() };
+    }
+
+    macro_rules! proptest {
+        (#[test] fn $name:ident ($arg:ident in $strat:expr) $body:block) => {
+            #[test]
+            fn $name() {
+                let $arg = $strat;
+                $body
+            }
+        };
+    }
+
+    proptest! {
+        #[test]
+        fn law(x in my_strat!()) {
+            assert_eq!(x, 1);
+        }
+    }
+}
+"#;
+        fs::write(&lib_rs, lib_src).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("prop_strat"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        fs::write(&lib_rs, lib_src.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("prop_strat"), &[]).unwrap();
+        assert!(
+            !res.ok,
+            "proptest strategy macro expanding to f() must fail closed and catch broken f()"
+        );
+        assert_eq!(res.mode, "fallback-full-test");
+        assert_eq!(res.tests_failed, vec!["tests::law"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_stale_callgraph_refreshed_after_test_only_edit() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_stale_cg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"stale_cg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let v1 = r#"pub fn f() -> i64 { 1 }
+pub fn g() -> i64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a() {
+        assert_eq!(f(), 1);
+    }
+
+    #[test]
+    fn test_b() {
+        assert!(g() > 0);
+    }
+}
+"#;
+        fs::write(&lib_rs, v1).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("stale_cg"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Edit test_a to call `g()` instead of `f()` (passes via daemon-test-only).
+        let v2 = v1.replace("assert_eq!(f(), 1);", "assert_eq!(g(), 1);");
+        fs::write(&lib_rs, &v2).unwrap();
+        let test_edit = daemon.test_scoped(Some("stale_cg"), &[]).unwrap();
+        assert!(test_edit.ok, "test-only edit failed: {}", test_edit.stderr);
+        assert_eq!(test_edit.mode, "daemon-test-only");
+
+        // Now edit `g()` to return `2`: test_a MUST be selected via refreshed callgraph and FAIL!
+        let v3 = v2.replace("pub fn g() -> i64 { 1 }", "pub fn g() -> i64 { 2 }");
+        fs::write(&lib_rs, &v3).unwrap();
+        let prod_edit = daemon.test_scoped(Some("stale_cg"), &[]).unwrap();
+        assert!(
+            !prod_edit.ok,
+            "editing g() after test_a switched from f() to g() MUST fail (never stale callgraph)"
+        );
+        assert!(
+            prod_edit.tests_failed.iter().any(|t| t == "tests::test_a"),
+            "expected tests::test_a to fail, got {:?}",
+            prod_edit.tests_failed
+        );
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_assert_eq_include_in_macro_tokens_fails_closed() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_macro_arg_inc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"mac_inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let inc_path = ws.join("src/n.inc");
+        fs::write(&inc_path, "1u64\n").unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn check_inc() {\n        assert_eq!(include!(\"n.inc\"), 1);\n    }\n}\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("mac_inc"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Edit `n.inc` without touching `src/lib.rs`: must fail closed and catch the failure!
+        fs::write(&inc_path, "2u64\n").unwrap();
+        let broken = daemon.test_scoped(Some("mac_inc"), &[]).unwrap();
+        assert!(
+            !broken.ok,
+            "assert_eq!(include!(\"n.inc\"), 1) must fail closed on n.inc edit"
+        );
+        assert_eq!(broken.mode, "fallback-full-test");
+        assert_eq!(broken.tests_failed, vec!["tests::check_inc"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_cargo_config_toml_invalidates_cached_green() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_cargo_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"cfg_audit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "#[test]\nfn audit_flag_off() {\n    assert!(!cfg!(audit), \"audit cfg enabled\");\n}\n",
+        )
+        .unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("cfg_audit"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+        assert_eq!(base.tests_run, vec!["audit_flag_off"]);
+
+        // Confirm cached green reuse works before `.cargo/config.toml` changes.
+        let reuse = daemon.test_scoped(Some("cfg_audit"), &[]).unwrap();
+        assert!(reuse.ok);
+        assert_eq!(reuse.mode, "daemon-no-change");
+
+        // Writing `.cargo/config.toml` with `--cfg audit` must invalidate cached green and fail!
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"audit\"]\n",
+        )
+        .unwrap();
+        let broken = daemon.test_scoped(Some("cfg_audit"), &[]).unwrap();
+        assert!(
+            !broken.ok,
+            ".cargo/config.toml adding --cfg audit must invalidate cached green and fail"
+        );
+        assert_eq!(broken.mode, "fallback-full-test");
+        assert_eq!(broken.tests_failed, vec!["audit_flag_off"]);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn e2e_use_as_alias_call_marks_test_impacted_after_edit() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_use_alias_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"alias_e2e\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        let v1 = r#"pub fn g() -> i64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::g as alias;
+
+    #[test]
+    fn test_a() {
+        assert_eq!(alias(), 1);
+    }
+}
+"#;
+        fs::write(&lib_rs, v1).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        let base = daemon.test_scoped(Some("alias_e2e"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Edit `g()` -> `test_a` calls `g` via `use super::g as alias;` and MUST fail!
+        fs::write(&lib_rs, v1.replace("{ 1 }", "{ 2 }")).unwrap();
+        let res = daemon.test_scoped(Some("alias_e2e"), &[]).unwrap();
+        assert!(!res.ok, "editing g() must fail test_a even when called through `as alias`");
+        assert!(
+            res.tests_failed.iter().any(|t| t == "tests::test_a"),
+            "expected tests::test_a to fail, got {:?}",
+            res.tests_failed
+        );
 
         let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
         let _ = fs::remove_dir_all(&ws);

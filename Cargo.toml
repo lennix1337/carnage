@@ -1,7 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/carnage", "examples"]
-exclude = ["fixtures/bench-ws", "crates/carnage-driver"]
+exclude = [
+    "fixtures/bench-ws",
+    "crates/carnage-driver",
+    "benchmarks/blood/1brc",
+    "benchmarks/blood/wasm",
+    "benchmarks/blood/scheduler-eval",
+    "benchmarks/blood/rbench",
+]
 
 [profile.dev.package."*"]
 opt-level = 2

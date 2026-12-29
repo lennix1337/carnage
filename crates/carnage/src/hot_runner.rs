@@ -75,6 +75,435 @@ fn detect_cranelift_backend() -> CraneliftBackend {
     CraneliftBackend::None
 }
 
+/// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds (`-C embed-bitcode=no` cuts dev `.rlib`
+/// size by ~41% and skips LLVM bitcode serialization with zero effect on release/LTO builds).
+fn hot_runner_rustflags(use_cranelift: bool) -> &'static str {
+    if use_cranelift {
+        "-Z codegen-backend=cranelift -C embed-bitcode=no"
+    } else {
+        "-C embed-bitcode=no"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShadowRustflags {
+    Rustflags(String),
+    EncodedRustflags(String),
+}
+
+fn flag_conflicts_with_shadow(flag: &str) -> bool {
+    let f = flag.trim();
+    f == "embed-bitcode=yes"
+        || f == "-Cembed-bitcode=yes"
+        || f == "lto"
+        || f == "-Clto"
+        || f.starts_with("lto=")
+        || f.starts_with("-Clto=")
+        || f.starts_with("codegen-backend=")
+        || f.starts_with("-Zcodegen-backend=")
+}
+
+fn build_shadow_rustflags(
+    use_cranelift: bool,
+    existing_rustflags: Option<&str>,
+    existing_encoded: Option<&str>,
+) -> Result<ShadowRustflags, String> {
+    let extra_parts: &[&str] = if use_cranelift {
+        &["-Z", "codegen-backend=cranelift", "-C", "embed-bitcode=no"]
+    } else {
+        &["-C", "embed-bitcode=no"]
+    };
+    if let Some(enc) = existing_encoded
+        && !enc.is_empty()
+    {
+        if enc.split('\x1f').any(flag_conflicts_with_shadow) {
+            return Err(
+                "CARGO_ENCODED_RUSTFLAGS conflicts with hot-runner shadow build flags".into(),
+            );
+        }
+        let mut combined = enc.to_string();
+        for part in extra_parts {
+            combined.push('\x1f');
+            combined.push_str(part);
+        }
+        return Ok(ShadowRustflags::EncodedRustflags(combined));
+    }
+    if let Some(rf) = existing_rustflags {
+        let trimmed = rf.trim();
+        if !trimmed.is_empty() {
+            if trimmed.split_whitespace().any(flag_conflicts_with_shadow) {
+                return Err("RUSTFLAGS conflicts with hot-runner shadow build flags".into());
+            }
+            return Ok(ShadowRustflags::Rustflags(format!(
+                "{trimmed} {}",
+                hot_runner_rustflags(use_cranelift)
+            )));
+        }
+    }
+    Ok(ShadowRustflags::Rustflags(
+        hot_runner_rustflags(use_cranelift).to_string(),
+    ))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_basic_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'u' | b'U' => {
+                    let digits = if esc == b'u' { 4 } else { 8 };
+                    let hex_slice = bytes.get(i + 1..i + 1 + digits)?;
+                    let hex_str = std::str::from_utf8(hex_slice).ok()?;
+                    let code = u32::from_str_radix(hex_str, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                    i += 1 + digits;
+                }
+                other => {
+                    out.push(other as char);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let rest = std::str::from_utf8(&bytes[i..]).ok()?;
+        let ch = rest.chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_toml_key_segments(raw: &str) -> Option<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut segs = Vec::new();
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let seg = if bytes[i] == b'"' {
+            let (s, next) = parse_toml_basic_string(bytes, i)?;
+            i = next;
+            s
+        } else if bytes[i] == b'\'' {
+            let start = i + 1;
+            let rel_end = bytes[start..].iter().position(|&b| b == b'\'')?;
+            let s = std::str::from_utf8(&bytes[start..start + rel_end])
+                .ok()?
+                .to_string();
+            i = start + rel_end + 1;
+            s
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            std::str::from_utf8(&bytes[start..i]).ok()?.to_string()
+        };
+        segs.push(seg);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'.' {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    if segs.is_empty() { None } else { Some(segs) }
+}
+
+fn split_unquoted_eq(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '=' => return Some((&line[..idx], &line[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn path_is_rustflags_key(full_path: &[String]) -> bool {
+    if full_path.len() == 2 && full_path[0] == "build" && full_path[1] == "rustflags" {
+        return true;
+    }
+    if full_path.len() >= 3
+        && full_path[0] == "target"
+        && full_path.last().map(String::as_str) == Some("rustflags")
+    {
+        return true;
+    }
+    if full_path.len() == 2
+        && full_path[0] == "env"
+        && matches!(
+            full_path[1].as_str(),
+            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn inline_table_defines_rustflags(rhs: &str, prefix: &[String]) -> bool {
+    let trimmed = rhs.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                entries.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+
+    for entry in entries {
+        let Some((lhs, val)) = split_unquoted_eq(entry.trim()) else {
+            continue;
+        };
+        let Some(segs) = parse_toml_key_segments(lhs) else {
+            continue;
+        };
+        let mut full = prefix.to_vec();
+        full.extend(segs);
+        if path_is_rustflags_key(&full) || inline_table_defines_rustflags(val, &full) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cargo_config_defines_rustflags(contents: &str) -> bool {
+    let mut current_section: Vec<String> = Vec::new();
+    for raw_line in contents.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
+            current_section = parse_toml_key_segments(header).unwrap_or_default();
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_unquoted_eq(line)
+            && let Some(key_segs) = parse_toml_key_segments(lhs)
+        {
+            let mut full_path = current_section.clone();
+            full_path.extend(key_segs);
+            if path_is_rustflags_key(&full_path)
+                || inline_table_defines_rustflags(rhs, &full_path)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_cargo_config_rustflags(workspace_root: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    for dir in start.ancestors() {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let candidate = dir.join(rel);
+            if let Ok(contents) = fs::read_to_string(&candidate)
+                && cargo_config_defines_rustflags(&contents)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(ch) = cargo_home {
+        for rel in ["config.toml", "config"] {
+            let candidate = ch.join(rel);
+            if let Ok(contents) = fs::read_to_string(&candidate)
+                && cargo_config_defines_rustflags(&contents)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn ensure_no_cargo_config_rustflags(workspace_root: &Path) -> Result<(), String> {
+    if let Some(cfg_path) = find_cargo_config_rustflags(workspace_root) {
+        return Err(format!(
+            "cargo config rustflags in {} disable hot-runner shadow builds; falling back to cargo test",
+            cfg_path.display()
+        ));
+    }
+    if std::env::vars_os().any(|(k, v)| {
+        !v.is_empty()
+            && k.to_str().is_some_and(|s| {
+                s == "CARGO_BUILD_RUSTFLAGS"
+                    || (s.starts_with("CARGO_TARGET_") && s.ends_with("_RUSTFLAGS"))
+            })
+    }) {
+        return Err(
+            "CARGO_*_RUSTFLAGS env overrides disable hot-runner shadow builds; falling back to cargo test"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn apply_shadow_rustflags(
+    cmd: &mut Command,
+    workspace_root: &Path,
+    use_cranelift: bool,
+) -> Result<(), String> {
+    ensure_no_cargo_config_rustflags(workspace_root)?;
+    let existing_rf = std::env::var("RUSTFLAGS").ok();
+    let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    match build_shadow_rustflags(
+        use_cranelift,
+        existing_rf.as_deref(),
+        existing_enc.as_deref(),
+    )? {
+        ShadowRustflags::Rustflags(flags) => {
+            cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env("RUSTFLAGS", flags);
+        }
+        ShadowRustflags::EncodedRustflags(flags) => {
+            cmd.env_remove("RUSTFLAGS")
+                .env("CARGO_ENCODED_RUSTFLAGS", flags);
+        }
+    }
+    Ok(())
+}
+
 /// Locate the `carnage` binary to use as `RUSTC_WORKSPACE_WRAPPER` for shadow `--cfg test`
 /// builds. Returns `None` under `cargo test` if no sibling `carnage` binary exists.
 fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
@@ -491,6 +920,7 @@ impl Drop for HotRunner {
 impl HotRunner {
     /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `<cache_dir>/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
+        ensure_no_cargo_config_rustflags(&state.root)?;
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let crates_dir = shadow_root.join("crates");
         fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
@@ -668,9 +1098,13 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             {
                 build_cmd.env("CC", "/usr/bin/clang");
             }
-            if backend != CraneliftBackend::None {
-                build_cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
-            }
+            crate::check::apply_cached_macos_sdkroot(&mut build_cmd);
+            build_cmd.env_remove("CARGO_PROFILE_DEV_LTO");
+            apply_shadow_rustflags(
+                &mut build_cmd,
+                &state.root,
+                backend != CraneliftBackend::None,
+            )?;
             build_cmd
                 .env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
@@ -682,24 +1116,24 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             } else {
                 build_cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
             }
-            build_cmd.current_dir(&shadow_root).output()
+            build_cmd
+                .current_dir(&shadow_root)
+                .output()
+                .map_err(|e| format!("build hot_runner: {e}"))
         };
-        let mut out = run_harness_build(cranelift_backend)
-            .map_err(|e| format!("build hot_runner: {e}"))?;
+        let mut out = run_harness_build(cranelift_backend)?;
         if !out.status.success() && cranelift_backend != CraneliftBackend::None {
             // Cranelift/nightly failed to build the shadow harness: fall back soundly to stable LLVM.
             let _ = fs::remove_dir_all(shadow_root.join("target"));
             cranelift_backend = CraneliftBackend::None;
-            out = run_harness_build(CraneliftBackend::None)
-                .map_err(|e| format!("rebuild hot_runner: {e}"))?;
+            out = run_harness_build(CraneliftBackend::None)?;
         }
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
                 // Recover from a stale/interrupted shadow target/debug/deps directory.
                 let _ = fs::remove_dir_all(shadow_root.join("target"));
-                out = run_harness_build(cranelift_backend)
-                    .map_err(|e| format!("rebuild hot_runner: {e}"))?;
+                out = run_harness_build(cranelift_backend)?;
             }
         }
         if !out.status.success() {
@@ -877,9 +1311,13 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             {
                 cmd.env("CC", "/usr/bin/clang");
             }
-            if use_cranelift && self.cranelift_backend != CraneliftBackend::None {
-                cmd.env("RUSTFLAGS", "-Z codegen-backend=cranelift");
-            }
+            crate::check::apply_cached_macos_sdkroot(&mut cmd);
+            cmd.env_remove("CARGO_PROFILE_DEV_LTO");
+            apply_shadow_rustflags(
+                &mut cmd,
+                &state.root,
+                use_cranelift && self.cranelift_backend != CraneliftBackend::None,
+            )?;
             cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
                 .env("CARGO_BUILD_RUSTC_WRAPPER", "");
@@ -889,14 +1327,15 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             } else {
                 cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
             }
-            cmd.current_dir(&shadow_root).output()
+            cmd.current_dir(&shadow_root)
+                .output()
+                .map_err(|e| format!("build __carnage_patch: {e}"))
         };
 
-        let mut out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)
-            .map_err(|e| format!("build __carnage_patch: {e}"))?;
+        let mut out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)?;
         if !out.status.success() && self.cranelift_backend != CraneliftBackend::None {
             // Fall back cleanly to default LLVM codegen on the same toolchain if Cranelift rejects the crate.
-            out = run_patch_build(false).map_err(|e| format!("rebuild __carnage_patch: {e}"))?;
+            out = run_patch_build(false)?;
         }
         if !out.status.success() {
             return Err(format!(
@@ -1124,20 +1563,19 @@ fn transform_crate_lib(
                 if let Some((_, sub_items)) = &item_mod.content {
                     out.push_str(&format!("pub mod {carnage_mod} {{\n"));
                     for sub in sub_items {
-                        if let Item::Fn(tf) = sub {
-                            let is_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
-                            if is_test {
-                                let tname = tf.sig.ident.to_string();
-                                let qual_test = format!("{crate_name}::{mod_name}::{tname}");
-                                registered_tests.insert(qual_test.clone());
-                                test_arms.push(format!(
-                                    "            \"{qual_test}\" => {{ {lib_name}::{carnage_mod}::{tname}(); }}"
-                                ));
-                                let sig_str = tf.sig.to_token_stream().to_string();
-                                let blk_str = tf.block.to_token_stream().to_string();
-                                out.push_str(&format!("    pub {sig_str} {blk_str}\n"));
-                                continue;
-                            }
+                        if let Item::Fn(tf) = sub
+                            && is_hot_runnable_test_fn(tf)
+                        {
+                            let tname = tf.sig.ident.to_string();
+                            let qual_test = format!("{crate_name}::{mod_name}::{tname}");
+                            registered_tests.insert(qual_test.clone());
+                            test_arms.push(format!(
+                                "            \"{qual_test}\" => {{ {lib_name}::{carnage_mod}::{tname}(); }}"
+                            ));
+                            let sig_str = tf.sig.to_token_stream().to_string();
+                            let blk_str = tf.block.to_token_stream().to_string();
+                            out.push_str(&format!("    pub {sig_str} {blk_str}\n"));
+                            continue;
                         }
                         out.push_str("    ");
                         out.push_str(&sub.to_token_stream().to_string());
@@ -1154,6 +1592,35 @@ fn transform_crate_lib(
     }
 
     Ok(out)
+}
+
+/// Only plain synchronous unit-returning `#[test]` functions without `#[should_panic]`,
+/// `#[ignore]`, `#[cfg]`, or custom test attributes may run inside `HotRunner`; all others
+/// must delegate to `libtest` (`cargo test`) so Rust test semantics stay exact.
+fn is_hot_runnable_test_fn(tf: &ItemFn) -> bool {
+    let has_plain_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
+    if !has_plain_test {
+        return false;
+    }
+    let has_unsupported_attr = tf.attrs.iter().any(|a| {
+        let Some(id) = a.path().get_ident() else {
+            return true;
+        };
+        !matches!(
+            id.to_string().as_str(),
+            "test" | "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
+        )
+    });
+    if has_unsupported_attr {
+        return false;
+    }
+    matches!(tf.sig.output, ReturnType::Default)
+        && tf.sig.asyncness.is_none()
+        && tf.sig.unsafety.is_none()
+        && tf.sig.constness.is_none()
+        && tf.sig.abi.is_none()
+        && tf.sig.inputs.is_empty()
+        && tf.sig.generics.params.is_empty()
 }
 
 fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
@@ -1693,5 +2160,180 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hot_runner_rustflags_disables_bitcode_on_dev_builds() {
+        assert_eq!(hot_runner_rustflags(false), "-C embed-bitcode=no");
+        assert_eq!(
+            hot_runner_rustflags(true),
+            "-Z codegen-backend=cranelift -C embed-bitcode=no"
+        );
+    }
+
+    #[test]
+    fn transform_rejects_result_should_panic_ignore_async_and_unsafe_tests() {
+        let src = r#"
+pub fn f() -> u64 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_ok() {
+        assert_eq!(f(), 1);
+    }
+
+    #[test]
+    fn returns_result() -> Result<(), &'static str> {
+        if f() == 1 { Ok(()) } else { Err("wrong") }
+    }
+
+    #[test]
+    #[should_panic]
+    fn expects_panic() {
+        panic!("boom");
+    }
+
+    #[test]
+    #[ignore]
+    fn ignored_test() {
+        assert_eq!(f(), 1);
+    }
+
+    #[test]
+    async fn async_test() {
+        assert_eq!(f(), 1);
+    }
+
+    #[test]
+    unsafe fn unsafe_test() {
+        assert_eq!(f(), 1);
+    }
+}
+"#;
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let _out = transform_crate_lib(
+            "demo",
+            "demo",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+        )
+        .unwrap();
+        assert_eq!(
+            tests,
+            BTreeSet::from(["demo::tests::plain_ok".to_string()]),
+            "only plain synchronous unit-returning #[test] fns may register in HotRunner: {tests:?}"
+        );
+        assert_eq!(test_arms.len(), 1);
+    }
+
+    #[test]
+    fn build_shadow_rustflags_preserves_user_flags_and_fails_closed_on_conflicts() {
+        assert_eq!(
+            build_shadow_rustflags(false, None, None).unwrap(),
+            ShadowRustflags::Rustflags("-C embed-bitcode=no".into())
+        );
+        assert_eq!(
+            build_shadow_rustflags(false, Some("--cfg audit"), None).unwrap(),
+            ShadowRustflags::Rustflags("--cfg audit -C embed-bitcode=no".into())
+        );
+        assert_eq!(
+            build_shadow_rustflags(true, Some("--cfg audit"), None).unwrap(),
+            ShadowRustflags::Rustflags(
+                "--cfg audit -Z codegen-backend=cranelift -C embed-bitcode=no".into()
+            )
+        );
+        assert_eq!(
+            build_shadow_rustflags(false, Some("--ignored"), Some("--cfg\x1faudit")).unwrap(),
+            ShadowRustflags::EncodedRustflags("--cfg\x1faudit\x1f-C\x1fembed-bitcode=no".into())
+        );
+        assert!(
+            build_shadow_rustflags(false, None, Some("--cfg\x1faudit\x1f-Cembed-bitcode=yes"))
+                .is_err()
+        );
+        assert!(
+            build_shadow_rustflags(false, None, Some("-Z\x1fcodegen-backend=llvm")).is_err()
+        );
+        assert!(build_shadow_rustflags(false, Some("-C lto=fat"), None).is_err());
+    }
+
+    #[test]
+    fn cargo_config_rustflags_fails_closed_for_shadow_builds() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_cfg_rustflags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"cfg_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn f() -> u64 { 1 }\n").unwrap();
+
+        // 1. `[build] rustflags` in `.cargo/config.toml` must fail closed.
+        let cfg_path = ws.join(".cargo/config.toml");
+        fs::write(&cfg_path, "[build]\nrustflags = [\"--cfg\", \"audit\"]\n").unwrap();
+        assert_eq!(
+            find_cargo_config_rustflags(&ws).as_deref(),
+            Some(fs::canonicalize(&cfg_path).unwrap().as_path())
+        );
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let err = HotRunner::build_and_load(&state)
+            .err()
+            .expect("HotRunner must fail closed when .cargo/config.toml sets [build] rustflags");
+        assert!(
+            err.contains("cargo config rustflags"),
+            "unexpected error: {err}"
+        );
+
+        // 2. `[target.*] rustflags` in ancestor `.cargo/config` must also fail closed.
+        fs::remove_file(&cfg_path).unwrap();
+        let legacy_cfg = ws.join(".cargo/config");
+        fs::write(
+            &legacy_cfg,
+            "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"audit\"]\n",
+        )
+        .unwrap();
+        assert!(find_cargo_config_rustflags(&ws.join("src")).is_some());
+        assert!(ensure_no_cargo_config_rustflags(&ws).is_err());
+
+        // 3. Quoted TOML keys (`"rustflags"`, `'rustflags'`, `["build"]`, dotted & inline tables)
+        // must also fail closed.
+        for cfg_src in [
+            "[build]\n\"rustflags\" = [\"--cfg\", \"audit\"]\n",
+            "[\"build\"]\n'rustflags' = [\"--cfg\", \"audit\"]\n",
+            "[target.'cfg(target_os = \"macos\")']\n\"rustflags\" = [\"--cfg\", \"audit\"]\n",
+            "target.'cfg(target_os = \"macos\")'.\"rustflags\" = [\"--cfg\", \"audit\"]\n",
+            "build = { \"rustflags\" = [\"--cfg\", \"audit\"] }\n",
+        ] {
+            fs::write(&legacy_cfg, cfg_src).unwrap();
+            assert!(
+                find_cargo_config_rustflags(&ws).is_some(),
+                "quoted TOML rustflags must be detected: {cfg_src}"
+            );
+            assert!(ensure_no_cargo_config_rustflags(&ws).is_err());
+        }
+
+        // 4. Config without rustflags (e.g., jobs / linker only) must NOT trip.
+        fs::write(&legacy_cfg, "[build]\njobs = 4\n# rustflags = [\"--cfg\"]\n").unwrap();
+        assert!(find_cargo_config_rustflags(&ws).is_none());
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -1,8 +1,14 @@
 /target
 /fixtures/bench-ws/target
 /crates/carnage-driver/target
+/benchmarks/blood/*/target
 /.carnage/*
 !/.carnage/ratchet.txt
 /fixtures/bench-ws/.carnage
+/.brs
+/fixtures/bench-ws/.brs
+/a.o
+/bazel-*
+/MODULE.bazel.lock
 *.profraw
 *.profdata

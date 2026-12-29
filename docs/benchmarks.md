@@ -37,17 +37,18 @@ Each measurement applies a semantically equivalent 1-line edit inside a private 
 
 ## 2. Why Monolithic Crates Hit a Wall in Subprocess `rustc`
 
-Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc -Z time-passes` accounts for 100% of the ~400 ms subprocess floor:
+Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc -Z time-passes` accounts for the ~470 ms subprocess total:
 
 | `rustc` Pass | Time | Share | Eliminated by `carnage-driver`? |
 |---|---:|---:|---|
-| `expand_crate` / `macro_expand_crate` (all 503 files) | 119 ms | 25% | Reduced via RAM `StubbingFileLoader` |
-| `generate_crate_metadata` (unused `.rmeta`) | 82 ms | 17% | **Yes** (`Compilation::Stop`) |
-| `resolve_crate` / `late_resolve_crate` | 45 ms | 10% | Reduced via sibling stubbing |
-| `coherence_checking` | 38 ms | 8% | **Yes** (private body cannot affect coherence) |
-| `serialize_dep_graph` + incremental persistence | 38 ms | 8% | **Yes** (`Compilation::Stop`) |
-| `misc_checking_3` + `privacy` + `lints` | 74 ms | 16% | **Yes** (unchanged items skipped) |
-| Edited body `typeck` + `mir_borrowck` | **5.30 ms** | **1.3%** | **Kept** (100% real `rustc` soundness) |
+| `expand_crate` / `macro_expand_crate` (all 503 files) | 119 ms | 25.3% | Reduced via RAM `StubbingFileLoader` |
+| `generate_crate_metadata` (unused `.rmeta`) | 82 ms | 17.4% | **Yes** (`Compilation::Stop`) |
+| `misc_checking_3` + `privacy` + `lints` | 74 ms | 15.7% | **Yes** (unchanged items skipped) |
+| `resolve_crate` / `late_resolve_crate` | 45 ms | 9.6% | Reduced via sibling stubbing |
+| `coherence_checking` | 38 ms | 8.1% | **Yes** (private body cannot affect coherence) |
+| `serialize_dep_graph` + incremental persistence | 38 ms | 8.1% | **Yes** (`Compilation::Stop`) |
+| Remaining passes (parse, lowering, HIR/query overhead) | ~69 ms | 14.7% | Mostly eliminated by targeted query scope |
+| Edited body `typeck` + `mir_borrowck` | **5.30 ms** | **1.1%** | **Kept** (100% real `rustc` soundness) |
 
 ## 3. Multi-Crate Edit-to-Check & Edit-to-Test (`fixtures/bench-ws`)
 
@@ -62,7 +63,7 @@ Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc
 | T0 `cargo test --workspace` | 1,321.12 ms | 1,338.48 ms | 3,130.63 KB | 112.2 MB | 1.0× |
 | T1 `carnage check` (standalone) | 48.96 ms | 52.61 ms | 0.00 KB | 87.6 MB | **7.0×** |
 | T2 `carnage check` (warm daemon) | 48.37 ms | 50.35 ms | 0.00 KB | 7.7 MB | **7.1×** |
-| **T3 `carnage test` (daemon + Cranelift hot-patch)** | **48.02 ms** | **50.40 ms** | **0.00 KB** | **7.7 MB** | **20.9× (lib) / 27.5× (full)** |
+| **T3 `carnage test` (daemon + Cranelift hot-patch)** | **48.02 ms** | **50.40 ms** | **0.00 KB** | **7.7 MB** | **21.0× (lib) / 27.5× (full)** |
 
 ### 100% Accounting of the 48.02 ms T3 Edit-to-Test Window
 
@@ -77,19 +78,21 @@ Profiling a warm incremental 1-line edit to `tokio/src/util/rand.rs` with `rustc
 
 Sustained throughput: **20.57 edits/sec** without a cold daemon restart.
 
-## 4. Head-to-Head 3-Way Comparison: Normal Rust vs Blood 0.0.24 vs `carnage`
+## 4. Historical Snapshot: Normal Rust vs Blood 0.0.24 vs `carnage`
 
-All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos-arm64`, and `carnage`) were run on the same Apple M5 Ultra on equivalent workloads (11-test scoring benchmark with 8 impacted / 3 unrelated tests, 50 MB SIMD byte scan, and 1,000,000-row `Star` -> `StarSoA` pack):
+> For current matched `blood 0.0.26` comparisons on identical fixtures (`1brc`, `wasm32`, `scheduler-eval`, `rbench`, and the 8 `blood-lang.org` examples), see [benchmarks/blood/README.md](../benchmarks/blood/README.md) and [docs/comparisons/blood-parity.md](comparisons/blood-parity.md).
+
+All three toolchains (`rustc 1.101.0` / `1.103.0-nightly`, `blood 0.0.24` `macos-arm64`, and `carnage`) were run on the same Apple M5 Ultra on 50 MiB SIMD byte scan, 1,000,000-row `Star` -> `StarSoA` pack, and the 11-test `bench-ws` scoring fixture:
 
 | Workload | Normal Rust (`cargo`) | Blood (`blood 0.0.24`) | `carnage` | Notes |
 |---|---:|---:|---:|---|
-| **1-line body edit -> `check` (p50 / p95)** | 341.32 ms / 2,863.97 ms | 22.96 ms / 107.08 ms | **12.27 ms** / 29.59 ms | `carnage-driver` on 10-crate `ripgrep` (**1.87×** faster than Blood's 1-file check) |
+| **1-line body edit -> `check` (`bench-ws` / 1-file Blood, p50 / p95)** | 341.32 ms / 2,863.97 ms | **22.96 ms** / 107.08 ms | 48.37 ms / 50.35 ms *(stable daemon)* | Separate fixtures: `bench-ws` has 6 Rust crates; Blood is 1 file. (On 10-crate `ripgrep`, `carnage-driver` checked in 12.27 ms p50.) |
 | **1-line body edit -> `test` (p50 / p95)** | 1,321.12 ms / 1,338.48 ms | 202.09 ms / 1,824.52 ms | **48.02 ms** / **50.40 ms** | Both run 8 impacted tests & skip/cache 3 (**4.21×** faster p50, **36×** faster p95) |
-| **50 MB SIMD byte scan (`--release`)** | **0.534 ms** (**91.4 GB/s**) | 0.592 ms (82.5 GB/s) | **0.534 ms** (**91.4 GB/s**) | Identical worst-case needle at byte 52,428,799 |
+| **50 MiB SIMD byte scan (`--release`)** | **0.534 ms** (**91.4 GiB/s**) | 0.592 ms (82.5 GiB/s) | **0.534 ms** (**91.4 GiB/s**) | Identical 50 MiB buffer, worst-case needle at byte 52,428,799 |
 | **1M-row `Star` -> `StarSoA` pack (`--release`)** | 0.934 ms | **0.701 ms** | 0.934 ms | `StarSoA::with_capacity(1_000_000)` vs Blood `@derive(Copy, std.SoA)` |
-| **Airlock BFS model check** | **0.498 µs** | `verify.Model` unbound in 0.0.24 | **0.498 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
-| **Vault property test + 3-step shrink** | **0.347 µs** | 44.15 ms *(VM `test_run`)* | **0.347 µs** | [examples/src/shrinking.rs](../examples/src/shrinking.rs) |
-| **Deterministic concurrency (4 scenarios)** | **2.5 ns** | 286.29 ms *(VM `test_run`)* | **2.5 ns** | [examples/src/concurrency.rs](../examples/src/concurrency.rs) |
+| **Airlock BFS model check** *(native fn)* | **0.498 µs** | `verify.Model` unbound in 0.0.24 | **0.498 µs** | [examples/src/airlock.rs](../examples/src/airlock.rs) |
+| **Vault property test + 3-step shrink** | **0.347 µs** *(native fn)* | 44.15 ms *(whole-VM `test_run`)* | **0.347 µs** *(native fn)* | Different timing boundaries (native call vs Blood VM test harness) |
+| **Deterministic concurrency (4 scenarios)** | **2.5 ns** *(native fn)* | 286.29 ms *(whole-VM `test_run`)* | **2.5 ns** *(native fn)* | Different timing boundaries (native call vs Blood VM test harness) |
 
 ## 5. Full Gap, Hole & Production Comparison Report
 
@@ -130,4 +133,7 @@ cargo test --workspace
 cargo build --release
 cargo run --release --bin bench -- all
 cargo run --release --bin blood_bench
+cargo run --release --bin blood_examples_bench
 ```
+
+See [benchmarks/blood/README.md](../benchmarks/blood/README.md) for the full 3-way Rust vs Blood `0.0.26` vs `carnage` breakdown across all four `anomalyco/blood` benchmark suites (`1brc`, `wasm`, `scheduler-eval`, `rbench`).

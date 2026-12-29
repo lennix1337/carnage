@@ -16,6 +16,12 @@ use checks::{
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use floor_rules::{
+    UseAliases, collect_use_metadata, expand_arch_path, expr_is_mpsc_channel_call,
+    expr_uses_mpsc_rx, is_vendor_simd_arch, is_vendor_simd_symbol, type_is_mpsc_receiver,
+    type_is_mutex_around_mpsc_receiver,
+};
+
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
@@ -91,7 +97,7 @@ fn policy_lint(entry: &syn::Meta) -> bool {
     )
 }
 
-fn has_align_attr(attrs: &[Attribute]) -> bool {
+fn has_repr_c_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         if !a.path().is_ident("repr") {
             return false;
@@ -103,13 +109,82 @@ fn has_align_attr(attrs: &[Attribute]) -> bool {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        s.contains("align(128)") || s.contains("align(64)")
+        s.contains("(C)") || s.contains("(C,") || s.contains(",C)") || s.contains(",C,")
     })
 }
 
+fn type_is_cache_padded_wrapper(ty: &Type) -> bool {
+    match ty {
+        Type::Path(tp) => tp.path.segments.last().is_some_and(|seg| {
+            let id = seg.ident.to_string();
+            matches!(
+                id.as_str(),
+                "CachePadded" | "CacheLinePadded" | "Padded" | "Aligned" | "Aligned64" | "Aligned128"
+            )
+        }),
+        Type::Group(g) => type_is_cache_padded_wrapper(&g.elem),
+        Type::Paren(p) => type_is_cache_padded_wrapper(&p.elem),
+        _ => false,
+    }
+}
+
+fn type_is_explicit_cache_pad(ty: &Type) -> bool {
+    if let Type::Array(arr) = ty {
+        let elem_bytes = match arr.elem.as_ref() {
+            Type::Path(tp) => match tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .as_deref()
+            {
+                Some("u8" | "i8") => 1usize,
+                Some("u16" | "i16") => 2,
+                Some("u32" | "i32") => 4,
+                Some("u64" | "i64" | "usize" | "isize") => 8,
+                Some("u128" | "i128") => 16,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if elem_bytes > 0
+            && let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(n),
+                ..
+            }) = &arr.len
+            && let Ok(count) = n.base10_parse::<usize>()
+        {
+            return count.saturating_mul(elem_bytes) >= 128;
+        }
+    }
+    false
+}
+
 fn type_contains_sync_primitive(ty: &Type) -> bool {
+    if type_is_cache_padded_wrapper(ty) {
+        return false;
+    }
     let s = ty.to_token_stream().to_string();
     s.contains("Atomic") || s.contains("Mutex") || s.contains("RwLock")
+}
+
+fn struct_has_adjacent_unpadded_sync_fields(node: &ItemStruct) -> bool {
+    let repr_c = has_repr_c_attr(&node.attrs);
+    let mut sync_count = 0usize;
+    let mut seen_sync_since_pad = false;
+    let mut has_unseparated_pair = false;
+    for f in &node.fields {
+        if type_contains_sync_primitive(&f.ty) {
+            sync_count += 1;
+            if seen_sync_since_pad {
+                has_unseparated_pair = true;
+            }
+            seen_sync_since_pad = true;
+        } else if repr_c && type_is_explicit_cache_pad(&f.ty) {
+            seen_sync_since_pad = false;
+        }
+    }
+    sync_count >= 2 && has_unseparated_pair
 }
 
 fn type_is_boxed_collection(ty: &Type) -> Option<(&'static str, &'static str)> {
@@ -191,6 +266,8 @@ struct TieredVisitor<'a> {
     file_hash_fields: BTreeSet<String>,
     sorted_locals: Vec<String>,
     order_independent: bool,
+    aliases: UseAliases,
+    mpsc_rx_vars: Vec<String>,
     findings: Vec<HotFinding>,
     seen: BTreeSet<(String, String)>,
 }
@@ -278,6 +355,13 @@ impl<'a> TieredVisitor<'a> {
             }
             _ => {
                 if self.live()
+                    && (path == "Mutex::new" || path.ends_with("::Mutex::new"))
+                    && let Some(arg) = call.args.first()
+                    && expr_uses_mpsc_rx(arg, &self.mpsc_rx_vars)
+                {
+                    self.report("live", "mutex_around_mpsc_receiver");
+                }
+                if self.live()
                     && let Some(ty) = path.strip_suffix("::with_capacity")
                     && matches!(
                         ty.rsplit("::").next(),
@@ -343,6 +427,7 @@ impl<'a> TieredVisitor<'a> {
         let outer_small = std::mem::take(&mut self.small_int_vars);
         let outer_hash = std::mem::take(&mut self.hash_vars);
         let outer_sorted = std::mem::take(&mut self.sorted_locals);
+        let outer_mpsc_rx = std::mem::take(&mut self.mpsc_rx_vars);
         let outer_oi = std::mem::take(&mut self.order_independent);
         let cold = std::mem::take(&mut self.cold);
         let returning = std::mem::take(&mut self.returning);
@@ -355,8 +440,16 @@ impl<'a> TieredVisitor<'a> {
                 if self.hot() {
                     self.binding(&arg.pat, Some(&arg.ty), None);
                 }
+                if self.live()
+                    && type_is_mutex_around_mpsc_receiver(&arg.ty, &self.aliases)
+                {
+                    self.report("live", "mutex_around_mpsc_receiver");
+                }
                 if let syn::Pat::Ident(name) = arg.pat.as_ref() {
                     let id = name.ident.to_string();
+                    if type_is_mpsc_receiver(&arg.ty, &self.aliases) {
+                        self.mpsc_rx_vars.push(id.clone());
+                    }
                     if is_small_int_type(&arg.ty) {
                         self.small_int_vars.push(id.clone());
                     } else if is_wire_int_type(&arg.ty) || is_wire_ident(&id) {
@@ -378,6 +471,7 @@ impl<'a> TieredVisitor<'a> {
         self.small_int_vars = outer_small;
         self.hash_vars = outer_hash;
         self.sorted_locals = outer_sorted;
+        self.mpsc_rx_vars = outer_mpsc_rx;
         self.order_independent = outer_oi;
         self.cold = cold;
         self.returning = returning;
@@ -514,22 +608,27 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
             return;
         }
         self.check_allow_attrs(&node.attrs);
+        if self.live() {
+            for f in &node.fields {
+                if type_is_mutex_around_mpsc_receiver(&f.ty, &self.aliases) {
+                    self.keys.insert(format!(
+                        "live {}::{}::mutex_around_mpsc_receiver",
+                        self.rel_file, node.ident
+                    ));
+                }
+            }
+        }
         if !self.hot() {
             return syn::visit::visit_item_struct(self, node);
         }
         let name = node.ident.to_string();
-        let sync_fields = node
-            .fields
-            .iter()
-            .filter(|f| type_contains_sync_primitive(&f.ty))
-            .count();
-        if sync_fields >= 2 && !has_align_attr(&node.attrs) {
+        if struct_has_adjacent_unpadded_sync_fields(node) {
             self.push(
                 node.span().start().line,
                 &name,
                 "unpadded_shared_atomic",
                 5,
-                "Pad shared Atomic/Mutex fields with `#[repr(align(128))]` to prevent Apple Silicon false sharing",
+                "Pad each shared Atomic/Mutex field (e.g. `CachePadded<T>` or a per-field `#[repr(align(128))]` wrapper) to prevent Apple Silicon false sharing",
             );
         }
         for f in &node.fields {
@@ -572,6 +671,7 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         let small_mark = self.small_int_vars.len();
         let hash_mark = self.hash_vars.len();
         let sorted_mark = self.sorted_locals.len();
+        let mpsc_rx_mark = self.mpsc_rx_vars.len();
         if self.verify() {
             self.sorted_locals.extend(sorted_locals_in_block(node));
         }
@@ -583,6 +683,7 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         self.small_int_vars.truncate(small_mark);
         self.hash_vars.truncate(hash_mark);
         self.sorted_locals.truncate(sorted_mark);
+        self.mpsc_rx_vars.truncate(mpsc_rx_mark);
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
@@ -859,7 +960,16 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 || tail.ends_with("::mpsc::channel")
                 || tail == "unbounded_channel"
                 || tail.ends_with("::unbounded_channel")
-                || tail == "crossbeam::channel::unbounded")
+                || tail == "crossbeam::channel::unbounded"
+                || tail
+                    .rsplit_once("::")
+                    .is_some_and(|(parent, fn_name)| {
+                        matches!(fn_name, "channel" | "unbounded_channel")
+                            && self
+                                .aliases
+                                .mpsc_modules
+                                .contains(parent.rsplit("::").next().unwrap_or(parent))
+                    }))
         {
             self.keys
                 .insert(format!("unbounded_channel {}", self.loc()));
@@ -920,6 +1030,32 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         }
         syn::visit::visit_local(self, local);
         self.order_independent = outer_oi;
+        if self.live() {
+            if ann_ty.is_some_and(|ty| type_is_mutex_around_mpsc_receiver(ty, &self.aliases)) {
+                self.report("live", "mutex_around_mpsc_receiver");
+            }
+            if let Some(init) = &local.init
+                && let syn::Pat::Tuple(tup) = pat
+                && tup.elems.len() == 2
+                && expr_is_mpsc_channel_call(&init.expr, &self.aliases)
+            {
+                let rx_pat = match &tup.elems[1] {
+                    syn::Pat::Type(pt) => pt.pat.as_ref(),
+                    other => other,
+                };
+                if let syn::Pat::Ident(rx_ident) = rx_pat {
+                    self.mpsc_rx_vars.push(rx_ident.ident.to_string());
+                }
+            }
+            if let Some(id) = &local_name {
+                if ann_ty.is_some_and(|ty| type_is_mpsc_receiver(ty, &self.aliases)) {
+                    self.mpsc_rx_vars.push(id.clone());
+                } else if self.mpsc_rx_vars.iter().any(|v| v == id) {
+                    // Shadowed by a non-receiver binding (e.g. `let rx = Arc::new(Mutex::new(rx));`).
+                    self.mpsc_rx_vars.retain(|v| v != id);
+                }
+            }
+        }
         if let Some(id) = local_name {
             if ann_ty.is_some_and(is_small_int_type) {
                 self.small_int_vars.push(id.clone());
@@ -966,16 +1102,45 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         }
     }
 
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if is_test_attr(&node.attrs) {
+            return;
+        }
+        let mut prefix = Vec::with_capacity(4);
+        let mut simd_hit = false;
+        let is_hot = self.hot();
+        collect_use_metadata(
+            &node.tree,
+            &mut prefix,
+            &mut self.aliases,
+            is_hot,
+            &mut simd_hit,
+        );
+        if is_hot && simd_hit {
+            let item = self.fn_label();
+            self.push(
+                node.span().start().line,
+                &item,
+                "vendor_simd",
+                3,
+                "Prefer portable `core::simd` or `.as_chunks::<64>()` over ISA-specific `core::arch` intrinsics so code scales across CPUs and GPU warps",
+            );
+        }
+        syn::visit::visit_item_use(self, node);
+    }
+
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if self.hot() && path.segments.len() >= 3 {
-            let mut segs = path.segments.iter();
-            if let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next())
-                && (a.ident == "core" || a.ident == "std")
-                && b.ident == "arch"
-                && matches!(
-                    c.ident.to_string().as_str(),
-                    "x86" | "x86_64" | "aarch64" | "arm" | "wasm32" | "riscv64"
-                )
+        if self.hot() && path.segments.len() >= 2 {
+            let segs: Vec<String> = path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let expanded = expand_arch_path(&segs, &self.aliases.arch);
+            if expanded.len() >= 3
+                && expanded[0] == "arch"
+                && is_vendor_simd_arch(&expanded[1])
+                && is_vendor_simd_symbol(&expanded[2])
             {
                 let item = self.fn_label();
                 self.push(
@@ -1183,6 +1348,16 @@ pub fn audit_tiered_file(
             }
         }
     }
+    let mut aliases = UseAliases::default();
+    for item in &parsed.items {
+        if let syn::Item::Use(u) = item
+            && !is_test_attr(&u.attrs)
+        {
+            let mut prefix = Vec::with_capacity(4);
+            let mut ignored_hit = false;
+            collect_use_metadata(&u.tree, &mut prefix, &mut aliases, false, &mut ignored_hit);
+        }
+    }
     let mut visitor = TieredVisitor {
         crate_name,
         rel_file,
@@ -1201,6 +1376,8 @@ pub fn audit_tiered_file(
         file_hash_fields,
         sorted_locals: Vec::new(),
         order_independent: false,
+        aliases,
+        mpsc_rx_vars: Vec::new(),
         buffers: Vec::new(),
         findings: Vec::new(),
         seen: BTreeSet::new(),

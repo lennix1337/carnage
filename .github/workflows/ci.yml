@@ -20,13 +20,21 @@ jobs:
         run: cargo test --workspace
       - name: Gate README claims (body, unused-pub, used-pub, fail-closed)
         run: |
-          cargo test -p carnage header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit -- --exact
-          cargo test -p carnage compute_changed_test_filter_narrows_test_edits_and_fails_closed_on_prod_edit -- --exact
-          cargo test -p carnage symbol_diff_unreferenced_pub_fn_impacts_only_defining_crate -- --exact
-          cargo test -p carnage symbol_diff_compute_score_impacts_only_referencing_crates -- --exact
-          cargo test -p carnage symbol_diff_reexport_and_wildcard_rdeps_never_false_green -- --exact
-          cargo test -p carnage prune_pub_items_for_consumer_drops_unused_and_keeps_transitive_deps -- --exact
-          cargo test -p carnage extract_consumer_used_symbols_fails_closed_on_glob_import -- --exact
+          for t in \
+            header::tests::header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit \
+            header::tests::compute_changed_test_filter_narrows_test_edits_and_fails_closed_on_prod_edit \
+            callgraph::tests::symbol_diff_unreferenced_pub_fn_impacts_only_defining_crate \
+            callgraph::tests::symbol_diff_compute_score_impacts_only_referencing_crates \
+            callgraph::tests::symbol_diff_reexport_and_wildcard_rdeps_never_false_green \
+            header::tests::prune_pub_items_for_consumer_drops_unused_and_keeps_transitive_deps \
+            header::tests::extract_consumer_used_symbols_fails_closed_on_glob_import
+          do
+            out="$(cargo test -p carnage --lib "$t" -- --exact)"
+            echo "$out"
+            echo "$out" | grep -q "1 passed"
+          done
+      - name: Gate Blood example benchmarks
+        run: cargo run --release --bin blood_examples_bench -- --check
       - name: Gate benchmark + fault-injection parity
         run: cargo run --release --bin bench -- check
       - name: Gate O(1) scaling & RSS budget (100 crates / 10k fns)

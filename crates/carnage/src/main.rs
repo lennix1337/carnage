@@ -13,7 +13,16 @@ use carnage::cli::{
     format_fast_path_test_output, format_ratchet_output, parse_cli_args,
 };
 
-fn warn_driver(ws: &std::path::Path, json: bool, mode: &str, reason: Option<&str>) {
+fn should_skip_driver_health_probe(ok: bool, mode: &str) -> bool {
+    ok && mode == "daemon-driver-targeted"
+}
+
+fn warn_driver(ws: &std::path::Path, json: bool, ok: bool, mode: &str, reason: Option<&str>) {
+    // Skip spawning `rustc --version` + `carnage-driver --version` (~65 ms) ONLY when
+    // the resident driver ran and succeeded across every checked crate.
+    if should_skip_driver_health_probe(ok, mode) {
+        return;
+    }
     // Report ABI failures on stderr even when stdout carries JSON.
     if let Some(warning) =
         driver_client::format_driver_warning(&driver_client::probe_driver_health(ws))
@@ -338,10 +347,10 @@ fn main() -> ExitCode {
                 Ok(DaemonResponse::Error(e)) => Err(e),
                 _ => check::run_check_with_color(&ws_dir, color),
             };
-            let (mode, reason) = report_res.as_ref().map_or(("", None), |r| {
-                (r.mode.as_str(), r.fallback_reason.as_deref())
+            let (ok, mode, reason) = report_res.as_ref().map_or((false, "", None), |r| {
+                (r.ok, r.mode.as_str(), r.fallback_reason.as_deref())
             });
-            warn_driver(&ws_dir, json_out, mode, reason);
+            warn_driver(&ws_dir, json_out, ok, mode, reason);
             match report_res {
                 Ok(report) => {
                     if json_out {
@@ -366,7 +375,7 @@ fn main() -> ExitCode {
         }
         "test" => {
             if let Err(e) = ensure_daemon(&ws_dir) {
-                warn_driver(&ws_dir, json_out, "", None);
+                warn_driver(&ws_dir, json_out, false, "", None);
                 eprintln!("carnage test error: {e}");
                 return ExitCode::from(1);
             }
@@ -403,11 +412,13 @@ fn main() -> ExitCode {
             } else {
                 daemon::send_request(&ws_dir, &req)
             };
-            let (mode, reason) = match &resp {
-                Ok(DaemonResponse::Test(r)) => (r.mode.as_str(), r.fallback_reason.as_deref()),
-                _ => ("", None),
+            let (ok, mode, reason) = match &resp {
+                Ok(DaemonResponse::Test(r)) => {
+                    (r.ok, r.mode.as_str(), r.fallback_reason.as_deref())
+                }
+                _ => (false, "", None),
             };
-            warn_driver(&ws_dir, json_out, mode, reason);
+            warn_driver(&ws_dir, json_out, ok, mode, reason);
             match resp {
                 Ok(DaemonResponse::Test(report)) => {
                     if json_out {
@@ -1212,5 +1223,28 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_driver_health_probe;
+
+    #[test]
+    fn driver_health_probe_skips_only_confirmed_all_driver_success() {
+        assert!(should_skip_driver_health_probe(
+            true,
+            "daemon-driver-targeted"
+        ));
+        assert!(!should_skip_driver_health_probe(
+            false,
+            "daemon-driver-error"
+        ));
+        assert!(!should_skip_driver_health_probe(
+            false,
+            "daemon-driver-targeted"
+        ));
+        assert!(!should_skip_driver_health_probe(true, "daemon-body-only"));
+        assert!(!should_skip_driver_health_probe(true, "fallback-full"));
     }
 }

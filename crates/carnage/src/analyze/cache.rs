@@ -254,6 +254,8 @@ pub(super) fn try_load_meta_cache(
                 rdeps: m.rdeps.clone(),
                 rs_files,
                 integration_test_files,
+                shared_target_files: BTreeSet::new(),
+                has_unresolved_refs: true,
             },
         );
     }

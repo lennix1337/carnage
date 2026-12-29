@@ -1,0 +1,19 @@
+# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)
+build_config cargo::cranelift
+build_config cargo::dynamic_linking
+build_config cargo::fast_linker
+dep autocfg
+dep bitflags
+dep cfg-if
+dep chacha20
+dep core_detect
+dep cpufeatures
+dep getrandom
+dep libc
+dep num-traits
+dep proptest
+dep rand
+dep rand_core
+dep rand_xorshift
+dep regex-syntax
+dep unarray

@@ -21,6 +21,7 @@ cargo test --workspace                                      # unit + nemesis + T
 bazel test //crates/carnage:carnage_header_test             # hermetic Bazel Turbine tests
 cargo run --release --bin bench -- all                      # check + test + fault injection
 cargo run --release --bin oss_bench -- all 3                # OSS matrix (ripgrep, clap, ratatui, tokio)
+cargo run --release --bin blood_examples_bench              # Blood 1brc/wasm/scheduler-eval/rbench suite
 cargo bench -p blood-examples --bench release_runtime       # SIMD + SoA divan benches
 cargo bench -p blood-examples --bench deterministic_testing # test-VM parity divan benches
 ```

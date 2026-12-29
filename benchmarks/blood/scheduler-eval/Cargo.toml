@@ -1,0 +1,36 @@
+[package]
+name = "scheduler-eval"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "scheduler-eval"
+path = "src/main.rs"
+
+# The `rt` flavor needs both crates. Without them (`rustc src/main.rs`, no feature) only the
+# std::thread + std::sync::mpsc flavor is compiled.
+[features]
+default = ["rt"]
+rt = ["dep:tokio", "dep:rayon"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+rayon = { version = "1", optional = true }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+
+[package.metadata.carnage]
+hot = true
+allow_ffi = ["common"]
+allow_io = ["main", "common", "w3_mixed_blocking", "w5_server_shards", "w7_preemption_hog", "w8_fork_flood", "w9_16_brownouts"]
+allow_native = ["libc"]
+
+[workspace]
+
+[workspace.metadata.carnage]
+packs = ["fast", "safe", "live", "verify"]

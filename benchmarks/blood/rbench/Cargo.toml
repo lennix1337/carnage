@@ -1,0 +1,16 @@
+[package]
+name = "rbench"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[package.metadata.carnage]
+hot = true
+allow_native = ["libc"]
+
+[workspace]
+
+[workspace.metadata.carnage]
+packs = ["fast", "safe", "live", "verify"]

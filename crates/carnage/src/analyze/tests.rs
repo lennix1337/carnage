@@ -669,6 +669,116 @@ fn tcb_report_combines_file_and_transitive_dependency_findings() {
 }
 
 #[test]
+fn tcb_dependency_audit_excludes_dev_only_native_dependencies() {
+    let ws = std::env::temp_dir().join(format!("carnage_tcb_dev_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers=['core-lib','test-harness','dev-sys']",
+    )
+    .unwrap();
+    for (name, config) in [
+        (
+            "core-lib",
+            "[package.metadata.carnage]\ntcb=true\n[dev-dependencies]\ntest-harness={path='../test-harness'}",
+        ),
+        ("test-harness", "[dependencies]\ndev-sys={path='../dev-sys'}"),
+        ("dev-sys", ""),
+    ] {
+        let dir = ws.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\n{config}"),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "#![forbid(unsafe_code)]\npub fn ok() {}\n").unwrap();
+    }
+    let report = run_analyze(&ws).unwrap();
+    assert!(
+        !report
+            .tiered_safe_keys
+            .iter()
+            .any(|k| k.contains("native_dep::dev-sys")),
+        "dev-only native dep must not poison runtime TCB audit: {:?}",
+        report.tiered_safe_keys
+    );
+    fs::remove_dir_all(ws).unwrap();
+}
+
+#[test]
+fn dependency_closures_falls_back_on_empty_deps_and_keeps_mixed_build_and_inconsistent_edges() {
+    let members = BTreeSet::from(["root-id"]);
+
+    // 1. Empty `deps: []` while legacy `dependencies` is populated must fall back to `dependencies`.
+    let empty_deps_meta = serde_json::json!({
+        "packages": [
+            { "id": "root-id", "name": "root" },
+            { "id": "legacy-id", "name": "legacy-sys" }
+        ],
+        "resolve": {
+            "nodes": [
+                {
+                    "id": "root-id",
+                    "deps": [],
+                    "dependencies": ["legacy-id"]
+                },
+                {
+                    "id": "legacy-id",
+                    "deps": [],
+                    "dependencies": []
+                }
+            ]
+        }
+    });
+    let closures = dependency_closures(&empty_deps_meta, &members).unwrap();
+    assert_eq!(
+        closures["root"],
+        BTreeSet::from(["legacy-sys".to_string()]),
+        "empty deps array must fall back to legacy dependencies"
+    );
+
+    // 2. Mixed dev+normal, build, and inconsistent legacy-only edges are retained; pure dev is dropped.
+    let mixed_meta = serde_json::json!({
+        "packages": [
+            { "id": "root-id", "name": "root" },
+            { "id": "dev-only-id", "name": "dev-only" },
+            { "id": "mixed-id", "name": "mixed-dep" },
+            { "id": "build-id", "name": "build-dep" },
+            { "id": "missing-from-deps-id", "name": "legacy-extra" }
+        ],
+        "resolve": {
+            "nodes": [
+                {
+                    "id": "root-id",
+                    "deps": [
+                        { "pkg": "dev-only-id", "dep_kinds": [{ "kind": "dev" }] },
+                        { "pkg": "mixed-id", "dep_kinds": [{ "kind": "dev" }, { "kind": null }] },
+                        { "pkg": "build-id", "dep_kinds": [{ "kind": "build" }] }
+                    ],
+                    "dependencies": ["dev-only-id", "mixed-id", "build-id", "missing-from-deps-id"]
+                },
+                { "id": "dev-only-id", "deps": [], "dependencies": [] },
+                { "id": "mixed-id", "deps": [], "dependencies": [] },
+                { "id": "build-id", "deps": [], "dependencies": [] },
+                { "id": "missing-from-deps-id", "deps": [], "dependencies": [] }
+            ]
+        }
+    });
+    let mixed_closures = dependency_closures(&mixed_meta, &members).unwrap();
+    assert_eq!(
+        mixed_closures["root"],
+        BTreeSet::from([
+            "mixed-dep".to_string(),
+            "build-dep".to_string(),
+            "legacy-extra".to_string(),
+        ]),
+        "pure dev edge excluded; mixed, build, and inconsistent legacy-only edges kept"
+    );
+}
+
+#[test]
 fn analyze_rejects_incomplete_sources_and_tcb_metadata() {
     let ws = std::env::temp_dir().join(format!("carnage_faults_{}", std::process::id()));
     let _ = fs::remove_dir_all(&ws);

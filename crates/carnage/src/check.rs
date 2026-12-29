@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,7 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
         if !is_probe && !is_build_script {
             cmd.args(["--cfg", "test"]);
         }
+        apply_cached_macos_sdkroot(&mut cmd);
         let status = match cmd.status() {
             Ok(s) => s,
             Err(e) => {
@@ -74,7 +76,7 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
             if !is_build_script && !is_test {
                 let mut captured_env = BTreeMap::new();
                 for (k, v) in env::vars() {
-                    if k.starts_with("CARGO_") || k == "OUT_DIR" || k == "OPT_LEVEL" || k == "PROFILE" || k == "TARGET" || k == "HOST" {
+                    if is_captured_rustc_env_key(&k) {
                         captured_env.insert(k, v);
                     }
                 }
@@ -92,10 +94,10 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
             }
         }
 
-    let status = Command::new(real_rustc)
-        .args(rustc_args)
-        .env_remove("CARNAGE_CAPTURE_DIR")
-        .status();
+    let mut cmd = Command::new(real_rustc);
+    cmd.args(rustc_args).env_remove("CARNAGE_CAPTURE_DIR");
+    apply_cached_macos_sdkroot(&mut cmd);
+    let status = cmd.status();
     match status {
         Ok(s) => Some(ExitCode::from(s.code().unwrap_or(1) as u8)),
         Err(e) => {
@@ -103,6 +105,18 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
             Some(ExitCode::from(1))
         }
     }
+}
+
+fn is_captured_rustc_env_key(k: &str) -> bool {
+    if k == "CARGO_MAKEFLAGS" {
+        return false;
+    }
+    k.starts_with("CARGO_")
+        || k == "OUT_DIR"
+        || k == "OPT_LEVEL"
+        || k == "PROFILE"
+        || k == "TARGET"
+        || k == "HOST"
 }
 
 fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -114,6 +128,47 @@ fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// Cache the macOS SDK path once per process via `xcrun --show-sdk-path` so spawned
+/// `rustc`/`cargo` link invocations skip repeated ~18ms `xcrun` subprocess lookups.
+pub fn cached_macos_sdkroot() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        static SDKROOT: OnceLock<Option<String>> = OnceLock::new();
+        SDKROOT
+            .get_or_init(|| {
+                let out = Command::new("xcrun")
+                    .arg("--show-sdk-path")
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if path.is_empty() { None } else { Some(path) }
+            })
+            .as_deref()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn apply_sdkroot_if_unset(cmd: &mut Command, existing: Option<&std::ffi::OsStr>, cached: Option<&str>) {
+    if existing.is_none()
+        && let Some(sdk) = cached
+    {
+        cmd.env("SDKROOT", sdk);
+    }
+}
+
+/// Inject the cached macOS `SDKROOT` into `cmd` only when `SDKROOT` is not already set in the environment.
+pub fn apply_cached_macos_sdkroot(cmd: &mut Command) {
+    if cfg!(target_os = "macos") && env::var_os("SDKROOT").is_none() {
+        apply_sdkroot_if_unset(cmd, None, cached_macos_sdkroot());
+    }
 }
 
 /// Detect whether Cargo should be invoked with `--locked` / `--offline`.
@@ -164,6 +219,7 @@ pub fn run_cargo_check_with_capture_with_color(
     if color {
         cmd.arg("--color=always");
     }
+    apply_cached_macos_sdkroot(&mut cmd);
     let out = cmd
         .current_dir(root)
         .env("CARGO_TARGET_DIR", &capture_target)
@@ -194,6 +250,7 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
 
     let gate_t0 = Instant::now();
     let mut edited_crates = Vec::new();
+    let mut edited_files_by_crate: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut changed_fns = Vec::new();
     let mut has_body_edits = false;
     let mut has_test_edits = false;
@@ -242,6 +299,10 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
                 if !edited_crates.contains(crate_name) {
                     edited_crates.push(crate_name.clone());
                 }
+                edited_files_by_crate
+                    .entry(crate_name.clone())
+                    .or_default()
+                    .push(path.clone());
                 for f in fns {
                     changed_fns.push(format!("{crate_name}::{f}"));
                 }
@@ -254,6 +315,10 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
                 if !edited_crates.contains(crate_name) {
                     edited_crates.push(crate_name.clone());
                 }
+                edited_files_by_crate
+                    .entry(crate_name.clone())
+                    .or_default()
+                    .push(path.clone());
                 for t in tests {
                     changed_fns.push(format!("{crate_name}::{t}"));
                 }
@@ -300,8 +365,17 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
                 skipped_rdeps.push(rdep);
             }
         }
-        let (ok, stderr) =
-            run_direct_rustc_check_with_color(&state, cinfo, &scratch_dir, color)?;
+        let edited_files = edited_files_by_crate
+            .get(cname)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (ok, stderr) = run_direct_rustc_check_with_color_for_files(
+            &state,
+            cinfo,
+            edited_files,
+            &scratch_dir,
+            color,
+        )?;
         combined_stderr.push_str(&stderr);
         if !ok {
             return Ok(CheckReport {
@@ -362,61 +436,115 @@ pub fn run_direct_rustc_check_with_color(
     scratch_dir: &Path,
     color: bool,
 ) -> Result<(bool, String), String> {
-    let caps = state.captured_rustc_all_for(cinfo);
+    run_direct_rustc_check_with_color_for_files(state, cinfo, &[], scratch_dir, color)
+}
+
+fn run_single_captured_rustc(
+    cap: &CapturedRustc,
+    lib_name: &str,
+    idx: usize,
+    scratch_dir: &Path,
+    color: bool,
+) -> Result<(bool, String), String> {
+    let mut cmd = Command::new(&cap.rustc);
+    let mut i = 0;
+    while i < cap.args.len() {
+        let a = &cap.args[i];
+        if a == "--out-dir" || a == "-o" || a == "--color" {
+            i += 2;
+            continue;
+        }
+        if a == "-C"
+            && let Some(next) = cap.args.get(i + 1)
+            && (next.starts_with("incremental=") || next.starts_with("extra-filename="))
+        {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--emit=")
+            || a.starts_with("--error-format=")
+            || a.starts_with("--json=")
+            || a.starts_with("--color=")
+            || a.starts_with("-Cincremental=")
+            || a.starts_with("-Cextra-filename=")
+        {
+            i += 1;
+            continue;
+        }
+        cmd.arg(a);
+        i += 1;
+    }
+    let incr_dir = scratch_dir.join("incr").join(format!("{lib_name}_{idx}"));
+    let _ = fs::create_dir_all(&incr_dir);
+    cmd.arg("--emit=metadata")
+        .arg(if color {
+            "--color=always"
+        } else {
+            "--color=never"
+        })
+        .arg("-C")
+        .arg(format!("incremental={}", incr_dir.display()))
+        .arg("-o")
+        .arg(scratch_dir.join(format!("lib{lib_name}_{idx}.rmeta")))
+        .current_dir(&cap.cwd)
+        .env_remove("CARNAGE_CAPTURE_DIR")
+        .env_remove("CARGO_MAKEFLAGS");
+    for (k, v) in &cap.env {
+        if k != "CARGO_MAKEFLAGS" {
+            cmd.env(k, v);
+        }
+    }
+    apply_cached_macos_sdkroot(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn captured rustc: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn run_direct_rustc_check_with_color_for_files(
+    state: &WorkspaceState,
+    cinfo: &CrateInfo,
+    edited_files: &[PathBuf],
+    scratch_dir: &Path,
+    color: bool,
+) -> Result<(bool, String), String> {
+    let caps = state.captured_rustc_for_edited_files(cinfo, edited_files);
+    if caps.len() == 1 {
+        return run_single_captured_rustc(caps[0], &cinfo.lib_name, 0, scratch_dir, color);
+    }
     if !caps.is_empty() {
-        let mut combined_stderr = String::new();
-        for (idx, cap) in caps.into_iter().enumerate() {
-            let mut cmd = Command::new(&cap.rustc);
-            let mut i = 0;
-            while i < cap.args.len() {
-                let a = &cap.args[i];
-                if a == "--out-dir" || a == "-o" || a == "--color" {
-                    i += 2;
-                    continue;
-                }
-                if a == "-C"
-                    && let Some(next) = cap.args.get(i + 1)
-                        && (next.starts_with("incremental=") || next.starts_with("extra-filename=")) {
-                            i += 2;
-                            continue;
-                        }
-                if a.starts_with("--emit=")
-                    || a.starts_with("--error-format=")
-                    || a.starts_with("--json=")
-                    || a.starts_with("--color=")
-                    || a.starts_with("-Cincremental=")
-                    || a.starts_with("-Cextra-filename=")
-                {
-                    i += 1;
-                    continue;
-                }
-                cmd.arg(a);
-                i += 1;
-            }
-            let incr_dir = scratch_dir.join("incr").join(format!("{}_{idx}", cinfo.lib_name));
-            let _ = fs::create_dir_all(&incr_dir);
-            cmd.arg("--emit=metadata")
-                .arg(if color {
-                    "--color=always"
-                } else {
-                    "--color=never"
+        let results: Vec<Result<(bool, String), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = caps
+                .into_iter()
+                .enumerate()
+                .map(|(idx, cap)| {
+                    let lib_name = cinfo.lib_name.as_str();
+                    s.spawn(move || {
+                        run_single_captured_rustc(cap, lib_name, idx, scratch_dir, color)
+                    })
                 })
-                .arg("-C")
-                .arg(format!("incremental={}", incr_dir.display()))
-                .arg("-o")
-                .arg(scratch_dir.join(format!("lib{}_{idx}.rmeta", cinfo.lib_name)))
-                .current_dir(&cap.cwd)
-                .env_remove("CARNAGE_CAPTURE_DIR");
-            for (k, v) in &cap.env {
-                cmd.env(k, v);
-            }
-            let out = cmd.output().map_err(|e| format!("spawn captured rustc: {e}"))?;
-            combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
-            if !out.status.success() {
-                return Ok((false, combined_stderr));
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("captured rustc worker panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut combined_stderr = String::new();
+        let mut all_ok = true;
+        for res in results {
+            let (ok, stderr) = res?;
+            combined_stderr.push_str(&stderr);
+            if !ok {
+                all_ok = false;
             }
         }
-        return Ok((true, combined_stderr));
+        return Ok((all_ok, combined_stderr));
     }
 
     // Fallback simple invocation when no captured args exist
@@ -442,14 +570,21 @@ pub fn run_direct_rustc_check_with_color(
         cmd.arg("-L").arg(format!("dependency={}", deps_dir.display()));
     }
 
+    let mut extern_arg = String::new();
     for dep_name in &cinfo.deps {
         if let Some(dep_info) = state.crates.get(dep_name)
-            && let Some(artifact) = find_dep_artifact(&deps_dir, &dep_info.lib_name) {
-                cmd.arg("--extern")
-                    .arg(format!("{}={}", dep_info.lib_name, artifact.display()));
-            }
+            && let Some(artifact) = find_dep_artifact(&deps_dir, &dep_info.lib_name)
+        {
+            extern_arg.clear();
+            let _ = std::fmt::Write::write_fmt(
+                &mut extern_arg,
+                format_args!("{}={}", dep_info.lib_name, artifact.display()),
+            );
+            cmd.arg("--extern").arg(&extern_arg);
+        }
     }
 
+    apply_cached_macos_sdkroot(&mut cmd);
     let out = cmd
         .current_dir(&state.root)
         .output()
@@ -506,4 +641,54 @@ fn cold_full_check(
         ok,
         stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn captured_env_excludes_cargo_makeflags() {
+        assert!(!is_captured_rustc_env_key("CARGO_MAKEFLAGS"));
+        assert!(is_captured_rustc_env_key("CARGO_PKG_NAME"));
+        assert!(is_captured_rustc_env_key("OUT_DIR"));
+    }
+
+    #[test]
+    fn apply_sdkroot_injects_when_unset_and_preserves_when_set() {
+        let mut cmd_unset = Command::new("rustc");
+        apply_sdkroot_if_unset(&mut cmd_unset, None, Some("/fake/MacOSX.sdk"));
+        let injected = cmd_unset
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("SDKROOT"))
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str());
+        assert_eq!(injected, Some("/fake/MacOSX.sdk"));
+
+        let mut cmd_set = Command::new("rustc");
+        apply_sdkroot_if_unset(
+            &mut cmd_set,
+            Some(OsStr::new("/custom/MacOSX.sdk")),
+            Some("/fake/MacOSX.sdk"),
+        );
+        let overridden = cmd_set
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("SDKROOT"));
+        assert!(overridden.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_macos_sdkroot_resolves_and_caches_dir() {
+        let first = cached_macos_sdkroot();
+        let second = cached_macos_sdkroot();
+        assert_eq!(first, second);
+        if let Some(path) = first {
+            assert!(
+                Path::new(path).is_dir(),
+                "cached SDKROOT should point to an existing directory: {path}"
+            );
+        }
+    }
 }
