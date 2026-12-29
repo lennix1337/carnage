@@ -212,6 +212,11 @@ pub struct CliOptions {
     pub new_files: Vec<PathBuf>,
     pub passthrough_args: Vec<String>,
     pub cargo_extra_args: Vec<String>,
+    pub into_target: Option<PathBuf>,
+    pub seed_profile: String,
+    pub max_commits: usize,
+    pub seed_test: bool,
+    pub live_check: bool,
 }
 
 pub fn parse_cli_args(
@@ -262,6 +267,11 @@ pub fn parse_cli_args(
         new_files: Vec::new(),
         passthrough_args: Vec::new(),
         cargo_extra_args: Vec::new(),
+        into_target: None,
+        seed_profile: String::from("debug"),
+        max_commits: 50,
+        seed_test: false,
+        live_check: false,
     };
 
     let mut i = 2;
@@ -388,6 +398,40 @@ pub fn parse_cli_args(
             }
             "--check" => {
                 opts.check_only = true;
+                i += 1;
+            }
+            "--into" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.into_target = Some(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    return Err("missing path for --into".into());
+                }
+            }
+            "--profile" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.seed_profile = p.clone();
+                    i += 2;
+                } else {
+                    return Err("missing profile name for --profile".into());
+                }
+            }
+            "--commits" => {
+                if let Some(n) = args.get(i + 1) {
+                    opts.max_commits = n
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --commits: {n}"))?;
+                    i += 2;
+                } else {
+                    return Err("missing count for --commits".into());
+                }
+            }
+            "--seed-test" => {
+                opts.seed_test = true;
+                i += 1;
+            }
+            "--live" => {
+                opts.live_check = true;
                 i += 1;
             }
             "-h" | "--help" => {

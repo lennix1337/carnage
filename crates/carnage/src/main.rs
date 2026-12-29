@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use carnage::{
-    analyze, check, daemon, driver_client, header, init, profile, rules_tiered, workspace,
+    analyze, backtest, check, daemon, driver_client, header, init, profile, rules_tiered, seed,
+    workspace,
 };
 use daemon::{DaemonDriverHealth, DaemonRequest, DaemonResponse};
 
@@ -175,6 +176,11 @@ fn main() -> ExitCode {
         new_files,
         passthrough_args,
         cargo_extra_args,
+        into_target,
+        seed_profile,
+        max_commits,
+        seed_test,
+        live_check,
     } = *opts;
     let cmd = cmd.as_str();
 
@@ -1273,6 +1279,58 @@ fn main() -> ExitCode {
                     println!("carnage state: cold (run `carnage check` or `carnage daemon` first)");
                     println!("{driver_hint}");
                     ExitCode::SUCCESS
+                }
+            }
+        }
+        "_seed" => match seed::run_seed(&ws_dir, into_target.as_deref(), &seed_profile) {
+            Ok(report) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!("{}", seed::format_seed_card(&report));
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("carnage _seed error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "_backtest" => {
+            let cfg = backtest::BacktestConfig {
+                max_commits,
+                seed_test,
+                live_check,
+                max_live_commits: 3,
+            };
+            match backtest::run_backtest(&ws_dir, &cfg) {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        print!("{}", backtest::format_backtest_card(&report));
+                    }
+                    if report.errors.false_greens > 0
+                        || report.errors.seed_soundness_failures > 0
+                    {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("carnage _backtest error: {e}");
+                    ExitCode::from(1)
                 }
             }
         }

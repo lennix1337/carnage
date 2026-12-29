@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod backtest;
 pub mod build_inputs;
 pub mod callgraph;
 pub mod check;
@@ -18,6 +19,7 @@ pub mod proven;
 pub mod ratchet;
 pub use ratchet::*;
 pub mod rules_tiered;
+pub mod seed;
 pub mod tcb;
 mod toml_fields;
 pub mod workspace;

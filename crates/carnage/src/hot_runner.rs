@@ -1105,8 +1105,10 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &state.root,
                 backend != CraneliftBackend::None,
             )?;
+            let shadow_target = shadow_root.join("target");
+            let _ = crate::seed::try_seed_if_empty(&state.root, &shadow_target, "debug");
             build_cmd
-                .env("CARGO_TARGET_DIR", shadow_root.join("target"))
+                .env("CARGO_TARGET_DIR", &shadow_target)
                 .env("RUSTC_WRAPPER", "")
                 .env("CARGO_BUILD_RUSTC_WRAPPER", "");
             if let Some(exe) = &wrapper_exe {

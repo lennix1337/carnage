@@ -1066,6 +1066,18 @@ fn collect_exported_symbols(
                 let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
                 out.insert(key, hash_signature(t.to_token_stream()));
             }
+            Item::Type(t) if is_pub(&t.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
+                out.insert(key, hash_signature(t.to_token_stream()));
+            }
+            Item::Const(c) if is_pub(&c.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &c.ident.to_string());
+                out.insert(key, hash_signature(c.to_token_stream()));
+            }
+            Item::Static(s) if is_pub(&s.vis) => {
+                let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
+                out.insert(key, hash_signature(s.to_token_stream()));
+            }
             Item::Mod(ItemMod {
                 vis,
                 ident,

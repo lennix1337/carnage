@@ -150,6 +150,7 @@ unsafe crates/carnage/src/hot_runner.rs::drop
 unsafe crates/carnage/src/hot_runner.rs::patch
 unsafe crates/carnage/src/hot_runner.rs::run_test
 unsafe crates/carnage/src/main.rs::main
+unsafe crates/carnage/src/seed/os.rs::clone_tree_impl
 unsafe examples/src/effects_and_simd.rs::has_byte
 velocity crates/carnage/src/bin/carnage_header.rs::mod gate
 velocity crates/carnage/src/bin/carnage_header.rs::mod header

@@ -35,6 +35,7 @@ syn = { version = "2", features = ["full", "visit"] }
 [package.metadata.carnage]
 allow_io = [
     "analyze",
+    "backtest",
     "bin::carnage_header",
     "bin::stress",
     "callgraph",
@@ -45,7 +46,10 @@ allow_io = [
     "hot_runner",
     "init",
     "main",
+    "seed",
+    "seed::os",
+    "seed::verify",
     "workspace",
 ]
-allow_ffi = ["daemon", "hot_runner", "main"]
+allow_ffi = ["daemon", "hot_runner", "main", "seed::os"]
 allow_native = ["libc", "mach2"]
