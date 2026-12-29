@@ -57,6 +57,8 @@ carnage compare -w /path/to/workspace          # side-by-side cargo vs carnage b
 carnage ratchet -w /path/to/workspace --init   # lock & progressively tighten velocity + sans-IO
 ```
 
+> **Optional (`--release`):** If you split crates or remove `#[inline]` for faster dev builds, add `lto = "thin"` under `[profile.release]` (or `[profile.dist]`) so LLVM still inlines across crate boundaries in release builds. `carnage` does not enforce this because it adds ~10–45 s to release links.
+
 **Bazel (Bzlmod):**
 ```starlark
 bazel_dep(name = "carnage", version = "0.1.0")
