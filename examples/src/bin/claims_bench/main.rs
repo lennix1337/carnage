@@ -240,6 +240,7 @@ fn git_sha(repo_root: &Path) -> String {
 
 mod cases_fast;
 mod cases_hw;
+mod cases_hw2;
 mod cases_layout;
 mod cases_trust;
 
@@ -296,8 +297,12 @@ const SCOPE_GROUPS: &[(&str, &str)] = &[
 
 fn claim_scope(id: &str) -> &'static str {
     match id {
-        "03-apple-silicon-128b-padding" | "14-all-core-bandwidth-floor" => "apple-silicon",
-        "02-chunked-simd-no-panic" | "27-fp-ilp-8way-vs-serial-sum" => "simd-and-gpu",
+        "03-apple-silicon-128b-padding"
+        | "14-all-core-bandwidth-floor"
+        | "30-seqlock-vs-rwlock-mutex" => "apple-silicon",
+        "02-chunked-simd-no-panic"
+        | "27-fp-ilp-8way-vs-serial-sum"
+        | "32-narrow-u16-vs-f64-bandwidth" => "simd-and-gpu",
         _ => "general",
     }
 }
@@ -411,7 +416,7 @@ fn main() -> ExitCode {
     }
 
     let floor = probe_host_floor();
-    let specs: [(&str, ClaimFn); 28] = [
+    let specs: [(&str, ClaimFn); 34] = [
         ("01-rmeta-concrete-inner", |_| cases_fast::run_claim_01()),
         ("02-chunked-simd-no-panic", cases_fast::run_claim_02),
         ("03-apple-silicon-128b-padding", cases_fast::run_claim_03),
@@ -440,6 +445,12 @@ fn main() -> ExitCode {
         ("26-fxhash-vs-siphash-internal-map", |_| cases_hw::run_claim_26()),
         ("27-fp-ilp-8way-vs-serial-sum", |_| cases_hw::run_claim_27()),
         ("28-bitmask-batched-channel-and-repr-c", |_| cases_hw::run_claim_28()),
+        ("29-bulk-le-copy-vs-byte-decode", |_| cases_hw2::run_claim_29()),
+        ("30-seqlock-vs-rwlock-mutex", cases_hw2::run_claim_30),
+        ("31-radix-sort-vs-comparison-sort", |_| cases_hw2::run_claim_31()),
+        ("32-narrow-u16-vs-f64-bandwidth", |_| cases_hw2::run_claim_32()),
+        ("33-swar-crlf-vs-windows-position", |_| cases_hw2::run_claim_33()),
+        ("34-cow-str-vs-unconditional-clone", |_| cases_hw2::run_claim_34()),
     ];
 
     let mut results = Vec::new();

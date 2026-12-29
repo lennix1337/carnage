@@ -212,12 +212,24 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                     continue;
                 }
                 for seg in segments {
-                    let words: Vec<_> = seg.split_whitespace().collect();
+                    let words: Vec<_> = seg
+                        .split_whitespace()
+                        .skip_while(|w| {
+                            w.split_once('=').is_some_and(|(k, _)| {
+                                !k.is_empty()
+                                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            })
+                        })
+                        .collect();
                     if words.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
                         continue;
                     }
                     let args = match words.as_slice() {
-                        ["carnage", rest @ ..] => rest,
+                        [bin, rest @ ..]
+                            if *bin == "carnage" || bin.ends_with("/carnage") =>
+                        {
+                            rest
+                        }
                         ["cargo", "run", opts @ ..] => {
                             let Some(i) = opts.windows(2).position(|w| w == ["--bin", "carnage"])
                             else {
@@ -1809,6 +1821,12 @@ verify = ['carnage check', 'carnage ratchet --check']
             (
                 r#"[gates]
 verify = ["cargo run --bin carnage -- check -w .", "cargo run --bin carnage -- ratchet -w . --check"]"#,
+                vec![],
+            ),
+            (
+                r#"[[gates]]
+name = "carnage"
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" carnage check -w . && PATH=\"$HOME/.cargo/bin:$PATH\" carnage ratchet -w . --check""#,
                 vec![],
             ),
             (
