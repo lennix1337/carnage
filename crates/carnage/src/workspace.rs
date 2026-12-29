@@ -1,9 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
-use serde::{Deserialize, Serialize};
 
 use crate::gate::{FileFingerprint, fingerprint_source};
 
@@ -56,9 +56,9 @@ impl CrateInfo {
             return true;
         }
         let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.integration_test_files.iter().any(|p| {
-            p == path || fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_path
-        })
+        self.integration_test_files
+            .iter()
+            .any(|p| p == path || fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_path)
     }
 
     /// If `path` belongs to a Cargo integration test target (`tests/<stem>.rs`,
@@ -252,6 +252,15 @@ impl WorkspaceState {
     }
 
     pub fn discover(workspace_dir: &Path) -> Result<Self, String> {
+        Self::discover_inner(workspace_dir, true)
+    }
+
+    /// Lightweight workspace discovery skipping AST fingerprinting (for `analyze` and `profile`).
+    pub fn discover_structure(workspace_dir: &Path) -> Result<Self, String> {
+        Self::discover_inner(workspace_dir, false)
+    }
+
+    fn discover_inner(workspace_dir: &Path, include_fingerprints: bool) -> Result<Self, String> {
         let out = Command::new("cargo")
             .args(["metadata", "--no-deps", "--format-version", "1"])
             .current_dir(workspace_dir)
@@ -266,7 +275,8 @@ impl WorkspaceState {
         let meta: CargoMetadata =
             serde_json::from_slice(&out.stdout).map_err(|e| format!("parse metadata: {e}"))?;
 
-        let member_ids: BTreeSet<&str> = meta.workspace_members.iter().map(|s| s.as_str()).collect();
+        let member_ids: BTreeSet<&str> =
+            meta.workspace_members.iter().map(|s| s.as_str()).collect();
         let mut crates: BTreeMap<String, CrateInfo> = BTreeMap::new();
         let mut ws_names: BTreeSet<String> = BTreeSet::new();
 
@@ -291,11 +301,15 @@ impl WorkspaceState {
                 .unwrap_or(&meta.workspace_root)
                 .to_path_buf();
 
-            let lib_target = pkg
+            let lib_target = pkg.targets.iter().find(|t| {
+                t.kind
+                    .iter()
+                    .any(|k| k == "lib" || k == "rlib" || k == "proc-macro")
+            });
+            let bin_target = pkg
                 .targets
                 .iter()
-                .find(|t| t.kind.iter().any(|k| k == "lib" || k == "rlib" || k == "proc-macro"));
-            let bin_target = pkg.targets.iter().find(|t| t.kind.iter().any(|k| k == "bin"));
+                .find(|t| t.kind.iter().any(|k| k == "bin"));
             let (src_root, lib_name, is_bin_only) = match (lib_target, bin_target) {
                 (Some(t), _) => (t.src_path.clone(), t.name.replace('-', "_"), false),
                 (None, Some(t)) => (t.src_path.clone(), t.name.replace('-', "_"), true),
@@ -311,14 +325,17 @@ impl WorkspaceState {
 
             let mut rs_files = Vec::new();
             let src_dir = src_root.parent().unwrap_or(&manifest_dir);
-            collect_rs_files(src_dir, &mut rs_files);
+            collect_rs_files(src_dir, &mut rs_files)?;
             rs_files.sort();
             rs_files.dedup();
 
             let mut integration_test_files = Vec::new();
             let tests_dir = manifest_dir.join("tests");
-            if tests_dir.is_dir() {
-                collect_rs_files(&tests_dir, &mut integration_test_files);
+            if tests_dir
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", tests_dir.display()))?
+            {
+                collect_rs_files(&tests_dir, &mut integration_test_files)?;
             }
             for t in &pkg.targets {
                 if t.kind.iter().any(|k| k == "test") && t.src_path.is_file() {
@@ -328,16 +345,19 @@ impl WorkspaceState {
             integration_test_files.sort();
             integration_test_files.dedup();
 
-            for f in rs_files.iter().chain(integration_test_files.iter()) {
-                let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-                file_to_crate.insert(canon.clone(), pkg.name.clone());
-                if let Some(st) = read_file_stamp(&canon) {
-                    stamps.insert(canon.clone(), st);
-                }
-                if let Ok(src) = fs::read_to_string(&canon)
-                    && let Ok(fp) = fingerprint_source(&src) {
+            if include_fingerprints {
+                for f in rs_files.iter().chain(integration_test_files.iter()) {
+                    let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+                    file_to_crate.insert(canon.clone(), pkg.name.clone());
+                    if let Some(st) = read_file_stamp(&canon) {
+                        stamps.insert(canon.clone(), st);
+                    }
+                    if let Ok(src) = fs::read_to_string(&canon)
+                        && let Ok(fp) = fingerprint_source(&src)
+                    {
                         fingerprints.insert(canon, fp);
                     }
+                }
             }
 
             crates.insert(
@@ -364,9 +384,10 @@ impl WorkspaceState {
             .collect();
         for (dep, user) in dep_edges {
             if let Some(info) = crates.get_mut(&dep)
-                && !info.rdeps.contains(&user) {
-                    info.rdeps.push(user);
-                }
+                && !info.rdeps.contains(&user)
+            {
+                info.rdeps.push(user);
+            }
         }
 
         // Load any captured rustc invocations from `<cache_dir>/rustc_args/`
@@ -377,10 +398,11 @@ impl WorkspaceState {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("json")
                     && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                        && let Ok(data) = fs::read(&p)
-                            && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data) {
-                                rustc_invocations.insert(stem.to_string(), cap);
-                            }
+                    && let Ok(data) = fs::read(&p)
+                    && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data)
+                {
+                    rustc_invocations.insert(stem.to_string(), cap);
+                }
             }
         }
 
@@ -431,9 +453,9 @@ impl WorkspaceState {
         if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) {
             return Some(cap);
         }
-        self.rustc_invocations
-            .values()
-            .find(|cap| cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()))
+        self.rustc_invocations.values().find(|cap| {
+            cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str())
+        })
     }
 
     /// Return ALL captured `rustc` invocations for `cinfo` (both `lib` and any `[[bin]]` targets
@@ -454,23 +476,49 @@ impl WorkspaceState {
     }
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_rs_files(&p, out);
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries =
+        fs::read_dir(dir).map_err(|e| format!("read directory {}: {e}", dir.display()))?;
+    collect_rs_entries(dir, &mut entries, out)
+}
+
+fn collect_rs_entries(
+    dir: &Path,
+    entries: &mut dyn Iterator<Item = std::io::Result<fs::DirEntry>>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for entry in entries {
+        let p = entry
+            .map_err(|e| format!("read entry in {}: {e}", dir.display()))?
+            .path();
+        if p.metadata()
+            .map_err(|e| format!("{}: {e}", p.display()))?
+            .is_dir()
+        {
+            collect_rs_files(&p, out)?;
         } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(p);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_walk_reports_failed_entry() {
+        let mut entries = std::iter::once(Err(std::io::Error::other("entry failed")));
+        let error =
+            collect_rs_entries(Path::new("src"), &mut entries, &mut Vec::new()).unwrap_err();
+        assert_eq!(error, "read entry in src: entry failed");
+    }
+
+    #[test]
+    fn source_walk_reports_unreadable_directory() {
+        assert!(collect_rs_files(Path::new(file!()), &mut Vec::new()).is_err());
+    }
 
     #[test]
     fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
@@ -512,8 +560,13 @@ mod tests {
             integration_test_files: Vec::new(),
         };
 
-        let cap = state.captured_rustc_for(&cinfo).expect("should match via CARGO_PKG_NAME");
-        assert_eq!(cap.env.get("CARGO_PKG_VERSION").map(String::as_str), Some("0.1.0"));
+        let cap = state
+            .captured_rustc_for(&cinfo)
+            .expect("should match via CARGO_PKG_NAME");
+        assert_eq!(
+            cap.env.get("CARGO_PKG_VERSION").map(String::as_str),
+            Some("0.1.0")
+        );
     }
 
     #[test]

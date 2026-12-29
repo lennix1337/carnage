@@ -7,6 +7,7 @@ target = "main"
 verify = [
   "cargo test --workspace",
   "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo run --bin carnage -- ratchet -w .",
+  "cargo run --bin carnage -- check -w .",
+  "cargo run --bin carnage -- ratchet -w . --check",
   "cargo run --release --bin stress -- --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0",
 ]

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use quote::ToTokens;
 use serde::Serialize;
@@ -16,6 +17,11 @@ use syn::{
 };
 
 use crate::gate::check_sig_and_body_eligibility;
+use crate::promises;
+use crate::rules_tiered::{
+    HotFinding, TieredOptions, audit_tiered_file, parse_crate_meta, parse_workspace_tiers,
+};
+use crate::tcb::{self, UnsafeInventory};
 use crate::workspace::WorkspaceState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +62,7 @@ pub struct BuildConfigGap {
 #[derive(Debug, Clone, Serialize)]
 pub struct AnalyzeReport {
     pub workspace_crates: usize,
+    pub tcb_crates: Vec<String>,
     pub isolated_fns: usize,
     pub dep_count: usize,
     pub proc_macro_deps: usize,
@@ -64,6 +71,7 @@ pub struct AnalyzeReport {
     pub velocity_hotspots: Vec<VelocityHotspot>,
     pub sans_io_hotspots: Vec<SansIoHotspot>,
     pub build_config_gaps: Vec<BuildConfigGap>,
+    pub hot_findings: Vec<HotFinding>,
     #[serde(skip)]
     pub dep_names: BTreeSet<String>,
     #[serde(skip)]
@@ -80,6 +88,10 @@ pub struct AnalyzeReport {
     pub correctness_sites: BTreeSet<String>,
     #[serde(skip)]
     pub perf_sites: BTreeSet<String>,
+    #[serde(skip)]
+    pub tiered_safe_keys: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tcb_unsafe_inventory: BTreeMap<String, UnsafeInventory>,
 }
 
 impl AnalyzeReport {
@@ -130,6 +142,12 @@ impl AnalyzeReport {
             let loc = loc.replace('\\', "/");
             keys.insert(format!("perf {loc}"));
         }
+        for h in &self.hot_findings {
+            keys.insert(h.ratchet_key());
+        }
+        for k in &self.tiered_safe_keys {
+            keys.insert(k.clone());
+        }
         keys
     }
 }
@@ -150,7 +168,9 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 build_system: "cargo".to_string(),
                 check: "fast_linker".to_string(),
                 file: ".cargo/config.toml".to_string(),
-                suggestion: "Enable `lld` or `mold` in `.cargo/config.toml` for sub-second dev linking".to_string(),
+                suggestion:
+                    "Enable `lld` or `mold` in `.cargo/config.toml` for sub-second dev linking"
+                        .to_string(),
             });
         }
         if !active_lines.contains("prefer-dynamic") {
@@ -171,6 +191,65 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
         }
     }
 
+    let mq = workspace.join(".mq.toml");
+    if mq.exists() {
+        let mut ratchet = false;
+        let mut gate = false;
+        let raw = fs::read_to_string(mq).unwrap_or_default();
+        for (key, value) in crate::toml_fields::fields(&raw, "gates") {
+            if matches!(key.as_str(), "name" | "needs" | "paths") {
+                continue;
+            }
+            for cmd in crate::toml_fields::strings(&value) {
+                if cmd.contains(['#', '|', ';', '\n']) {
+                    continue;
+                }
+                let segments: Vec<&str> = cmd.split("&&").collect();
+                if segments
+                    .iter()
+                    .any(|seg| seg.trim().is_empty() || seg.contains('&'))
+                {
+                    continue;
+                }
+                for seg in segments {
+                    let words: Vec<_> = seg.split_whitespace().collect();
+                    if words.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
+                        continue;
+                    }
+                    let args = match words.as_slice() {
+                        ["carnage", rest @ ..] => rest,
+                        ["cargo", "run", opts @ ..] => {
+                            let Some(i) = opts.windows(2).position(|w| w == ["--bin", "carnage"])
+                            else {
+                                continue;
+                            };
+                            &opts[i + 2..]
+                        }
+                        _ => continue,
+                    };
+                    match args.strip_prefix(&["--"]).unwrap_or(args) {
+                        ["check" | "test", ..] => gate = true,
+                        ["ratchet", flags @ ..] if flags.contains(&"--check") => ratchet = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (ok, check, cmd) in [
+            (ratchet, "carnage_ratchet", "ratchet -w . --check"),
+            (gate, "carnage_gate", "check -w ."),
+        ] {
+            if !ok {
+                gaps.push(BuildConfigGap {
+                    build_system: "mq".into(),
+                    check: check.into(),
+                    file: ".mq.toml".into(),
+                    suggestion: format!("Add `carnage {cmd}` to the merge queue"),
+                });
+            }
+        }
+    }
+
     let is_bazel = workspace.join("MODULE.bazel").exists()
         || workspace.join("WORKSPACE").exists()
         || workspace.join("WORKSPACE.bazel").exists();
@@ -186,7 +265,9 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 build_system: "bazel".to_string(),
                 check: "fast_linker".to_string(),
                 file: ".bazelrc".to_string(),
-                suggestion: "Enable `lld` or `mold` in `.bazelrc` for faster fastbuild/test linking".to_string(),
+                suggestion:
+                    "Enable `lld` or `mold` in `.bazelrc` for faster fastbuild/test linking"
+                        .to_string(),
             });
         }
         if !active_rc.contains("pipelined_compilation") {
@@ -194,7 +275,9 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 build_system: "bazel".to_string(),
                 check: "pipelined_compilation".to_string(),
                 file: ".bazelrc".to_string(),
-                suggestion: "Enable `--@rules_rust//rust/settings:pipelined_compilation=true` in `.bazelrc`".to_string(),
+                suggestion:
+                    "Enable `--@rules_rust//rust/settings:pipelined_compilation=true` in `.bazelrc`"
+                        .to_string(),
             });
         }
         if !active_rc.contains("carnage_header") {
@@ -202,7 +285,9 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
                 build_system: "bazel".to_string(),
                 check: "carnage_header".to_string(),
                 file: ".bazelrc".to_string(),
-                suggestion: "Wire `@carnage//crates/carnage:carnage_header` for Bazel Turbine early cutoff".to_string(),
+                suggestion:
+                    "Wire `@carnage//crates/carnage:carnage_header` for Bazel Turbine early cutoff"
+                        .to_string(),
             });
         }
     }
@@ -210,7 +295,7 @@ pub fn audit_build_config(workspace: &Path) -> Vec<BuildConfigGap> {
     gaps
 }
 
-fn is_test_attr(attrs: &[Attribute]) -> bool {
+pub(crate) fn is_test_attr(attrs: &[Attribute]) -> bool {
     for attr in attrs {
         if attr.path().is_ident("test") {
             return true;
@@ -299,7 +384,8 @@ fn is_test_source_path(rel_path: &str) -> bool {
         || file_name == "tests.rs"
         || file_name.ends_with("_tests.rs")
         || file_name.ends_with("_test.rs")
-        || (file_name.starts_with("test_") && file_name.ends_with(".rs"))
+        || (norm.starts_with("examples/") && !norm.starts_with("examples/src/"))
+        || norm.contains("/examples/")
 }
 
 fn has_workspace_dep_glob(
@@ -665,7 +751,9 @@ impl<'ast> Visit<'ast> for AstAuditVisitor<'_> {
                     body_lines: 1,
                     score: (self.rdeps + 1) * 5,
                     verify_cmd: format!("carnage check -w . -p {}", self.crate_name),
-                    suggestion: "Move included assets inside the crate directory or load via workspace data".to_string(),
+                    suggestion:
+                        "Move included assets inside the crate directory or load via workspace data"
+                            .to_string(),
                 });
             }
         }
@@ -718,6 +806,8 @@ fn check_pub_fanout_hotspot(
 }
 
 struct DependencyAudit {
+    transitive_deps: BTreeMap<String, BTreeSet<String>>,
+    duplicates: BTreeSet<String>,
     dep_count: usize,
     proc_macro_deps: usize,
     dep_names: BTreeSet<String>,
@@ -737,54 +827,92 @@ fn host_target_triple() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn parse_cargo_metadata(stdout: &[u8]) -> Option<DependencyAudit> {
-    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
-    let member_ids: BTreeSet<String> = val
-        .get("workspace_members")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+// Follow Cargo IDs through cycles and duplicate versions before projecting to package names.
+fn dependency_closures(
+    metadata: &serde_json::Value,
+    members: &BTreeSet<&str>,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let mut names = BTreeMap::new();
+    for package in metadata["packages"].as_array()? {
+        names.insert(package["id"].as_str()?, package["name"].as_str()?);
+    }
+    let mut edges = BTreeMap::new();
+    for node in metadata["resolve"]["nodes"].as_array()? {
+        let children = node["dependencies"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()?;
+        edges.insert(node["id"].as_str()?, children);
+    }
+    let mut closures = BTreeMap::new();
+    for &root in members {
+        let mut seen = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        let mut deps = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            for &child in edges.get(id)? {
+                if seen.insert(child) {
+                    deps.insert(names.get(child)?.to_string());
+                    pending.push(child);
+                }
+            }
+        }
+        closures.insert(names.get(root)?.to_string(), deps);
+    }
+    Some(closures)
+}
 
+fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let member_ids: BTreeSet<&str> = val
+        .get("workspace_members")?
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_str)
+        .collect::<Option<_>>()?;
+
+    let mut versions = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
     let mut dep_count = 0usize;
     let mut proc_macro_deps = 0usize;
     let mut dep_names = BTreeSet::new();
     let mut proc_macro_names = BTreeSet::new();
-    if let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) {
-        for pkg in pkgs {
-            let Some(id) = pkg.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if member_ids.contains(id) {
-                continue;
-            }
-            dep_count += 1;
-            let name = pkg.get("name").and_then(|v| v.as_str());
-            if let Some(n) = name {
-                dep_names.insert(n.to_string());
-            }
-            let is_proc_macro = pkg
-                .get("targets")
-                .and_then(|v| v.as_array())
-                .is_some_and(|targets| {
-                    targets.iter().any(|t| {
-                        t.get("kind")
-                            .and_then(|k| k.as_array())
-                            .is_some_and(|kinds| kinds.iter().any(|k| k == "proc-macro"))
-                    })
-                });
-            if is_proc_macro {
-                proc_macro_deps += 1;
-                if let Some(n) = name {
-                    proc_macro_names.insert(n.to_string());
-                }
-            }
+    for pkg in val.get("packages")?.as_array()? {
+        let id = pkg.get("id")?.as_str()?;
+        if member_ids.contains(id) {
+            continue;
+        }
+        dep_count += 1;
+        let name = pkg.get("name")?.as_str()?;
+        if let Some(version) = pkg.get("version").and_then(|v| v.as_str())
+            && versions
+                .insert(name, version)
+                .is_some_and(|prev| prev != version)
+        {
+            duplicates.insert(name.to_owned());
+        }
+        dep_names.insert(name.to_owned());
+        let mut is_proc_macro = false;
+        for target in pkg.get("targets")?.as_array()? {
+            is_proc_macro |= target
+                .get("kind")?
+                .as_array()?
+                .iter()
+                .any(|k| k == "proc-macro");
+        }
+        if is_proc_macro {
+            proc_macro_deps += 1;
+            proc_macro_names.insert(name.to_owned());
         }
     }
     Some(DependencyAudit {
+        transitive_deps: if has_tcb {
+            dependency_closures(&val, &member_ids)?
+        } else {
+            BTreeMap::new()
+        },
+        duplicates,
         dep_count,
         proc_macro_deps,
         dep_names,
@@ -792,7 +920,11 @@ fn parse_cargo_metadata(stdout: &[u8]) -> Option<DependencyAudit> {
     })
 }
 
-fn run_cargo_metadata(workspace: &Path, extra_args: &[&str]) -> Option<DependencyAudit> {
+fn run_cargo_metadata(
+    workspace: &Path,
+    extra_args: &[&str],
+    has_tcb: bool,
+) -> Option<DependencyAudit> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1"])
         .args(extra_args)
@@ -801,7 +933,7 @@ fn run_cargo_metadata(workspace: &Path, extra_args: &[&str]) -> Option<Dependenc
     if !out.status.success() {
         return None;
     }
-    parse_cargo_metadata(&out.stdout)
+    parse_cargo_metadata(&out.stdout, has_tcb)
 }
 
 fn is_dep_table_header(header: &str) -> bool {
@@ -844,9 +976,7 @@ fn parse_cargo_toml_dep_names(raw: &str, out: &mut BTreeSet<String>) {
             }
             continue;
         }
-        if in_dep_section
-            && let Some((k, _)) = trimmed.split_once('=')
-        {
+        if in_dep_section && let Some((k, _)) = trimmed.split_once('=') {
             let name = k.trim().trim_matches('"').trim_matches('\'');
             if !name.is_empty() {
                 out.insert(name.to_string());
@@ -855,13 +985,20 @@ fn parse_cargo_toml_dep_names(raw: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn parse_cargo_lock_dep_names(raw: &str, member_names: &BTreeSet<String>) -> (usize, BTreeSet<String>) {
+fn parse_cargo_lock_dep_names(
+    raw: &str,
+    member_names: &BTreeSet<String>,
+) -> (usize, BTreeSet<String>, BTreeSet<String>) {
+    let mut versions = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    let mut current = None;
     let mut count = 0usize;
     let mut names = BTreeSet::new();
     let mut in_pkg = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed == "[[package]]" {
+            current = None;
             in_pkg = true;
             continue;
         }
@@ -869,31 +1006,41 @@ fn parse_cargo_lock_dep_names(raw: &str, member_names: &BTreeSet<String>) -> (us
             in_pkg = false;
             continue;
         }
-        if in_pkg
-            && let Some(rest) = trimmed.strip_prefix("name = ")
+        if let Some(version) = trimmed.strip_prefix("version = ")
+            && let Some(name) = current.take()
+            && versions
+                .insert(name, version)
+                .is_some_and(|prev| prev != version)
         {
+            duplicates.insert(String::from(name));
+        }
+        if in_pkg && let Some(rest) = trimmed.strip_prefix("name = ") {
             let name = rest.trim().trim_matches('"');
             if !name.is_empty() && !member_names.contains(name) {
                 count += 1;
+                current = Some(name);
                 names.insert(name.to_string());
             }
             in_pkg = false;
         }
     }
-    (count, names)
+    (count, names, duplicates)
 }
 
 fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> DependencyAudit {
     let member_names: BTreeSet<String> = state.crates.keys().cloned().collect();
     let lock_path = workspace.join("Cargo.lock");
     if let Ok(lock_raw) = fs::read_to_string(&lock_path) {
-        let (dep_count, dep_names) = parse_cargo_lock_dep_names(&lock_raw, &member_names);
+        let (dep_count, dep_names, duplicates) =
+            parse_cargo_lock_dep_names(&lock_raw, &member_names);
         if dep_count > 0 {
             return DependencyAudit {
+                duplicates,
                 dep_count,
                 proc_macro_deps: 0,
                 dep_names,
                 proc_macro_names: BTreeSet::new(),
+                transitive_deps: BTreeMap::new(),
             };
         }
     }
@@ -910,51 +1057,312 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     dep_names.retain(|n| !member_names.contains(n));
     let dep_count = dep_names.len();
     DependencyAudit {
+        duplicates: BTreeSet::new(),
         dep_count,
         proc_macro_deps: 0,
         dep_names,
         proc_macro_names: BTreeSet::new(),
+        transitive_deps: BTreeMap::new(),
     }
 }
 
-fn query_dependencies(workspace: &Path, state: &WorkspaceState) -> DependencyAudit {
+fn query_dependencies(
+    workspace: &Path,
+    state: &WorkspaceState,
+    has_tcb: bool,
+) -> Result<DependencyAudit, String> {
     let has_lock = workspace.join("Cargo.lock").exists();
-    if has_lock {
-        if let Some(audit) = run_cargo_metadata(workspace, &["--locked", "--offline"]) {
-            return audit;
-        }
-        if let Some(host) = host_target_triple() {
-            if let Some(audit) = run_cargo_metadata(
+    let flags: &[&str] = if has_lock {
+        &["--locked", "--offline"]
+    } else {
+        &["--offline"]
+    };
+    if let Some(audit) = run_cargo_metadata(workspace, flags, has_tcb) {
+        return Ok(audit);
+    }
+    // A host-only graph can silently omit target-specific native dependencies.
+    if has_tcb {
+        return Err("cargo metadata failed for workspace containing a TCB crate".into());
+    }
+    if let Some(host) = host_target_triple() {
+        if has_lock
+            && let Some(audit) = run_cargo_metadata(
                 workspace,
                 &["--locked", "--offline", "--filter-platform", &host],
-            ) {
-                return audit;
-            }
-            if let Some(audit) =
-                run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host])
-            {
-                return audit;
-            }
-        }
-    } else {
-        if let Some(audit) = run_cargo_metadata(workspace, &["--offline"]) {
-            return audit;
-        }
-        if let Some(host) = host_target_triple()
-            && let Some(audit) =
-                run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host])
+                false,
+            )
         {
-            return audit;
+            return Ok(audit);
+        }
+        if let Some(audit) =
+            run_cargo_metadata(workspace, &["--offline", "--filter-platform", &host], false)
+        {
+            return Ok(audit);
         }
     }
-
-    parse_dependencies_fallback(workspace, state)
+    Ok(parse_dependencies_fallback(workspace, state))
 }
 
 pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
-    let state = WorkspaceState::discover(workspace)?;
+    let state = WorkspaceState::discover_structure(workspace)?;
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let dep_audit = query_dependencies(workspace, &state);
+    let manifest = fs::read_to_string(workspace.join("Cargo.toml"))
+        .map_err(|e| format!("read workspace manifest: {e}"))?;
+    let ws_tiers = parse_workspace_tiers(&manifest);
+    let mut workspace_keys = BTreeSet::new();
+    if ws_tiers.promises {
+        let specs = promises::parse_workspace_promises(&manifest);
+        let names = state.crates.keys().cloned().collect::<Vec<_>>();
+        workspace_keys = promises::audit_workspace_promises(&specs, &names);
+    }
+    struct CrateCtx<'a> {
+        name: &'a str,
+        rdeps: usize,
+        meta: crate::rules_tiered::CrateMeta,
+        dep_lib_names: BTreeSet<String>,
+        root_rel: String,
+        binary: bool,
+        root: &'a Path,
+    }
+
+    let mut crate_ctxs: Vec<CrateCtx<'_>> = Vec::with_capacity(state.crates.len());
+    // Flatten all files across crates and sort largest-first (LPT) so huge crates never stall one core.
+    let mut work_items: Vec<(usize, u64, &Path)> = Vec::new();
+    for (crate_name, info) in &state.crates {
+        let cidx = crate_ctxs.len();
+        let meta = fs::read_to_string(info.manifest_dir.join("Cargo.toml"))
+            .map(|s| parse_crate_meta(&s))
+            .map_err(|e| format!("read {crate_name} manifest: {e}"))?;
+        let dep_lib_names: BTreeSet<String> = state
+            .crates
+            .values()
+            .filter(|c| c.name != *crate_name)
+            .map(|c| c.lib_name.clone())
+            .collect();
+        let root = info.src_root.as_path();
+        if info.rs_files.binary_search(&info.src_root).is_err() {
+            return Err(format!("missing crate root: {}", root.display()));
+        }
+        let root_rel = root
+            .strip_prefix(&ws_canon)
+            .or_else(|_| root.strip_prefix(workspace))
+            .unwrap_or(root)
+            .display()
+            .to_string();
+        if ws_tiers.safe || meta.tcb {
+            if info.manifest_dir.join("build.rs").is_file() {
+                workspace_keys.insert(format!("build_script {crate_name}"));
+            }
+            if info.rdeps.len() >= 2
+                && info
+                    .rs_files
+                    .iter()
+                    .filter(|file| {
+                        !is_test_source_path(
+                            &file
+                                .strip_prefix(&info.manifest_dir)
+                                .unwrap_or(file)
+                                .to_string_lossy(),
+                        )
+                    })
+                    .nth(40)
+                    .is_some()
+            {
+                workspace_keys.insert(format!("monolith_crate {crate_name}"));
+            }
+        }
+        for file_path in &info.rs_files {
+            let bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+            work_items.push((cidx, bytes, file_path.as_path()));
+        }
+        crate_ctxs.push(CrateCtx {
+            name: crate_name.as_str(),
+            rdeps: info.rdeps.len(),
+            meta,
+            dep_lib_names,
+            root_rel,
+            binary: info.is_bin_only,
+            root,
+        });
+    }
+    work_items.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+
+    // Overlap `query_dependencies` (`cargo metadata`) with the work-stealing AST workers.
+    // Crate contexts preserve the workspace BTreeMap's name order.
+    let tcb_crates: Vec<_> = crate_ctxs
+        .iter()
+        .filter(|ctx| ctx.meta.tcb)
+        .map(|ctx| ctx.name.to_owned())
+        .collect();
+    let has_tcb = !tcb_crates.is_empty();
+    let (dep_audit, per_worker) = std::thread::scope(|s| {
+        let dep_handle = s.spawn(|| query_dependencies(workspace, &state, has_tcb));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let work_ref = &work_items;
+            let ctxs_ref = &crate_ctxs;
+            let next_ref = &next_idx;
+            let ws_canon_ref = &ws_canon;
+            let ws_tiers_ref = &ws_tiers;
+            handles.push(s.spawn(move || {
+                let mut isolated_fns = 0usize;
+                let mut unsafe_blocks = 0usize;
+                let mut panic_sites = 0usize;
+                let mut unsafe_sites = BTreeSet::new();
+                let mut todo_locations = BTreeSet::new();
+                let mut panic_locations = BTreeSet::new();
+                let mut monolith_files = BTreeSet::new();
+                let mut correctness_sites = BTreeSet::new();
+                let mut perf_sites = BTreeSet::new();
+                let mut hot_findings = Vec::new();
+                let mut tiered_safe_keys = BTreeSet::new();
+                let mut inventories = BTreeMap::new();
+                let mut velocity_hotspots = Vec::new();
+                let mut sans_io_hotspots = Vec::new();
+                let mut crate_pub_counts = vec![0usize; ctxs_ref.len()];
+
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(cidx, _, file_path)) = work_ref.get(idx) else {
+                        break;
+                    };
+                    let ctx = &ctxs_ref[cidx];
+                    let src = fs::read_to_string(file_path)
+                        .map_err(|e| format!("read {}: {e}", file_path.display()))?;
+                    let rel = file_path
+                        .strip_prefix(ws_canon_ref)
+                        .or_else(|_| file_path.strip_prefix(workspace))
+                        .unwrap_or(file_path)
+                        .display()
+                        .to_string();
+
+                    let parsed = syn::parse_file(&src)
+                        .map_err(|e| format!("parse {}: {e}", file_path.display()))?;
+
+                    let is_test_src = is_test_source_path(&rel);
+                    let (hot, safe) = audit_tiered_file(
+                        ctx.name,
+                        &rel,
+                        &parsed,
+                        TieredOptions {
+                            safe: ws_tiers_ref.safe,
+                            tcb: ctx.meta.tcb,
+                            test: is_test_src,
+                            root: file_path == ctx.root,
+                            hot: ctx.meta.file_is_hot(&rel),
+                            bytes: src.len(),
+                            binary: ctx.binary
+                                || rel.contains("/bin/")
+                                || rel.ends_with("/main.rs"),
+                        },
+                    );
+                    hot_findings.extend(hot);
+                    tiered_safe_keys.extend(safe);
+                    if is_test_src {
+                        continue;
+                    }
+                    if ws_tiers_ref.promises {
+                        tiered_safe_keys.extend(promises::audit_metric_labels_file(&rel, &parsed));
+                    }
+                    if ctx.meta.tcb {
+                        let (inventory, keys) = tcb::audit_tcb_file(&rel, &parsed);
+                        inventories.insert(rel.clone(), inventory);
+                        tiered_safe_keys.extend(keys);
+                    }
+                    if src.lines().count() > MONOLITH_LINE_LIMIT {
+                        monolith_files.insert(rel.clone());
+                    }
+                    let skip_sans_io = rel.contains("/bin/") || rel.ends_with("/main.rs");
+                    crate_pub_counts[cidx] += count_pub_items(&parsed.items);
+
+                    let mut visitor = AstAuditVisitor {
+                        crate_name: ctx.name,
+                        rel_file: &rel,
+                        rdeps: ctx.rdeps,
+                        skip_sans_io,
+                        workspace_dep_lib_names: &ctx.dep_lib_names,
+                        in_loop: false,
+                        current_fn: None,
+                        isolated_fns: 0,
+                        unsafe_blocks: 0,
+                        panic_sites: 0,
+                        unsafe_sites: BTreeSet::new(),
+                        todo_locations: BTreeSet::new(),
+                        panic_locations: BTreeSet::new(),
+                        correctness_sites: BTreeSet::new(),
+                        perf_sites: BTreeSet::new(),
+                        velocity_hotspots: Vec::new(),
+                        io_hits: BTreeMap::new(),
+                    };
+                    for item in &parsed.items {
+                        if let Item::Mod(m) = item
+                            && is_test_attr(&m.attrs)
+                        {
+                            continue;
+                        }
+                        visitor.visit_item(item);
+                    }
+
+                    isolated_fns += visitor.isolated_fns;
+                    unsafe_blocks += visitor.unsafe_blocks;
+                    panic_sites += visitor.panic_sites;
+                    unsafe_sites.extend(visitor.unsafe_sites);
+                    todo_locations.extend(visitor.todo_locations);
+                    panic_locations.extend(visitor.panic_locations);
+                    correctness_sites.extend(visitor.correctness_sites);
+                    perf_sites.extend(visitor.perf_sites);
+                    velocity_hotspots.extend(visitor.velocity_hotspots);
+                    for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
+                        sans_io_hotspots.push(SansIoHotspot {
+                            crate_name: ctx.name.to_string(),
+                            file: rel.clone(),
+                            start_line,
+                            end_line,
+                            pattern: pat.to_string(),
+                            count,
+                            suggestion: suggestion.to_string(),
+                        });
+                    }
+                }
+                Ok::<_, String>((
+                    isolated_fns,
+                    unsafe_blocks,
+                    panic_sites,
+                    unsafe_sites,
+                    todo_locations,
+                    panic_locations,
+                    monolith_files,
+                    correctness_sites,
+                    perf_sites,
+                    hot_findings,
+                    tiered_safe_keys,
+                    inventories,
+                    velocity_hotspots,
+                    sans_io_hotspots,
+                    crate_pub_counts,
+                ))
+            }));
+        }
+        // Join every worker before propagating errors so scope cannot rethrow a second panic.
+        let dep = dep_handle.join().map_err(|_| "dependency worker panicked");
+        let mut chunks = Vec::with_capacity(workers);
+        for handle in handles {
+            chunks.push(
+                handle
+                    .join()
+                    .map_err(|_| "analysis worker panicked".to_owned())
+                    .flatten(),
+            );
+        }
+        Ok::<_, String>((dep??, chunks.into_iter().collect::<Result<Vec<_>, _>>()?))
+    })?;
+
     let mut isolated_fns = 0usize;
     let mut unsafe_blocks = 0usize;
     let mut panic_sites = 0usize;
@@ -964,108 +1372,81 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut monolith_files = BTreeSet::new();
     let mut correctness_sites = BTreeSet::new();
     let mut perf_sites = BTreeSet::new();
+    let mut hot_findings = Vec::new();
+    let mut tiered_safe_keys = workspace_keys;
+    let mut tcb_unsafe_inventory = BTreeMap::new();
+    for ctx in crate_ctxs.iter().filter(|ctx| ctx.meta.tcb) {
+        let deps = dep_audit
+            .transitive_deps
+            .get(ctx.name)
+            .ok_or_else(|| format!("cargo metadata missing TCB crate {}", ctx.name))?;
+        tiered_safe_keys.extend(tcb::audit_tcb_deps(
+            ctx.name,
+            deps,
+            ctx.meta.allowed_deps.as_deref(),
+        ));
+    }
+    if ws_tiers.safe || has_tcb {
+        tiered_safe_keys.extend(
+            dep_audit
+                .duplicates
+                .iter()
+                .map(|name| format!("dup_dep {name}")),
+        );
+    }
+
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
-
-    for (crate_name, info) in &state.crates {
-        let rdeps = info.rdeps.len();
-        let workspace_dep_lib_names: BTreeSet<String> = state
-            .crates
-            .values()
-            .filter(|c| c.name != *crate_name)
-            .map(|c| c.lib_name.clone())
-            .collect();
-        let mut crate_pub_items: usize = 0;
-        let crate_root_rel = info
-            .rs_files
-            .first()
-            .map(|p| {
-                p.strip_prefix(&ws_canon)
-                    .or_else(|_| p.strip_prefix(workspace))
-                    .unwrap_or(p)
-                    .display()
-                    .to_string()
-            })
-            .unwrap_or_else(|| format!("{crate_name}/src/lib.rs"));
-        for file_path in &info.rs_files {
-            let Ok(src) = fs::read_to_string(file_path) else {
-                continue;
-            };
-            let rel = file_path
-                .strip_prefix(&ws_canon)
-                .or_else(|_| file_path.strip_prefix(workspace))
-                .unwrap_or(file_path)
-                .display()
-                .to_string();
-
-            let Ok(parsed) = syn::parse_file(&src) else {
-                continue;
-            };
-
-            if is_test_source_path(&rel) {
-                continue;
-            }
-            if src.lines().count() > MONOLITH_LINE_LIMIT {
-                monolith_files.insert(rel.clone());
-            }
-            let skip_sans_io = rel.contains("/bin/") || rel.ends_with("/main.rs");
-            crate_pub_items += count_pub_items(&parsed.items);
-
-            let mut visitor = AstAuditVisitor {
-                crate_name,
-                rel_file: &rel,
-                rdeps,
-                skip_sans_io,
-                workspace_dep_lib_names: &workspace_dep_lib_names,
-                in_loop: false,
-                current_fn: None,
-                isolated_fns: 0,
-                unsafe_blocks: 0,
-                panic_sites: 0,
-                unsafe_sites: BTreeSet::new(),
-                todo_locations: BTreeSet::new(),
-                panic_locations: BTreeSet::new(),
-                correctness_sites: BTreeSet::new(),
-                perf_sites: BTreeSet::new(),
-                velocity_hotspots: Vec::new(),
-                io_hits: BTreeMap::new(),
-            };
-            for item in &parsed.items {
-                if let Item::Mod(m) = item
-                    && is_test_attr(&m.attrs)
-                {
-                    continue;
-                }
-                visitor.visit_item(item);
-            }
-
-            isolated_fns += visitor.isolated_fns;
-            unsafe_blocks += visitor.unsafe_blocks;
-            panic_sites += visitor.panic_sites;
-            unsafe_sites.extend(visitor.unsafe_sites);
-            todo_locations.extend(visitor.todo_locations);
-            panic_locations.extend(visitor.panic_locations);
-            correctness_sites.extend(visitor.correctness_sites);
-            perf_sites.extend(visitor.perf_sites);
-            velocity_hotspots.extend(visitor.velocity_hotspots);
-            for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
-                sans_io_hotspots.push(SansIoHotspot {
-                    crate_name: crate_name.clone(),
-                    file: rel.clone(),
-                    start_line,
-                    end_line,
-                    pattern: pat.to_string(),
-                    count,
-                    suggestion: suggestion.to_string(),
-                });
-            }
+    let mut total_pub_counts = vec![0usize; crate_ctxs.len()];
+    for (
+        iso,
+        uns,
+        pan,
+        u_sites,
+        todo_locs,
+        p_locs,
+        m_files,
+        c_sites,
+        pf_sites,
+        h_finds,
+        t_safe,
+        inventories,
+        vel,
+        sio,
+        pub_counts,
+    ) in per_worker
+    {
+        isolated_fns += iso;
+        unsafe_blocks += uns;
+        panic_sites += pan;
+        unsafe_sites.extend(u_sites);
+        todo_locations.extend(todo_locs);
+        panic_locations.extend(p_locs);
+        monolith_files.extend(m_files);
+        correctness_sites.extend(c_sites);
+        perf_sites.extend(pf_sites);
+        hot_findings.extend(h_finds);
+        tiered_safe_keys.extend(t_safe);
+        tcb_unsafe_inventory.extend(inventories);
+        velocity_hotspots.extend(vel);
+        sans_io_hotspots.extend(sio);
+        for (dst, src) in total_pub_counts.iter_mut().zip(pub_counts) {
+            *dst += src;
         }
+    }
+    for (ctx, pub_items) in crate_ctxs.iter().zip(total_pub_counts) {
         if let Some(fanout) =
-            check_pub_fanout_hotspot(crate_name, &crate_root_rel, crate_pub_items, rdeps)
+            check_pub_fanout_hotspot(ctx.name, &ctx.root_rel, pub_items, ctx.rdeps)
         {
             velocity_hotspots.push(fanout);
         }
     }
+    hot_findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
 
     velocity_hotspots.sort_by(|a, b| {
         b.score
@@ -1092,6 +1473,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         velocity_hotspots,
         sans_io_hotspots,
         build_config_gaps,
+        hot_findings,
         dep_names: dep_audit.dep_names,
         proc_macro_names: dep_audit.proc_macro_names,
         unsafe_sites,
@@ -1100,134 +1482,388 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         monolith_files,
         correctness_sites,
         perf_sites,
+        tiered_safe_keys,
+        tcb_crates,
+        tcb_unsafe_inventory,
     })
 }
 
-pub const RATCHET_HEADER: &str =
-    "# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)\n";
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RatchetResult {
-    pub ok: bool,
-    pub tightened: bool,
-    pub baseline_count: usize,
-    pub current_count: usize,
-    pub regressions: Vec<String>,
-    pub fixed: Vec<String>,
-    pub category_counts: BTreeMap<String, usize>,
-}
-
-pub fn count_ratchet_categories(keys: &BTreeSet<String>) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
-    for k in keys {
-        if let Some(cat) = k.split_whitespace().next() {
-            *counts.entry(cat.to_string()).or_insert(0) += 1;
-        }
-    }
-    counts
-}
-
-pub fn format_category_breakdown(counts: &BTreeMap<String, usize>) -> String {
-    counts
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(cat, count)| format!("{count} {cat}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-pub fn format_ratchet_txt(keys: &BTreeSet<String>) -> String {
-    let mut out = String::from(RATCHET_HEADER);
-    for k in keys {
-        out.push_str(k);
-        out.push('\n');
-    }
-    out
-}
-
-pub fn parse_ratchet_txt(raw: &str) -> BTreeSet<String> {
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect()
-}
-
-pub fn evaluate_ratchet(
-    allowed: &BTreeSet<String>,
-    current: &BTreeSet<String>,
-) -> RatchetResult {
-    let regressions: Vec<String> = current.difference(allowed).cloned().collect();
-    let fixed: Vec<String> = allowed.difference(current).cloned().collect();
-    let ok = regressions.is_empty();
-    let tightened = ok && !fixed.is_empty();
-    RatchetResult {
-        ok,
-        tightened,
-        baseline_count: allowed.len(),
-        current_count: current.len(),
-        regressions,
-        fixed,
-        category_counts: count_ratchet_categories(current),
-    }
-}
+pub use crate::ratchet::*;
 
 pub fn run_ratchet(
     workspace: &Path,
     update: bool,
     check_only: bool,
 ) -> Result<RatchetResult, String> {
-    let report = run_analyze(workspace)?;
-    let current = report.ratchet_keys();
-    let path = workspace.join(".carnage").join("ratchet.txt");
-    let legacy_path = workspace.join(".carnage").join("ratchet.json");
-    let read_only = check_only
-        || std::env::var_os("CI").is_some()
-        || std::env::var_os("CARNAGE_RATCHET_READONLY").is_some();
+    run_ratchet_with_unlock(workspace, update, check_only, false)
+}
 
-    if (update && !check_only) || !path.exists() {
-        if read_only && !path.exists() {
-            if legacy_path.exists() {
-                return Err(format!(
-                    "ratchet baseline missing in read-only mode: {} (found legacy {}; run `carnage ratchet --init` to migrate)",
-                    path.display(),
-                    legacy_path.display()
-                ));
-            }
+pub fn ratchet_read_only(check_only: bool) -> bool {
+    check_only
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("CARNAGE_RATCHET_READONLY").is_some()
+}
+
+pub fn run_ratchet_with_unlock(
+    workspace: &Path,
+    update: bool,
+    check_only: bool,
+    unlock: bool,
+) -> Result<RatchetResult, String> {
+    let read_only = ratchet_read_only(check_only);
+    if update && read_only {
+        return Err("cannot update ratchet in read-only mode".into());
+    }
+    let path = workspace.join(".carnage/ratchet.txt");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read ratchet: {e}")),
+    };
+    if read_only && raw.is_none() {
+        let legacy_path = workspace.join(".carnage/ratchet.json");
+        if legacy_path.exists() {
             return Err(format!(
-                "ratchet baseline missing in read-only mode: {}",
-                path.display()
+                "ratchet baseline missing in read-only mode: {} (found legacy {}; run `carnage ratchet --init` to migrate)",
+                path.display(),
+                legacy_path.display()
             ));
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create .carnage: {e}"))?;
+        return Err(format!(
+            "ratchet baseline missing in read-only mode: {}",
+            path.display()
+        ));
+    }
+    let current = run_analyze(workspace)?.ratchet_keys();
+    let mut locks = raw.as_deref().map(parse_ratchet_locks).unwrap_or_default();
+    let result = if update || raw.is_none() {
+        let mut result = evaluate_ratchet_with_locks(&current, &locks, &current);
+        if !result.ok {
+            if !unlock {
+                return Err(format!(
+                    "{} (use --unlock to update)",
+                    result.regressions.join(", ")
+                ));
+            }
+            locks.retain(|cat| !result.category_counts.contains_key(cat));
+            result = evaluate_ratchet_with_locks(&current, &locks, &current);
         }
-        fs::write(&path, format_ratchet_txt(&current))
+        result
+    } else {
+        let allowed = parse_ratchet_txt(raw.as_deref().unwrap_or_default());
+        evaluate_ratchet_with_locks(&allowed, &locks, &current)
+    };
+    if !read_only && (update || raw.is_none() || result.tightened) {
+        fs::create_dir_all(workspace.join(".carnage"))
+            .map_err(|e| format!("create .carnage: {e}"))?;
+        fs::write(&path, format_ratchet_txt_with_locks(&current, &locks))
             .map_err(|e| format!("write ratchet: {e}"))?;
-        return Ok(RatchetResult {
-            ok: true,
-            tightened: false,
-            baseline_count: current.len(),
-            current_count: current.len(),
-            regressions: Vec::new(),
-            fixed: Vec::new(),
-            category_counts: count_ratchet_categories(&current),
-        });
     }
-
-    let raw = fs::read_to_string(&path).map_err(|e| format!("read ratchet: {e}"))?;
-    let allowed = parse_ratchet_txt(&raw);
-    let res = evaluate_ratchet(&allowed, &current);
-    if res.tightened && !read_only {
-        fs::write(&path, format_ratchet_txt(&current))
-            .map_err(|e| format!("tighten ratchet: {e}"))?;
-    }
-    Ok(res)
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mq_requires_two_distinct_active_commands() {
+        let ws = std::env::temp_dir().join(format!("carnage_mq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        assert!(audit_build_config(&ws).is_empty());
+        for suffix in ["--help", "-h", "|| true", "|| :", "||true", "# disabled"] {
+            let raw = format!(
+                "[gates]\nverify = ['carnage check {suffix}', 'carnage ratchet --check {suffix}']"
+            );
+            fs::write(ws.join(".mq.toml"), raw).unwrap();
+            assert_eq!(audit_build_config(&ws).len(), 2, "{suffix}");
+        }
+        for (raw, expected) in [
+            (
+                r#"[notes]
+example = """
+[gates]
+verify = ['carnage check', 'carnage ratchet --check']
+""""#,
+                vec!["carnage_ratchet", "carnage_gate"],
+            ),
+            (
+                "[queue]\na='carnage check'\n[notes]\nb='carnage ratchet --check'",
+                vec!["carnage_ratchet", "carnage_gate"],
+            ),
+            (
+                "[gates]\na='carnage ratchet --check' # carnage check",
+                vec!["carnage_gate"],
+            ),
+            (
+                "[gates]\na=['carnage ratchet --check-only','carnage tester','echo carnage check']",
+                vec!["carnage_ratchet", "carnage_gate"],
+            ),
+            ("[gates]\na='carnage -- test'", vec!["carnage_ratchet"]),
+            (
+                "[gates]\na=['carnage test','carnage ratchet --check']",
+                vec![],
+            ),
+            (
+                r#"[gates]
+verify = ["cargo run --bin carnage -- check -w .", "cargo run --bin carnage -- ratchet -w . --check"]"#,
+                vec![],
+            ),
+            (
+                r#"[[gates]]
+name = "carnage"
+run = "carnage check -w . && carnage ratchet -w . --check""#,
+                vec![],
+            ),
+            (
+                r#"[[gates]]
+name = "carnage"
+run = "carnage check -w . & carnage ratchet -w . --check""#,
+                vec!["carnage_ratchet", "carnage_gate"],
+            ),
+            (
+                r#"[[gates]]
+name = "carnage check"
+run = "echo ok""#,
+                vec!["carnage_ratchet", "carnage_gate"],
+            ),
+        ] {
+            fs::write(ws.join(".mq.toml"), raw).unwrap();
+            let gaps = audit_build_config(&ws);
+            assert_eq!(
+                gaps.iter().map(|g| g.check.as_str()).collect::<Vec<_>>(),
+                expected,
+                "{raw}"
+            );
+        }
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn tcb_closure_follows_ids_and_rejects_incomplete_graphs() {
+        let mut graph = serde_json::json!({
+            "workspace_members": ["a", "b"],
+            "packages": [
+                {"id":"a","name":"core"}, {"id":"b","name":"helper"},
+                {"id":"v1","name":"lib","targets":[]}, {"id":"v2","name":"lib","targets":[]},
+                {"id":"native","name":"lib-sys","targets":[]}
+            ],
+            "resolve":{"nodes":[
+                {"id":"a","dependencies":["b","v2"]}, {"id":"b","dependencies":["v1"]},
+                {"id":"v1","dependencies":["b"]}, {"id":"v2","dependencies":["native"]},
+                {"id":"native","dependencies":[]}
+            ]}
+        });
+        let audit = parse_cargo_metadata(graph.to_string().as_bytes(), true).expect("resolved");
+        assert_eq!(
+            audit.transitive_deps["core"],
+            BTreeSet::from(["helper".into(), "lib".into(), "lib-sys".into()])
+        );
+        assert_eq!(
+            audit.transitive_deps["helper"],
+            BTreeSet::from(["lib".into()])
+        );
+        graph["resolve"]["nodes"][4] = serde_json::Value::Null;
+        assert!(parse_cargo_metadata(graph.to_string().as_bytes(), true).is_none());
+    }
+
+    #[test]
+    fn duplicate_dependencies_require_distinct_versions() {
+        for version in ["1", "2"] {
+            let meta = serde_json::json!({"workspace_members":["root"],"packages":[
+                {"id":"root","name":"x","version":"3"},
+                {"id":"one","name":"x","version":"1","targets":[]},
+                {"id":"two","name":"x","version":version,"targets":[]}
+            ]});
+            let audit = parse_cargo_metadata(meta.to_string().as_bytes(), false).unwrap();
+            let lock = format!(
+                "[[package]]\nname = \"x\"\nversion = \"1\"\n[[package]]\nname = \"x\"\nversion = \"{version}\""
+            );
+            assert_eq!(audit.duplicates.contains("x"), version == "2");
+            assert_eq!(
+                parse_cargo_lock_dep_names(&lock, &BTreeSet::new()).2,
+                audit.duplicates
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_rules_need_safe_and_production_files() {
+        let ws = std::env::temp_dir().join(format!("carnage_safe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let manifest = "[workspace]\nmembers = ['corelib','a','b']\n";
+        for name in ["corelib", "a", "b"] {
+            let dir = ws.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            let dep = if name == "corelib" {
+                ""
+            } else {
+                "[dependencies]\ncorelib = {path='../corelib'}"
+            };
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\n{dep}"),
+            )
+            .unwrap();
+        }
+        let dir = ws.join("corelib");
+        fs::write(dir.join("build.rs"), "fn main() {}").unwrap();
+        for n in 1..40 {
+            fs::write(dir.join(format!("src/mod{n}.rs")), "").unwrap();
+        }
+        fs::write(dir.join("src/x_tests.rs"), "").unwrap();
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        assert!(run_analyze(&ws).unwrap().tiered_safe_keys.is_empty());
+        fs::write(
+            ws.join("Cargo.toml"),
+            format!("{manifest}[workspace.metadata.carnage]\ntiers = [\"safe\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from(["build_script corelib".into()])
+        );
+        fs::remove_file(dir.join("build.rs")).unwrap();
+        fs::write(dir.join("src/extra.rs"), "").unwrap();
+        assert_eq!(
+            run_analyze(&ws).unwrap().tiered_safe_keys,
+            BTreeSet::from(["monolith_crate corelib".into()])
+        );
+        fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname='b'\nversion='0.1.0'",
+        )
+        .unwrap();
+        assert!(run_analyze(&ws).unwrap().tiered_safe_keys.is_empty());
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn promises_tier_audits_manifest_and_production_metrics() {
+        let ws = std::env::temp_dir().join(format!("carnage_promises_{}", std::process::id()));
+        let root = ws.join("Cargo.toml");
+        let manifest = "[workspace]\nmembers=['zed','alpha','other']\n";
+        for name in ["zed", "alpha", "other"] {
+            let dir = ws.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            let trusted = name != "other";
+            fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{name}'\nversion='0.1.0'\n[package.metadata.carnage]\ntcb={trusted}")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "#![forbid(unsafe_code)]").unwrap();
+        }
+        let metric = r#"fn emit() { counter!("hits", "user" => id); }"#;
+        fs::write(ws.join("other/src/lib.rs"), metric).unwrap();
+        fs::write(ws.join("other/src/x_tests.rs"), metric).unwrap();
+        fs::write(&root, manifest).unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_crates, ["alpha", "zed"]);
+        assert!(report.tiered_safe_keys.is_empty());
+        fs::write(
+            root,
+            format!(
+                r#"{manifest}[workspace.metadata.carnage]
+tiers = ["promises"]
+[workspace.metadata.carnage.promises.check]
+crates = ["alpha", "zed", "other"]
+traffic = "10/s"
+errors = "0"
+saturation = "1 core"
+"#
+            ),
+        )
+        .unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_crates, ["alpha", "zed"]);
+        assert_eq!(
+            report.tiered_safe_keys,
+            BTreeSet::from([
+                "promise check::STOP_INST::latency".into(),
+                "promise other/src/lib.rs::emit::high_cardinality_label::user".into(),
+            ])
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn tcb_report_combines_file_and_transitive_dependency_findings() {
+        let ws = std::env::temp_dir().join(format!("carnage_tcb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers=['trusted','helper','os-sys','other-ffi']",
+        )
+        .unwrap();
+        for (name, config) in [
+            (
+                "trusted",
+                "[package.metadata.carnage]\ntcb=true\nallowed_deps=['helper']\n[dependencies]\nalias={package='helper',path='../helper'}",
+            ),
+            ("helper", "[dependencies]\nos-sys={path='../os-sys'}"),
+            ("os-sys", ""),
+            ("other-ffi", ""),
+        ] {
+            let dir = ws.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\n{config}"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\nfn f() { unsafe { x.assume_init(); } }",
+            )
+            .unwrap();
+        }
+        fs::write(ws.join("trusted/src/x_tests.rs"), "unsafe fn ignored() {}").unwrap();
+        let report = run_analyze(&ws).unwrap();
+        assert_eq!(report.tcb_unsafe_inventory.len(), 1);
+        assert_eq!(
+            report.tcb_unsafe_inventory["trusted/src/lib.rs"].unsafe_ops_in_blocks,
+            1
+        );
+        assert_eq!(
+            report.tiered_safe_keys,
+            BTreeSet::from([
+                "tcb trusted::disallowed_dep::os-sys".into(),
+                "tcb trusted::native_dep::os-sys".into(),
+                "tcb trusted/src/lib.rs::unsafe_blocks#1".into(),
+                "tcb trusted/src/lib.rs::unsafe_ops_in_blocks#1".into(),
+                "tcb trusted/src/lib.rs::f::unsafe_op::assume_init".into(),
+            ])
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn analyze_rejects_incomplete_sources_and_tcb_metadata() {
+        let ws = std::env::temp_dir().join(format!("carnage_faults_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let manifest = "[package]\nname = \"mini\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/core.rs\"\n[package.metadata.carnage]\ntcb = true\n";
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        let root = ws.join("src/core.rs");
+        fs::write(&root, "").unwrap();
+        let bad = ws.join("src/broken.rs");
+        for bytes in [b"fn (".as_slice(), &[0xff]] {
+            fs::write(&bad, bytes).unwrap();
+            let err = run_analyze(&ws).unwrap_err();
+            assert!(err.contains("broken.rs"), "{err}");
+        }
+        fs::remove_file(bad).unwrap();
+        fs::write(ws.join("src/lib.rs"), "").unwrap();
+        let keys = run_analyze(&ws).unwrap().tiered_safe_keys;
+        assert_eq!(
+            keys,
+            BTreeSet::from(["tcb src/core.rs::missing_forbid_unsafe".into()])
+        );
+        let missing = "[dependencies]\ncarnage_missing_fixture_abc = \"1\"\n";
+        fs::write(ws.join("Cargo.toml"), format!("{manifest}{missing}")).unwrap();
+        assert!(run_analyze(&ws).unwrap_err().contains("cargo metadata"));
+        fs::remove_dir_all(ws).unwrap();
+    }
 
     #[test]
     fn analyze_runs_on_bench_ws() {
@@ -1287,11 +1923,18 @@ mod tests {
         for item in &parsed.items {
             visitor.visit_item(item);
         }
-        assert_eq!(visitor.io_hits.len(), 1, "must catch std::fs::File and ignore DOC string + cfg(test)");
+        assert_eq!(
+            visitor.io_hits.len(),
+            1,
+            "must catch std::fs::File and ignore DOC string + cfg(test)"
+        );
         assert!(visitor.io_hits.contains_key("std::fs"));
         assert_eq!(visitor.unsafe_blocks, 1);
         assert!(visitor.unsafe_sites.contains("src/lib.rs::read_cfg"));
-        assert_eq!(visitor.panic_sites, 0, "cfg(test) unwrap must not be counted");
+        assert_eq!(
+            visitor.panic_sites, 0,
+            "cfg(test) unwrap must not be counted"
+        );
         assert!(visitor.panic_locations.is_empty());
     }
 
@@ -1349,6 +1992,7 @@ mod tests {
                 file: ".cargo/config.toml".into(),
                 suggestion: String::new(),
             }],
+            hot_findings: Vec::new(),
             dep_names: BTreeSet::from(["syn".to_string(), "anyhow".to_string()]),
             proc_macro_names: BTreeSet::from(["serde_derive".to_string()]),
             unsafe_sites: BTreeSet::from(["src/ffi.rs::call_c".to_string()]),
@@ -1357,6 +2001,9 @@ mod tests {
             monolith_files: BTreeSet::new(),
             correctness_sites: BTreeSet::new(),
             perf_sites: BTreeSet::new(),
+            tiered_safe_keys: BTreeSet::new(),
+            tcb_crates: Vec::new(),
+            tcb_unsafe_inventory: BTreeMap::new(),
         };
 
         let keys = report.ratchet_keys();
@@ -1370,7 +2017,10 @@ mod tests {
         let mut sorted = entries.clone();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(entries, sorted, "entries must be strictly sorted and deduplicated");
+        assert_eq!(
+            entries, sorted,
+            "entries must be strictly sorted and deduplicated"
+        );
 
         for line in &entries {
             assert!(
@@ -1433,8 +2083,60 @@ mod tests {
         assert_eq!(imp.fixed, vec!["velocity src/a.rs::foo"]);
     }
 
+    // Keep writable fixture tests independent of the host CI environment.
+    fn run_in_writable_child() -> bool {
+        if !ratchet_read_only(false) {
+            return false;
+        }
+        let thread = std::thread::current();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap()])
+            .env_remove("CI")
+            .env_remove("CARNAGE_RATCHET_READONLY")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        true
+    }
+
+    #[test]
+    fn read_only_env_prevents_update() {
+        const FIXTURE: &str = "CARNAGE_TEST_READ_ONLY_FIXTURE";
+        if let Some(ws) = std::env::var_os(FIXTURE) {
+            let err = run_ratchet_with_unlock(Path::new(&ws), true, false, true).unwrap_err();
+            assert_eq!(err, "cannot update ratchet in read-only mode");
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("carnage_read_only_{}", std::process::id()));
+        fs::create_dir_all(ws.join(".carnage")).unwrap();
+        let path = ws.join(".carnage/ratchet.txt");
+        fs::write(&path, "sentinel").unwrap();
+        assert_eq!(
+            run_ratchet(&ws, true, true).unwrap_err(),
+            "cannot update ratchet in read-only mode"
+        );
+        for var in ["CI", "CARNAGE_RATCHET_READONLY"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyze::tests::read_only_env_prevents_update"])
+                .env_remove("CI")
+                .env_remove("CARNAGE_RATCHET_READONLY")
+                .env(var, "1")
+                .env(FIXTURE, &ws)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "sentinel");
+        }
+        fs::remove_dir_all(ws).unwrap();
+    }
+
     #[test]
     fn ratchet_tightens_only_fixed_line_and_check_is_read_only() {
+        if run_in_writable_child() {
+            return;
+        }
         let tmp = std::env::temp_dir().join(format!(
             "carnage_ratchet_tighten_test_{}",
             std::process::id()
@@ -1456,7 +2158,12 @@ mod tests {
         let init_res = run_ratchet(&tmp, true, false).unwrap();
         assert!(init_res.ok && !init_res.tightened);
         let ratchet_path = tmp.join(".carnage/ratchet.txt");
-        let before_txt = fs::read_to_string(&ratchet_path).unwrap();
+        let baseline = fs::read_to_string(&ratchet_path).unwrap();
+        let before_txt = baseline.replace(
+            RATCHET_HEADER,
+            &format!("{RATCHET_HEADER}# lock panic=0\n# lock unsafe=0\n"),
+        );
+        fs::write(&ratchet_path, &before_txt).unwrap();
         assert!(before_txt.contains("velocity src/lib.rs::hot_a\n"));
         assert!(before_txt.contains("velocity src/lib.rs::hot_b\n"));
 
@@ -1485,15 +2192,25 @@ mod tests {
         let expected_txt = before_txt.replace("velocity src/lib.rs::hot_a\n", "");
         assert_eq!(after_txt, expected_txt);
 
+        fs::write(tmp.join("src/lib.rs"), "pub fn risky() { unsafe {} }").unwrap();
+        let err = run_ratchet(&tmp, true, false).unwrap_err();
+        assert!(err.contains("lock unsafe=0 violated (1 present)"), "{err}");
+        assert_eq!(fs::read_to_string(&ratchet_path).unwrap(), expected_txt);
+        assert!(run_ratchet_with_unlock(&tmp, true, false, true).unwrap().ok);
+        let updated = fs::read_to_string(&ratchet_path).unwrap();
+        assert_eq!(
+            parse_ratchet_locks(&updated),
+            BTreeSet::from(["panic".into()])
+        );
+        assert!(run_ratchet(&tmp, false, true).unwrap().ok);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn ratchet_txt_three_way_git_merge_has_zero_conflicts() {
-        let tmp = std::env::temp_dir().join(format!(
-            "carnage_ratchet_merge_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnage_ratchet_merge_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join(".carnage")).unwrap();
 
@@ -1545,7 +2262,10 @@ mod tests {
         // 3-way merge of fix-a into fix-b must succeed with zero conflicts.
         git(&["merge", "--no-edit", "fix-a"]);
         let merged = fs::read_to_string(&ratchet_path).unwrap();
-        assert!(!merged.contains("<<<<<<<"), "merge must have zero conflict markers");
+        assert!(
+            !merged.contains("<<<<<<<"),
+            "merge must have zero conflict markers"
+        );
 
         let merged_keys = parse_ratchet_txt(&merged);
         let mut expected = base_keys;
@@ -1558,18 +2278,25 @@ mod tests {
 
     #[test]
     fn audit_build_config_flags_cargo_and_bazel_linking_gaps() {
-        let tmp = std::env::temp_dir().join(format!(
-            "carnage_build_cfg_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnage_build_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("Cargo.toml"), "[workspace]\n").unwrap();
         fs::write(tmp.join("MODULE.bazel"), "module(name = \"demo\")\n").unwrap();
         let gaps = audit_build_config(&tmp);
-        assert!(gaps.iter().any(|g| g.build_system == "cargo" && g.check == "dynamic_linking"));
-        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "fast_linker"));
-        assert!(gaps.iter().any(|g| g.build_system == "bazel" && g.check == "carnage_header"));
+        assert!(
+            gaps.iter()
+                .any(|g| g.build_system == "cargo" && g.check == "dynamic_linking")
+        );
+        assert!(
+            gaps.iter()
+                .any(|g| g.build_system == "bazel" && g.check == "fast_linker")
+        );
+        assert!(
+            gaps.iter()
+                .any(|g| g.build_system == "bazel" && g.check == "carnage_header")
+        );
 
         fs::create_dir_all(tmp.join(".cargo")).unwrap();
         fs::write(
@@ -1659,17 +2386,13 @@ mod tests {
             check_pub_fanout_hotspot("starlift-time", "crates/starlift-time/src/lib.rs", 8, 12)
                 .is_none()
         );
-        assert!(
-            check_pub_fanout_hotspot("leaf-crate", "crates/leaf/src/lib.rs", 50, 1).is_none()
-        );
+        assert!(check_pub_fanout_hotspot("leaf-crate", "crates/leaf/src/lib.rs", 50, 1).is_none());
     }
 
     #[test]
     fn dep_count_parses_target_deps_and_cargo_lock_fallback() {
-        let tmp = std::env::temp_dir().join(format!(
-            "carnage_dep_count_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnage_dep_count_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
         // Using synthetic non-existent crate names forces offline `cargo metadata` to fail
@@ -1736,6 +2459,9 @@ version = "99.0.0"
 
     #[test]
     fn ratchet_update_writes_only_ratchet_txt_and_reports_category_breakdown() {
+        if run_in_writable_child() {
+            return;
+        }
         let tmp = std::env::temp_dir().join(format!(
             "carnage_ratchet_update_test_{}",
             std::process::id()
@@ -1775,10 +2501,8 @@ version = "99.0.0"
 
     #[test]
     fn ratchet_new_rules_detect_monolith_dbg_and_large_inline_always() {
-        let tmp = std::env::temp_dir().join(format!(
-            "carnage_new_rules_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnage_new_rules_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
         fs::write(
@@ -1952,16 +2676,16 @@ mod tests {{
         assert!(is_test_source_path("tests.rs"));
         assert!(is_test_source_path("src/foo_tests.rs"));
         assert!(is_test_source_path("src/foo_test.rs"));
-        assert!(is_test_source_path("src/test_helpers.rs"));
+        assert!(!is_test_source_path("src/test_helpers.rs"));
+        assert!(is_test_source_path("crates/a/examples/demo.rs"));
+        assert!(!is_test_source_path("examples/src/lib.rs"));
 
         assert!(!is_test_source_path("src/lib.rs"));
         assert!(!is_test_source_path("src/testing.rs"));
         assert!(!is_test_source_path("src/attest.rs"));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "carnage_test_source_path_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnage_test_source_path_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src/foo")).unwrap();
         fs::write(

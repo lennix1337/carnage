@@ -785,7 +785,7 @@ impl ResidentWorker {
             let Some(cap) = self.state.captured_rustc_for(cinfo) else {
                 continue;
             };
-            if !DriverClient::is_compatible(cap) {
+            if !drv.is_compatible(cap) {
                 continue;
             }
             if let Ok(resp) = drv.query_crate_graph(cap, &cinfo.lib_name, &scratch_dir)
@@ -2483,7 +2483,7 @@ impl ResidentWorker {
             self.driver.as_mut(),
             self.state.captured_rustc_for(cinfo),
         )
-            && DriverClient::is_compatible(cap) && !target_fns.is_empty()
+            && !target_fns.is_empty() && drv.is_compatible(cap)
                 && let Ok((resp, stderr)) =
                     drv.check_targeted(cap, &cinfo.lib_name, scratch_dir, target_fns, edited_files)
                     && resp.targeted {
@@ -2509,16 +2509,12 @@ impl ResidentWorker {
             clif_cache_misses: self.clif.misses,
             hot_runner_ready: self.hot_runner.is_some(),
             hot_runner_error: self.hot_runner_error.clone(),
-            driver_ready: self.driver.is_some(),
+            driver_ready: self.driver.as_ref().is_some_and(|drv| !drv.has_incompatible_compiler()),
             driver_issue: self.driver_issue.clone(),
             driver_path: self
                 .driver
                 .as_ref()
-                .map(|d| d.binary_path().display().to_string())
-                .or_else(|| {
-                    crate::driver_client::locate_driver_binary()
-                        .map(|p| p.display().to_string())
-                }),
+                .map(|d| d.binary_path().display().to_string()),
             rss_mb: current_rss_mb(),
             crates: self.state.crates.len(),
             tracked_files: self.state.fingerprints.len(),

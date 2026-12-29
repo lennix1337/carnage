@@ -35,6 +35,7 @@ pub struct DriverResponse {
 /// Redirects child stderr to a scratch log file per session so OS pipe deadlocks are impossible.
 pub struct DriverClient {
     bin_path: PathBuf,
+    compilers: CompilerCache,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -105,12 +106,35 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverHealth {
+    Ready {
+        path: PathBuf,
+        driver_version: String,
+        rustc_version: String,
+    },
+    Missing,
+    AbiMismatch {
+        path: PathBuf,
+        driver_version: String,
+        rustc_version: String,
+        rustc_path: Option<String>,
+    },
+}
+
+// Both executables normally print "rustc RELEASE (COMMIT DATE)".
 fn compiler_version(output: &str) -> Option<(&str, &str)> {
     let version = output.trim().strip_prefix("rustc ")?;
     let release = version.split_whitespace().next()?;
     let mut parts = release.split('-').next()?.split('.');
     for _ in 0..3 {
         parts.next()?.parse::<u32>().ok()?;
+    }
+    if let Some(token) = version.split_whitespace().nth(1) {
+        let hash = token.strip_prefix('(')?.trim_end_matches(')');
+        if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
     }
     parts.next().is_none().then_some((release, version))
 }
@@ -134,20 +158,118 @@ fn compare_versions(driver: &str, rustc: &str) -> Result<(), String> {
     ))
 }
 
-pub fn driver_abi_check(bin: &Path, workspace: &Path) -> Result<(), String> {
-    fn probe(command: &mut Command) -> String {
-        command
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .unwrap_or_default()
+fn same_nightly(driver: &str, rustc: &str) -> bool {
+    compiler_version(driver).is_some_and(|(release, _)| release.ends_with("-nightly"))
+        && compare_versions(driver, rustc).is_ok()
+}
+
+struct CompilerCache {
+    driver_version: String,
+    compatible: BTreeMap<String, bool>,
+}
+
+impl CompilerCache {
+    fn matches(&mut self, path: &str, probe: fn(&Path) -> Option<String>) -> bool {
+        if let Some(&ok) = self.compatible.get(path) {
+            return ok;
+        }
+        let ok = probe(Path::new(path)).is_some_and(|v| same_nightly(&self.driver_version, &v));
+        self.compatible.insert(path.to_owned(), ok);
+        ok
     }
-    // The rustup proxy inherits RUSTUP_TOOLCHAIN and resolves directory overrides here.
-    let driver = probe(&mut Command::new(bin));
-    let rustc = probe(Command::new("rustc").current_dir(workspace));
-    compare_versions(&driver, &rustc)
+}
+
+pub fn classify_driver_health(
+    driver_path: Option<&Path>,
+    driver_version: Option<&str>,
+    rustc_version: Option<&str>,
+    rustc_path: Option<&str>,
+) -> DriverHealth {
+    let Some(path) = driver_path.map(Path::to_owned) else {
+        return DriverHealth::Missing;
+    };
+    let driver_version = driver_version.map_or("unknown", str::trim).to_owned();
+    let rustc_version = rustc_version.map_or("unknown", str::trim).to_owned();
+    if same_nightly(&driver_version, &rustc_version) {
+        DriverHealth::Ready {
+            path,
+            driver_version,
+            rustc_version,
+        }
+    } else {
+        DriverHealth::AbiMismatch {
+            path,
+            driver_version,
+            rustc_version,
+            rustc_path: rustc_path.map(str::to_owned),
+        }
+    }
+}
+
+fn version(path: &Path) -> Option<String> {
+    probe_version(&mut Command::new(path))
+}
+
+fn probe_version(command: &mut Command) -> Option<String> {
+    let out = command.arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+}
+
+pub fn probe_driver_health(workspace: &Path) -> DriverHealth {
+    probe_driver_at(workspace, locate_driver_binary().as_deref())
+}
+
+pub fn probe_driver_at(workspace: &Path, path: Option<&Path>) -> DriverHealth {
+    let Some(path) = path else {
+        return DriverHealth::Missing;
+    };
+    let rustc = Path::new(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+    let resolved = env::var_os("PATH").and_then(|dirs| {
+        env::split_paths(&dirs)
+            .map(|d| d.join(rustc))
+            .find(|p| p.is_file())
+    });
+    classify_driver_health(
+        Some(path),
+        version(path).as_deref(),
+        probe_version(Command::new(rustc).current_dir(workspace)).as_deref(),
+        resolved.as_deref().and_then(Path::to_str),
+    )
+}
+
+pub fn format_driver_health_status(health: &DriverHealth) -> String {
+    match health {
+        DriverHealth::Ready { path, .. } => format_driver_status_hint(Some(path)),
+        DriverHealth::Missing => format_driver_status_hint(None),
+        DriverHealth::AbiMismatch {
+            path,
+            driver_version,
+            rustc_version,
+            rustc_path,
+        } => format!(
+            "driver: abi-mismatch ({}: {driver_version}, {}: {rustc_version}). Check PATH for a shadowing Homebrew rustc or run `carnage install-driver` with a matching nightly.",
+            path.display(),
+            rustc_path.as_deref().unwrap_or("rustc")
+        ),
+    }
+}
+
+pub fn format_driver_warning(health: &DriverHealth) -> Option<String> {
+    (!matches!(health, DriverHealth::Ready { .. }))
+        .then(|| format!("WARNING: {}", format_driver_health_status(health)))
+}
+
+pub fn fallback_driver_warning(reason: Option<&str>, daemon_ready: Option<bool>) -> Option<String> {
+    if let Some(reason) = reason.filter(|r| {
+        let lower = r.to_ascii_lowercase();
+        lower.contains("driver") || lower.contains("abi-mismatch")
+    }) {
+        return Some(format!("WARNING: driver fallback ({reason})"));
+    }
+    (daemon_ready == Some(false)).then(|| "WARNING: the daemon driver is inactive. Restart the daemon with a matching nightly compiler.".into())
 }
 
 /// Format a human-readable driver status line for `carnage status` / `carnage doctor`.
@@ -202,10 +324,7 @@ pub fn resolve_local_driver_dir(
         }
     }
     if let Some(exe) = exe_path
-        && let Some(repo_root) = exe
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
+        && let Some(repo_root) = exe.parent().and_then(Path::parent).and_then(Path::parent)
         && let Some(found) = driver_crate_dir_from_root(repo_root)
     {
         return Some(found);
@@ -381,14 +500,18 @@ fn build_driver_args(cap: &CapturedRustc, lib_name: &str, scratch_dir: &Path) ->
 
 impl DriverClient {
     pub fn spawn(workspace: &Path, scratch_dir: &Path) -> Result<Option<Self>, String> {
-        let Some(bin) = locate_driver_binary() else {
-            return Ok(None);
-        };
-        driver_abi_check(&bin, workspace)?;
-        Ok(Self::spawn_checked(bin, scratch_dir))
+        match probe_driver_health(workspace) {
+            DriverHealth::Missing => Ok(None),
+            issue @ DriverHealth::AbiMismatch { .. } => Err(format_driver_health_status(&issue)),
+            DriverHealth::Ready {
+                path,
+                driver_version,
+                ..
+            } => Ok(Self::spawn_checked(path, driver_version, scratch_dir)),
+        }
     }
 
-    fn spawn_checked(bin: PathBuf, scratch_dir: &Path) -> Option<Self> {
+    fn spawn_checked(bin: PathBuf, driver_version: String, scratch_dir: &Path) -> Option<Self> {
         let _ = fs::create_dir_all(scratch_dir);
         let stderr_log = scratch_dir.join("carnage-driver.stderr.log");
         #[allow(clippy::disallowed_types)]
@@ -404,6 +527,10 @@ impl DriverClient {
         let stdout = BufReader::new(child.stdout.take()?);
         Some(Self {
             bin_path: bin,
+            compilers: CompilerCache {
+                driver_version,
+                compatible: BTreeMap::new(),
+            },
             child,
             stdin,
             stdout,
@@ -415,9 +542,13 @@ impl DriverClient {
         &self.bin_path
     }
 
+    pub fn has_incompatible_compiler(&self) -> bool {
+        self.compilers.compatible.values().any(|ok| !ok)
+    }
+
     /// Check whether a captured `rustc` invocation is ABI-compatible with nightly `carnage-driver`.
-    pub fn is_compatible(cap: &CapturedRustc) -> bool {
-        cap.rustc.contains("nightly")
+    pub fn is_compatible(&mut self, cap: &CapturedRustc) -> bool {
+        self.compilers.matches(&cap.rustc, version)
     }
 
     pub fn check_targeted(
@@ -521,6 +652,80 @@ mod tests {
     }
 
     #[test]
+    fn compiler_cache_checks_commits_once_per_path() {
+        let mut cache = CompilerCache {
+            driver_version: "rustc 1.99.0-nightly (abc123)".into(),
+            compatible: BTreeMap::new(),
+        };
+        assert!(!cache.matches("/nightly/rustc", |_| Some(
+            "rustc 1.99.0-nightly (def456)".into()
+        )));
+        assert!(cache.matches("/custom/rustc", |_| Some(
+            "rustc 1.99.0-nightly (abc123)".into()
+        )));
+        assert!(cache.matches("/custom/rustc", |_| panic!("duplicate probe")));
+        assert!(!cache.matches("/nightly/rustc", |_| panic!("duplicate probe")));
+    }
+
+    #[test]
+    fn ready_cli_still_warns_about_daemon_fallbacks() {
+        assert!(fallback_driver_warning(None, Some(false)).is_some());
+        for reason in ["missing driver", "incompatible driver", "ABI-mismatch"] {
+            assert!(
+                fallback_driver_warning(Some(reason), Some(true))
+                    .unwrap()
+                    .contains(reason)
+            );
+        }
+        assert_eq!(
+            fallback_driver_warning(Some("signature change"), Some(true)),
+            None
+        );
+    }
+
+    #[test]
+    fn health_requires_matching_compilers() {
+        let path = Some(Path::new("driver"));
+        let nightly = Some("rustc 1.99.0-nightly (abc123 2026-01-02)");
+        let ready = classify_driver_health(path, nightly, nightly, None);
+        assert!(matches!(ready, DriverHealth::Ready { .. }));
+        assert_eq!(format_driver_warning(&ready), None);
+        let missing = classify_driver_health(None, nightly, nightly, None);
+        assert_eq!(missing, DriverHealth::Missing);
+        assert!(
+            format_driver_warning(&missing)
+                .unwrap()
+                .contains("install-driver")
+        );
+        for rustc in [
+            None,
+            Some("rustc 1.98.0"),
+            Some("rustc 1.99.0-nightly (abc124 2026-01-02)"),
+            Some("bad"),
+        ] {
+            let h = classify_driver_health(path, nightly, rustc, Some("/opt/homebrew/bin/rustc"));
+            assert!(matches!(h, DriverHealth::AbiMismatch { .. }));
+            let warning = format_driver_warning(&h).unwrap();
+            assert!(
+                warning.contains("abi-mismatch")
+                    && warning.contains("/opt/homebrew/bin/rustc")
+                    && warning.contains("PATH")
+            );
+        }
+        for bad in [
+            None,
+            Some(""),
+            Some("rustc broken"),
+            Some("rustc 1.99.0 (abc123 2026-01-02)"),
+        ] {
+            assert!(matches!(
+                classify_driver_health(path, bad, bad, None),
+                DriverHealth::AbiMismatch { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn format_driver_status_hint_ready_and_missing() {
         let ready = format_driver_status_hint(Some(Path::new("/usr/local/bin/carnage-driver")));
         assert_eq!(ready, "driver: ready (/usr/local/bin/carnage-driver)");
@@ -553,7 +758,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&drv_dir).unwrap();
         fs::create_dir_all(&crate_dir).unwrap();
-        fs::write(drv_dir.join("Cargo.toml"), "[package]\nname = \"carnage-driver\"\n").unwrap();
+        fs::write(
+            drv_dir.join("Cargo.toml"),
+            "[package]\nname = \"carnage-driver\"\n",
+        )
+        .unwrap();
 
         assert_eq!(
             resolve_local_driver_dir(Some(&root), None, None, None),

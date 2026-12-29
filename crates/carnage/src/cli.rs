@@ -1,0 +1,785 @@
+//! Argument parsing and text rendering without terminal or filesystem access.
+use crate::{analyze, check, daemon, rules_tiered};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+pub const USAGE: &str = "carnage — sub-second Rust check, hot-patched test, and velocity ratchet
+
+Usage: carnage <command> [-w <dir>] [-p <pkg>] [-v|--verbose] [--json] [-- <test_args>...]
+
+Commands:
+  check          Fast concrete-body check (auto-uses daemon if running)
+  test           Hot-patched, call-graph-scoped tests (auto-starts daemon)
+  run            Fast fail-fast / cached dev binary runner (falls back to cargo run)
+  clippy         Run cargo clippy with workspace sans-IO clippy.toml (-D warnings)
+  status         Show daemon cache stats and driver status (driver=ready)
+  install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
+  compare        Benchmark cargo vs carnage side-by-side on this workspace
+  classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
+  analyze        Report workspace findings (--card, --json) or list --tcb-crates
+  profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
+  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check)";
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn stderr_ends_with_error_summary(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|line| {
+            let clean = if line.as_bytes().contains(&0x1b) {
+                strip_ansi(line)
+            } else {
+                line.to_string()
+            };
+            let trimmed = clean.trim();
+            trimmed.starts_with("error: could not compile")
+                || trimmed.starts_with("error: aborting due to")
+        })
+}
+
+pub fn should_warn_driver(json: bool, mode: &str) -> bool {
+    !json && (mode.starts_with("fallback-") || !mode.split('-').any(|part| part == "driver"))
+}
+
+fn format_check_verbose_footer(report: &check::CheckReport, driver_missing: bool) -> String {
+    let mut line = format!(
+        "carnage check [{}] {:.2} ms (gate {:.2} ms, rustc {:.2} ms) ok={} skipped_rdeps={}",
+        report.mode,
+        report.elapsed_ms,
+        report.gate_ms,
+        report.rustc_ms,
+        report.ok,
+        report.skipped_rdeps.len()
+    );
+    if driver_missing && !report.mode.contains("driver") {
+        line.push_str(" driver=missing (run 'carnage install-driver')");
+    }
+    line
+}
+
+pub fn format_check_output_with_driver(
+    report: &check::CheckReport,
+    color: bool,
+    verbose: bool,
+    driver_missing: bool,
+) -> String {
+    let mut out = String::new();
+    if report.mode == "fallback-full" || report.mode == "daemon-symbol-scoped" {
+        out.push_str(&report.stderr);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    } else {
+        let checking_verb = if color {
+            "\x1b[1;32m    Checking\x1b[0m"
+        } else {
+            "    Checking"
+        };
+        let finished_verb = if color {
+            "\x1b[1;32m    Finished\x1b[0m"
+        } else {
+            "    Finished"
+        };
+        let error_prefix = if color {
+            "\x1b[1;31merror\x1b[0m"
+        } else {
+            "error"
+        };
+
+        for crate_name in &report.edited_crates {
+            let _ = writeln!(out, "{checking_verb} {crate_name}");
+        }
+        if !report.stderr.is_empty() {
+            out.push_str(&report.stderr);
+            if !report.stderr.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if report.ok {
+            let secs = report.elapsed_ms / 1000.0;
+            let _ = writeln!(
+                out,
+                "{finished_verb} `dev` profile [unoptimized + debuginfo] target(s) in {secs:.2}s"
+            );
+        } else if !stderr_ends_with_error_summary(&report.stderr) {
+            if report.edited_crates.len() == 1 {
+                let _ = writeln!(
+                    out,
+                    "{error_prefix}: could not compile `{}`",
+                    report.edited_crates[0]
+                );
+            } else if !report.edited_crates.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{error_prefix}: could not compile {}",
+                    report.edited_crates.join(", ")
+                );
+            } else {
+                let _ = writeln!(out, "{error_prefix}: check failed");
+            }
+        }
+    }
+
+    if verbose {
+        let _ = writeln!(
+            out,
+            "{}",
+            format_check_verbose_footer(report, driver_missing)
+        );
+    }
+    out
+}
+
+fn format_test_verbose_footer(report: &daemon::TestReport) -> String {
+    format!(
+        "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
+        report.mode,
+        report.elapsed_ms,
+        report.gate_ms,
+        report.rustc_ms,
+        report.cranelift_ms,
+        report.patch_ms,
+        report.run_ms,
+        report.ok,
+        report.tests_run.len(),
+        report.tests_passed.len(),
+        report.tests_failed.len(),
+        report.tests_skipped.len(),
+    )
+}
+
+pub fn format_fast_path_test_output(
+    report: &daemon::TestReport,
+    color: bool,
+    verbose: bool,
+) -> String {
+    let mut out = daemon::format_fast_path_test_output(report, color).unwrap_or_default();
+    if verbose {
+        let _ = writeln!(out, "{}", format_test_verbose_footer(report));
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParsedCli {
+    Version,
+    Help { exit_code: u8 },
+    Header(Vec<String>),
+    Command(Box<CliOptions>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CliOptions {
+    pub cmd: String,
+    pub ws_dir: PathBuf,
+    pub package: Option<String>,
+    pub json_out: bool,
+    pub card_out: bool,
+    pub tcb_crates: bool,
+    pub apply_hot: bool,
+    pub prune: bool,
+    pub unlock: bool,
+    pub from_profile: Option<PathBuf>,
+    pub profile_secs: u64,
+    pub verbose: bool,
+    pub force: bool,
+    pub do_init: bool,
+    pub do_update: bool,
+    pub check_only: bool,
+    pub test_args: Vec<String>,
+    pub bin_name: Option<String>,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub old_files: Vec<PathBuf>,
+    pub new_files: Vec<PathBuf>,
+    pub passthrough_args: Vec<String>,
+    pub cargo_extra_args: Vec<String>,
+}
+
+pub fn parse_cli_args(
+    raw_args: &[String],
+    default_ws_dir: PathBuf,
+    default_verbose: bool,
+) -> Result<ParsedCli, String> {
+    let mut args: Vec<String> = raw_args.to_vec();
+    // Support `cargo carnage <subcommand>` invocation seamlessly.
+    if args.get(1).map(String::as_str) == Some("carnage") {
+        args.remove(1);
+    }
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
+        return Ok(ParsedCli::Version);
+    }
+    if args.len() >= 2 && args[1] == "header" {
+        return Ok(ParsedCli::Header(args[2..].to_vec()));
+    }
+    if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
+        return Ok(ParsedCli::Help {
+            exit_code: if args.len() < 2 { 2 } else { 0 },
+        });
+    }
+
+    let cmd = args[1].clone();
+    let mut opts = CliOptions {
+        cmd: cmd.clone(),
+        ws_dir: default_ws_dir,
+        package: None,
+        json_out: false,
+        card_out: false,
+        tcb_crates: false,
+        apply_hot: false,
+        prune: false,
+        unlock: false,
+        from_profile: None,
+        profile_secs: 5,
+        verbose: default_verbose,
+        force: false,
+        do_init: false,
+        do_update: false,
+        check_only: false,
+        test_args: Vec::new(),
+        bin_name: None,
+        base_ref: String::from("HEAD~1"),
+        head_ref: String::from("HEAD"),
+        old_files: Vec::new(),
+        new_files: Vec::new(),
+        passthrough_args: Vec::new(),
+        cargo_extra_args: Vec::new(),
+    };
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                opts.test_args.extend(args[i + 1..].iter().cloned());
+                opts.passthrough_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            "--old" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.old_files.push(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    return Err("missing path for --old".into());
+                }
+            }
+            "--new" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.new_files.push(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    return Err("missing path for --new".into());
+                }
+            }
+            "--head" => {
+                if let Some(h) = args.get(i + 1) {
+                    opts.head_ref = h.clone();
+                    i += 2;
+                } else {
+                    return Err("missing git ref for --head".into());
+                }
+            }
+            "--base" => {
+                if let Some(b) = args.get(i + 1) {
+                    opts.base_ref = b.clone();
+                    i += 2;
+                } else {
+                    return Err("missing git ref for --base".into());
+                }
+            }
+            "--bin" => {
+                if let Some(b) = args.get(i + 1) {
+                    opts.bin_name = Some(b.clone());
+                    i += 2;
+                } else {
+                    return Err("missing name for --bin".into());
+                }
+            }
+            "--workspace" | "-w" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.ws_dir = PathBuf::from(p);
+                    i += 2;
+                } else {
+                    return Err("missing path for --workspace".into());
+                }
+            }
+            "--package" | "-p" => {
+                if let Some(pkg) = args.get(i + 1) {
+                    opts.package = Some(pkg.clone());
+                    i += 2;
+                } else {
+                    return Err("missing crate name for --package".into());
+                }
+            }
+            "--json" => {
+                opts.json_out = true;
+                i += 1;
+            }
+            "--tcb-crates" if cmd == "analyze" => {
+                opts.tcb_crates = true;
+                i += 1;
+            }
+            "--card" => {
+                opts.card_out = true;
+                i += 1;
+            }
+            "--unlock" if cmd == "ratchet" => {
+                opts.unlock = true;
+                i += 1;
+            }
+            "--prune" if cmd == "profile" => {
+                opts.prune = true;
+                i += 1;
+            }
+            "--apply" => {
+                opts.apply_hot = true;
+                i += 1;
+            }
+            "--from" => {
+                if let Some(p) = args.get(i + 1) {
+                    opts.from_profile = Some(PathBuf::from(p));
+                    i += 2;
+                } else {
+                    return Err("missing path for --from".into());
+                }
+            }
+            "--duration" => {
+                if let Some(s) = args.get(i + 1) {
+                    opts.profile_secs = s
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --duration: {s}"))?;
+                    i += 2;
+                } else {
+                    return Err("missing seconds for --duration".into());
+                }
+            }
+            "-v" | "--verbose" => {
+                opts.verbose = true;
+                i += 1;
+            }
+            "--force" => {
+                opts.force = true;
+                i += 1;
+            }
+            "--update" => {
+                opts.do_update = true;
+                i += 1;
+            }
+            "--init" => {
+                opts.do_init = true;
+                i += 1;
+            }
+            "--check" => {
+                opts.check_only = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                return Ok(ParsedCli::Help { exit_code: 0 });
+            }
+            other => {
+                if cmd == "run" || cmd == "clippy" {
+                    opts.cargo_extra_args.push(other.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("unknown arg: {other}"));
+                }
+            }
+        }
+    }
+
+    Ok(ParsedCli::Command(Box::new(opts)))
+}
+
+pub fn format_ratchet_output(res: &analyze::RatchetResult, read_only: bool) -> String {
+    if !res.ok {
+        let mut out = format!(
+            "carnage ratchet: REGRESSION ({} new)",
+            res.regressions.len()
+        );
+        for r in &res.regressions {
+            let _ = write!(out, "\n  + {r}");
+        }
+        return out;
+    }
+    let breakdown = analyze::format_category_breakdown(&res.category_counts);
+    let suffix = if breakdown.is_empty() {
+        String::new()
+    } else {
+        format!(": {breakdown}")
+    };
+    if !res.tightened {
+        return format!(
+            "carnage ratchet: OK ({} entries{suffix})",
+            res.current_count
+        );
+    }
+    let (status, mode) = if read_only {
+        ("OK", "; --check read-only")
+    } else {
+        ("TIGHTENED", "")
+    };
+    format!(
+        "carnage ratchet: {status} ({} -> {}, {} fixed{mode}{suffix})",
+        res.baseline_count,
+        res.current_count,
+        res.fixed.len()
+    )
+}
+
+pub fn format_analyze_output(
+    report: &analyze::AnalyzeReport,
+    card: bool,
+    driver_missing: bool,
+) -> String {
+    if card {
+        let top_vel: Vec<(String, usize, String, usize, String)> = report
+            .velocity_hotspots
+            .iter()
+            .take(6)
+            .map(|h| {
+                (
+                    h.file.clone(),
+                    h.start_line,
+                    h.fn_name.clone(),
+                    h.score,
+                    h.verify_cmd.clone(),
+                )
+            })
+            .collect();
+        return rules_tiered::format_dispatch_card(
+            report.workspace_crates,
+            &report.hot_findings,
+            &top_vel,
+            &report.tiered_safe_keys,
+        );
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Workspace: {} crates, {} isolated concrete fns, {} deps ({} proc-macro), {} unsafe, {} panic sites, {} hot findings",
+        report.workspace_crates,
+        report.isolated_fns,
+        report.dep_count,
+        report.proc_macro_deps,
+        report.unsafe_blocks,
+        report.panic_sites,
+        report.hot_findings.len()
+    );
+    if driver_missing {
+        let _ = writeln!(out, "Driver: missing -> run `carnage install-driver`");
+    }
+    if !report.hot_findings.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nTop Hot-Crate Hardware-Floor Findings (`hot = true`):"
+        );
+        for h in report.hot_findings.iter().take(15) {
+            let _ = writeln!(
+                out,
+                "  [L{}] {}:{} `{}` ({}) -> {}",
+                h.layer, h.file, h.line, h.item, h.rule, h.suggestion
+            );
+        }
+    }
+    for h in &report.velocity_hotspots {
+        if h.blast_radius == "pub-fanout" {
+            let _ = writeln!(
+                out,
+                "pub_fanout {} ({} pub items x {} rdeps = {})",
+                h.crate_name, h.body_lines, h.rdeps, h.score
+            );
+        }
+    }
+    let mut hotspots = report
+        .velocity_hotspots
+        .iter()
+        .filter(|h| h.blast_radius != "pub-fanout")
+        .peekable();
+    if hotspots.peek().is_some() {
+        let _ = writeln!(out, "\nTop Velocity Refactoring Hotspots (.rmeta leaks):");
+        for h in hotspots.take(15) {
+            let _ = writeln!(
+                out,
+                "  [score {:>3}] {}:{}-{} [{}] `{}` ({}, {} rdeps, {} stmts) -> {}",
+                h.score,
+                h.file,
+                h.start_line,
+                h.end_line,
+                h.blast_radius,
+                h.fn_name,
+                h.reason,
+                h.rdeps,
+                h.body_lines,
+                h.suggestion
+            );
+        }
+    }
+    if !report.sans_io_hotspots.is_empty() {
+        let _ = writeln!(out, "\nTop Correctness / Sans-IO Hotspots:");
+        for h in report.sans_io_hotspots.iter().take(15) {
+            let _ = writeln!(
+                out,
+                "  [{}x] {}:{}-{} `{}` -> {}",
+                h.count, h.file, h.start_line, h.end_line, h.pattern, h.suggestion
+            );
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format_check_output(report: &check::CheckReport, color: bool, verbose: bool) -> String {
+        format_check_output_with_driver(report, color, verbose, false)
+    }
+
+    #[test]
+    fn destructive_flags_are_opt_in() {
+        for (cmd, flag) in [("profile", "--prune"), ("ratchet", "--unlock")] {
+            for enabled in [false, true] {
+                let mut args = vec!["carnage".into(), cmd.into()];
+                if enabled {
+                    args.push(flag.into());
+                }
+                let ParsedCli::Command(opts) =
+                    parse_cli_args(&args, PathBuf::new(), false).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(opts.prune, enabled && cmd == "profile");
+                assert_eq!(opts.unlock, enabled && cmd == "ratchet");
+            }
+        }
+    }
+
+    fn sample_check_report(mode: &str) -> check::CheckReport {
+        check::CheckReport {
+            mode: mode.into(),
+            elapsed_ms: 42.0,
+            gate_ms: 1.5,
+            rustc_ms: 40.5,
+            edited_crates: Vec::new(),
+            skipped_rdeps: Vec::new(),
+            changed_fns: Vec::new(),
+            fallback_reason: None,
+            ok: true,
+            stderr: String::new(),
+        }
+    }
+
+    fn sample_test_report(mode: &str) -> daemon::TestReport {
+        daemon::TestReport {
+            mode: mode.into(),
+            elapsed_ms: 12.34,
+            gate_ms: 1.0,
+            rustc_ms: 5.0,
+            cranelift_ms: 0.5,
+            patch_ms: 0.01,
+            run_ms: 10.0,
+            cache_hits: 1,
+            cache_misses: 0,
+            edited_crates: vec!["demo".into()],
+            changed_fns: vec!["demo::f".into()],
+            tests_run: vec!["demo::tests::t1".into()],
+            tests_passed: vec!["demo::tests::t1".into()],
+            tests_failed: Vec::new(),
+            tests_skipped: vec!["demo::tests::t2".into()],
+            fallback_reason: None,
+            ok: true,
+            exit_code: 0,
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn format_check_output_no_change_plain_and_colored() {
+        let rep = sample_check_report("daemon-no-change");
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        let verbose_out = format_check_output(&rep, false, true);
+        assert!(verbose_out.contains("Finished `dev` profile"));
+        assert!(verbose_out.contains("carnage check [daemon-no-change] 42.00 ms"));
+    }
+
+    #[test]
+    fn format_check_output_body_only_with_warnings() {
+        let mut rep = sample_check_report("daemon-body-only");
+        rep.edited_crates = vec!["spacetime".into()];
+        rep.stderr = "warning: unused variable: `x`\n".into();
+
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             warning: unused variable: `x`\n\
+             \x20   Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Checking\x1b[0m spacetime\n\
+             warning: unused variable: `x`\n\
+             \x1b[1;32m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n"
+        );
+    }
+
+    #[test]
+    fn format_check_output_error_appends_summary_only_when_missing() {
+        let mut rep = sample_check_report("daemon-body-only-error");
+        rep.edited_crates = vec!["spacetime".into()];
+        rep.ok = false;
+        rep.stderr = "error[E0308]: mismatched types\n".into();
+
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             error[E0308]: mismatched types\n\
+             error: could not compile `spacetime`\n"
+        );
+        assert_eq!(
+            format_check_output(&rep, true, false),
+            "\x1b[1;32m    Checking\x1b[0m spacetime\n\
+             error[E0308]: mismatched types\n\
+             \x1b[1;31merror\x1b[0m: could not compile `spacetime`\n"
+        );
+
+        rep.stderr =
+            "error[E0308]: mismatched types\nerror: aborting due to 1 previous error\n".into();
+        assert_eq!(
+            format_check_output(&rep, false, false),
+            "    Checking spacetime\n\
+             error[E0308]: mismatched types\n\
+             error: aborting due to 1 previous error\n"
+        );
+    }
+
+    #[test]
+    fn format_check_output_fallback_full_passes_through_cargo_stderr() {
+        let mut rep = sample_check_report("fallback-full");
+        rep.stderr =
+            "    Checking demo v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s\n"
+                .into();
+
+        assert_eq!(format_check_output(&rep, false, false), rep.stderr);
+        let verbose_out = format_check_output(&rep, false, true);
+        assert!(verbose_out.starts_with(&rep.stderr));
+        assert!(verbose_out.contains("carnage check [fallback-full]"));
+    }
+
+    #[test]
+    fn format_fast_path_test_output_gates_footer_behind_verbose() {
+        let hot_patch = sample_test_report("daemon-hot-patch");
+        let default_out = format_fast_path_test_output(&hot_patch, false, false);
+        assert_eq!(
+            default_out,
+            "test demo::tests::t1 ... ok\n\
+             \n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s\n"
+        );
+        assert!(!default_out.contains("carnage test ["));
+
+        let verbose_out = format_fast_path_test_output(&hot_patch, false, true);
+        assert!(verbose_out.starts_with(&default_out));
+        assert!(verbose_out.contains("carnage test [daemon-hot-patch] 12.34 ms"));
+
+        let cargo_mode = sample_test_report("fallback-full-test");
+        assert_eq!(format_fast_path_test_output(&cargo_mode, false, false), "");
+        assert!(
+            format_fast_path_test_output(&cargo_mode, false, true)
+                .contains("carnage test [fallback-full-test]")
+        );
+    }
+
+    #[test]
+    fn driver_warning_needs_no_verbose_flag() {
+        assert!(should_warn_driver(false, "fallback-full"));
+        assert!(should_warn_driver(false, "fallback-driver-missing"));
+        assert!(should_warn_driver(false, "daemon-no-change"));
+        assert!(!should_warn_driver(true, "fallback-full"));
+        assert!(!should_warn_driver(false, "daemon-driver-targeted"));
+    }
+
+    #[test]
+    fn format_check_verbose_appends_missing_driver_hint_only_when_missing() {
+        let rep = sample_check_report("daemon-body-only");
+        // Default non-verbose output stays Cargo-parity even when driver is missing.
+        let quiet = format_check_output_with_driver(&rep, false, false, true);
+        assert!(!quiet.contains("driver=missing"));
+
+        // Verbose output appends missing-driver hint when driver was not used.
+        let verbose_missing = format_check_output_with_driver(&rep, false, true, true);
+        assert!(verbose_missing.contains("driver=missing (run 'carnage install-driver')"));
+
+        // Verbose output omits missing-driver hint when driver is installed.
+        let verbose_present = format_check_output_with_driver(&rep, false, true, false);
+        assert!(!verbose_present.contains("driver=missing"));
+
+        // Driver mode never prints driver=missing.
+        let drv_rep = sample_check_report("daemon-driver-targeted");
+        let verbose_drv = format_check_output_with_driver(&drv_rep, false, true, true);
+        assert!(!verbose_drv.contains("driver=missing"));
+    }
+
+    #[test]
+    fn parse_analyze_tcb_crates() {
+        let args = ["carnage", "analyze", "--tcb-crates", "--json"].map(String::from);
+        let Ok(ParsedCli::Command(opts)) = parse_cli_args(&args, PathBuf::new(), false) else {
+            panic!("expected analyze command");
+        };
+        assert_eq!(opts.cmd, "analyze");
+        assert!(opts.tcb_crates && opts.json_out);
+    }
+
+    #[test]
+    fn parse_cli_args_supports_install_driver() {
+        let default_ws = PathBuf::from("/tmp/ws");
+
+        let args = vec!["carnage".into(), "install-driver".into()];
+        match parse_cli_args(&args, default_ws.clone(), false).unwrap() {
+            ParsedCli::Command(opts) => {
+                assert_eq!(opts.cmd, "install-driver");
+                assert!(!opts.json_out);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        // Also supports `cargo carnage install-driver --json`.
+        let cargo_args = vec![
+            "cargo-carnage".into(),
+            "carnage".into(),
+            "install-driver".into(),
+            "--json".into(),
+        ];
+        match parse_cli_args(&cargo_args, default_ws, false).unwrap() {
+            ParsedCli::Command(opts) => {
+                assert_eq!(opts.cmd, "install-driver");
+                assert!(opts.json_out);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+    }
+}

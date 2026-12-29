@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod callgraph;
 pub mod check;
+pub mod cli;
 pub mod cranelift_cache;
 pub mod daemon;
 pub mod driver_client;
@@ -10,4 +11,11 @@ pub mod hot_runner;
 pub mod init;
 #[cfg(test)]
 mod nemesis_tests;
+pub mod profile;
+pub mod promises;
+pub mod ratchet;
+pub use ratchet::*;
+pub mod rules_tiered;
+pub mod tcb;
+mod toml_fields;
 pub mod workspace;
