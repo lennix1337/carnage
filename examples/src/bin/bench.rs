@@ -17,31 +17,65 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn run_status(cmd: &mut Command) -> Result<(bool, f64), String> {
+fn run_status(cmd: &mut Command) -> Result<(bool, f64, String), String> {
     let t0 = Instant::now();
-    let status = cmd
+    let out = cmd
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| format!("failed to spawn: {e}"))?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok((status.success(), ms))
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((out.status.success(), ms, stderr))
 }
 
 fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
-    let (ok, ms) = run_status(cmd)?;
+    let (ok, ms, stderr) = run_status(cmd)?;
     if !ok {
-        return Err("command exited non-zero".to_string());
+        let tail = stderr.trim();
+        if tail.is_empty() {
+            return Err("command exited non-zero".to_string());
+        }
+        return Err(format!("command exited non-zero:\n{tail}"));
     }
     Ok(ms)
 }
 
-fn find_carnage() -> PathBuf {
-    let local = PathBuf::from("target/release/carnage");
-    if local.exists() {
-        return local;
+fn ensure_carnage() -> Result<PathBuf, String> {
+    let build = Command::new("cargo")
+        .args(["build", "--release", "-p", "carnage", "--bin", "carnage"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to build carnage: {e}"))?;
+    if !build.status.success() {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        return Err(format!(
+            "cargo build --release -p carnage --bin carnage failed:\n{}",
+            stderr.trim()
+        ));
     }
-    PathBuf::from("carnage")
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(if cfg!(windows) {
+            "carnage.exe"
+        } else {
+            "carnage"
+        });
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    let local = PathBuf::from(if cfg!(windows) {
+        "target/release/carnage.exe"
+    } else {
+        "target/release/carnage"
+    });
+    if local.is_file() {
+        return Ok(local);
+    }
+    Err("built carnage binary not found next to bench executable or in target/release".to_string())
 }
 
 fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {
@@ -58,7 +92,7 @@ fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, S
 fn bench_incremental_check(n: usize) -> Result<(), String> {
     let target = Path::new("examples/src/incremental.rs");
     let orig = fs::read_to_string(target).map_err(|e| e.to_string())?;
-    let brs = find_carnage();
+    let brs = ensure_carnage()?;
     let needle = "if qty >= 10 { 20 }";
 
     // Warmup cargo check
@@ -89,7 +123,7 @@ fn bench_incremental_check(n: usize) -> Result<(), String> {
     // Anti-troll check: inject a real type error inside the function body and assert brs rejects it.
     let broken = must_replace(&orig, needle, r#"if qty >= 10 { "not_a_u64" }"#)?;
     fs::write(target, &broken).map_err(|e| e.to_string())?;
-    let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", "."]))?;
+    let (broken_ok, _, _) = run_status(Command::new(&brs).args(["check", "-w", "."]))?;
     fs::write(target, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
         return Err("SOUNDNESS FAILURE: brs check accepted a type error!".to_string());
@@ -111,7 +145,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     let ws = Path::new("fixtures/bench-ws");
     let target = ws.join("crates/bench-core/src/lib.rs");
     let orig = fs::read_to_string(&target).map_err(|e| e.to_string())?;
-    let brs = find_carnage();
+    let brs = ensure_carnage()?;
     let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test
@@ -152,7 +186,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     // Anti-troll check: inject a real logic bug inside compute_score_inner and assert brs test fails.
     let broken = must_replace(&orig, needle, "base.wrapping_add(999)")?;
     fs::write(&target, &broken).map_err(|e| e.to_string())?;
-    let (broken_ok, _) = run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
+    let (broken_ok, _, _) = run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
         return Err("SOUNDNESS FAILURE: brs test passed with a broken body (edit was lost)!".to_string());
