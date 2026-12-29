@@ -150,8 +150,9 @@ incremental = true
 [profile.dev.package.\"*\"]
 opt-level = 2
 
-# Optional dev-only dynamic linking (set via env, not global rustflags):
+# Optional dev-only dynamic linking or nightly rust-lld fast link (set via env, not global rustflags):
 # RUSTFLAGS=\"-C prefer-dynamic\" cargo test
+# RUSTFLAGS=\"-C linker=/usr/bin/clang -Z unstable-options -C linker-features=+lld -C link-self-contained=+linker -C link-arg=-Wl,--no-deduplicate-strings -C link-arg=-Wl,-no-deduplicate-symbol-strings -C link-arg=-Wl,-ignore_optimization_hints\" cargo +nightly test
 "
         .to_string();
     }
@@ -400,5 +401,9 @@ mod tests {
             .join("\n");
         assert!(!active.contains("prefer-dynamic"));
         assert!(active.contains("opt-level = 2"));
+        assert!(rendered.contains("-Wl,--no-deduplicate-strings"));
+        assert!(rendered.contains("-Wl,-no-deduplicate-symbol-strings"));
+        assert!(rendered.contains("-Wl,-ignore_optimization_hints"));
+        assert!(!rendered.contains("-no_uuid"));
     }
 }

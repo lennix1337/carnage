@@ -15,7 +15,11 @@ extern crate rustc_driver;
 extern crate rustc_hashes;
 extern crate rustc_hir;
 extern crate rustc_interface;
+#[cfg(carnage_rustc_1_103)]
+extern crate rustc_lint_defs;
 extern crate rustc_middle;
+#[cfg(carnage_rustc_1_103)]
+extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 
@@ -28,6 +32,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(carnage_rustc_1_103)]
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rustc_driver::{Callbacks, Compilation};
@@ -83,6 +89,7 @@ struct DriverResponse {
 struct StubbingFileLoader {
     cwd: PathBuf,
     edited_files: BTreeSet<PathBuf>,
+    strip_cfg_test: bool,
     cache: StubCache,
 }
 
@@ -99,7 +106,7 @@ impl FileLoader for StubbingFileLoader {
         if self.edited_files.contains(&canon) {
             return fs::read_to_string(&canon);
         }
-        self.cache.get_or_stub(&canon)
+        self.cache.get_or_stub(&canon, self.strip_cfg_test)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
@@ -133,7 +140,10 @@ fn def_in_edited_files<'tcx>(
     if edited_files.is_empty() {
         return true;
     }
-    let span = tcx.def_span(local_def_id).source_callsite();
+    let Some(span) = tcx.untracked().source_span.get(local_def_id) else {
+        return false;
+    };
+    let span = span.source_callsite();
     let sf = tcx.sess.source_map().lookup_source_file(span.lo());
     let rustc_span::FileName::Real(real_name) = &sf.name else {
         return false;
@@ -145,11 +155,16 @@ fn def_in_edited_files<'tcx>(
     edited_files.contains(&canon)
 }
 
+#[cfg(carnage_rustc_1_103)]
+type DriverGenericArgs<'tcx> = ty::GenericArgs<'tcx>;
+#[cfg(not(carnage_rustc_1_103))]
+type DriverGenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
+
 fn try_resolve_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: LocalDefId,
     callee_def_id: DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: DriverGenericArgs<'tcx>,
 ) -> DefId {
     if tcx.dcx().has_errors().is_some()
         || args.has_non_region_infer()
@@ -158,6 +173,9 @@ fn try_resolve_callee<'tcx>(
     {
         return callee_def_id;
     }
+    #[cfg(carnage_rustc_1_103)]
+    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, caller);
+    #[cfg(not(carnage_rustc_1_103))]
     let typing_env = ty::TypingEnv::post_analysis(tcx, caller);
     match ty::Instance::try_resolve(tcx, typing_env, callee_def_id, args) {
         Ok(Some(inst)) => inst.def_id(),
@@ -196,7 +214,19 @@ fn extract_call_graph_and_sigs<'tcx>(
             .items()
             .into_sorted_stable_ord_by_key(|(id, _)| id)
         {
-            if let &ty::FnDef(callee_def_id, args) = ty.kind() {
+            #[cfg(carnage_rustc_1_103)]
+            let fn_def = match ty.kind() {
+                ty::FnDef(callee_def_id, args) => args
+                    .no_bound_vars()
+                    .map(|args| (callee_def_id, args)),
+                _ => None,
+            };
+            #[cfg(not(carnage_rustc_1_103))]
+            let fn_def = match ty.kind() {
+                &ty::FnDef(callee_def_id, args) => Some((callee_def_id, args)),
+                _ => None,
+            };
+            if let Some((callee_def_id, args)) = fn_def {
                 let resolved = try_resolve_callee(tcx, local_def_id, callee_def_id, args);
                 edges.insert((caller_path.clone(), tcx.def_path_str(resolved)));
             }
@@ -232,10 +262,32 @@ struct GraphOutput {
     sig_hashes: BTreeMap<String, String>,
 }
 
+fn args_enable_cfg_test(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--test" {
+            return true;
+        }
+        if arg == "--cfg" {
+            if let Some(val) = iter.next()
+                && val == "test"
+            {
+                return true;
+            }
+        } else if let Some(val) = arg.strip_prefix("--cfg=")
+            && val == "test"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct BodyOnlyCallbacks {
     cwd: PathBuf,
     target_fns: Vec<String>,
     edited_files: BTreeSet<PathBuf>,
+    strip_cfg_test: bool,
     path_cache: StubCache,
     stub_cache: Option<StubCache>,
     query_graph: bool,
@@ -267,11 +319,301 @@ impl BodyOnlyCallbacks {
 /// Upstream `rustc` proposal: `-Z svh-interface-only`.
 static OVERRIDE_SVH: AtomicU64 = AtomicU64::new(0);
 
+/// Process-global toggle for shallow `hir_crate_items(())` in targeted body-only mode.
+/// Only enabled AFTER all requested targets are matched and committed to `Compilation::Stop`,
+/// so fail-closed fallbacks (`Compilation::Continue`) and `query_graph` always run the full
+/// default `rustc` `hir_crate_items` provider.
+#[cfg(carnage_rustc_1_103)]
+type HirCrateItemsProvider = fn(TyCtxt<'_>, ()) -> rustc_middle::hir::ModuleItems;
+#[cfg(carnage_rustc_1_103)]
+static ORIG_HIR_CRATE_ITEMS: OnceLock<HirCrateItemsProvider> = OnceLock::new();
+#[cfg(carnage_rustc_1_103)]
+type SkippableLintsProvider =
+    fn(TyCtxt<'_>, ()) -> rustc_data_structures::unord::UnordSet<rustc_lint_defs::LintId>;
+#[cfg(carnage_rustc_1_103)]
+static ORIG_SKIPPABLE_LINTS: OnceLock<SkippableLintsProvider> = OnceLock::new();
+#[cfg(carnage_rustc_1_103)]
+static USE_SHALLOW_HIR_CRATE_ITEMS: AtomicBool = AtomicBool::new(false);
+
 struct SvhRestore;
 
 impl Drop for SvhRestore {
     fn drop(&mut self) {
         OVERRIDE_SVH.store(0, Ordering::SeqCst);
+        #[cfg(carnage_rustc_1_103)]
+        USE_SHALLOW_HIR_CRATE_ITEMS.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(carnage_rustc_1_103)]
+struct ShallowModuleItemsDecoder<'a> {
+    inner: rustc_serialize::opaque::MemDecoder<'a>,
+}
+
+#[cfg(carnage_rustc_1_103)]
+impl rustc_serialize::Decoder for ShallowModuleItemsDecoder<'_> {
+    #[inline]
+    fn read_usize(&mut self) -> usize {
+        self.inner.read_usize()
+    }
+    #[inline]
+    fn read_u128(&mut self) -> u128 {
+        self.inner.read_u128()
+    }
+    #[inline]
+    fn read_u64(&mut self) -> u64 {
+        self.inner.read_u64()
+    }
+    #[inline]
+    fn read_u32(&mut self) -> u32 {
+        self.inner.read_u32()
+    }
+    #[inline]
+    fn read_u16(&mut self) -> u16 {
+        self.inner.read_u16()
+    }
+    #[inline]
+    fn read_u8(&mut self) -> u8 {
+        self.inner.read_u8()
+    }
+    #[inline]
+    fn read_isize(&mut self) -> isize {
+        self.inner.read_isize()
+    }
+    #[inline]
+    fn read_i128(&mut self) -> i128 {
+        self.inner.read_i128()
+    }
+    #[inline]
+    fn read_i64(&mut self) -> i64 {
+        self.inner.read_i64()
+    }
+    #[inline]
+    fn read_i32(&mut self) -> i32 {
+        self.inner.read_i32()
+    }
+    #[inline]
+    fn read_i16(&mut self) -> i16 {
+        self.inner.read_i16()
+    }
+    #[inline]
+    fn read_i8(&mut self) -> i8 {
+        self.inner.read_i8()
+    }
+    #[inline]
+    fn read_raw_bytes(&mut self, len: usize) -> &[u8] {
+        self.inner.read_raw_bytes(len)
+    }
+    #[inline]
+    fn peek_byte(&self) -> u8 {
+        self.inner.peek_byte()
+    }
+    #[inline]
+    fn position(&self) -> usize {
+        self.inner.position()
+    }
+}
+
+#[cfg(carnage_rustc_1_103)]
+impl rustc_span::BlobDecoder for ShallowModuleItemsDecoder<'_> {
+    fn decode_symbol(&mut self) -> rustc_span::Symbol {
+        unreachable!("ModuleItems does not contain Symbol")
+    }
+    fn decode_byte_symbol(&mut self) -> rustc_span::ByteSymbol {
+        unreachable!("ModuleItems does not contain ByteSymbol")
+    }
+    #[inline]
+    fn decode_def_index(&mut self) -> rustc_hir::def_id::DefIndex {
+        use rustc_serialize::Decoder;
+        rustc_hir::def_id::DefIndex::from_u32(self.inner.read_u32())
+    }
+    #[inline]
+    fn decode_local_def_id(&mut self) -> LocalDefId {
+        LocalDefId {
+            local_def_index: self.decode_def_index(),
+        }
+    }
+}
+
+#[cfg(carnage_rustc_1_103)]
+impl rustc_span::SpanDecoder for ShallowModuleItemsDecoder<'_> {
+    fn decode_span(&mut self) -> rustc_span::Span {
+        unreachable!("ModuleItems does not contain Span")
+    }
+    fn decode_expn_id(&mut self) -> rustc_span::ExpnId {
+        unreachable!("ModuleItems does not contain ExpnId")
+    }
+    fn decode_syntax_context(&mut self) -> rustc_span::SyntaxContext {
+        unreachable!("ModuleItems does not contain SyntaxContext")
+    }
+    fn decode_crate_num(&mut self) -> rustc_hir::def_id::CrateNum {
+        unreachable!("ModuleItems does not contain CrateNum")
+    }
+    fn decode_def_id(&mut self) -> DefId {
+        unreachable!("ModuleItems does not contain DefId")
+    }
+    fn decode_attr_id(&mut self) -> rustc_span::AttrId {
+        unreachable!("ModuleItems does not contain AttrId")
+    }
+}
+
+#[cfg(carnage_rustc_1_103)]
+fn emit_local_def_slice(
+    e: &mut rustc_serialize::opaque::mem_encoder::MemEncoder,
+    ids: &[LocalDefId],
+) {
+    use rustc_serialize::Encoder;
+    e.emit_usize(ids.len());
+    for id in ids {
+        e.emit_u32(id.local_def_index.as_u32());
+    }
+}
+
+/// Build `ModuleItems` from `definitions_untracked()` + `def_kind()` without triggering
+/// `ItemCollector` (`NestedFilter::All`), which would otherwise lower every sibling function
+/// body in the crate to HIR.
+#[cfg(carnage_rustc_1_103)]
+fn build_shallow_module_items(tcx: TyCtxt<'_>) -> rustc_middle::hir::ModuleItems {
+    use rustc_hir::def_id::{CRATE_DEF_ID, DefIndex};
+    use rustc_serialize::{Decodable, Encoder};
+
+    let num_defs = tcx.definitions_untracked().num_definitions();
+    let mut submodules = Vec::with_capacity(64);
+    let mut free_items = Vec::with_capacity(num_defs / 4);
+    let mut trait_items = Vec::with_capacity(64);
+    let mut impl_items = Vec::with_capacity(num_defs / 4);
+    let mut foreign_items = Vec::new();
+    let mut opaques = Vec::new();
+    let mut nested_bodies = Vec::new();
+
+    submodules.push(CRATE_DEF_ID);
+
+    for raw in 1..num_defs {
+        let def_id = LocalDefId {
+            local_def_index: DefIndex::from_usize(raw),
+        };
+        let kind = tcx.def_kind(def_id);
+        match kind {
+            DefKind::Mod => {
+                submodules.push(def_id);
+                free_items.push(def_id);
+            }
+            DefKind::Struct
+            | DefKind::Union
+            | DefKind::Enum
+            | DefKind::Trait
+            | DefKind::TraitAlias
+            | DefKind::Impl { .. }
+            | DefKind::GlobalAsm
+            | DefKind::Use
+            | DefKind::ForeignMod
+            | DefKind::ExternCrate
+            | DefKind::Const { .. }
+            | DefKind::Macro(_) => {
+                free_items.push(def_id);
+            }
+            DefKind::Fn | DefKind::Static { .. } | DefKind::TyAlias => {
+                let in_foreign = tcx
+                    .opt_local_parent(def_id)
+                    .is_some_and(|p| matches!(tcx.def_kind(p), DefKind::ForeignMod));
+                if in_foreign {
+                    foreign_items.push(def_id);
+                } else {
+                    free_items.push(def_id);
+                }
+            }
+            DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy => {
+                match tcx.opt_local_parent(def_id).map(|p| tcx.def_kind(p)) {
+                    Some(DefKind::Trait) => trait_items.push(def_id),
+                    Some(DefKind::Impl { .. }) => impl_items.push(def_id),
+                    _ => {}
+                }
+            }
+            DefKind::OpaqueTy => {
+                opaques.push(def_id);
+            }
+            DefKind::Closure => {
+                nested_bodies.push(def_id);
+            }
+            _ => {}
+        }
+    }
+
+    // Encode in exact `ModuleItems` field declaration order (rustc_middle/src/hir/mod.rs):
+    // add_root, submodules, free_items, trait_items, impl_items, foreign_items,
+    // opaques, body_owners, nested_bodies, eiis, proc_macro_decls.
+    let mut enc = rustc_serialize::opaque::mem_encoder::MemEncoder::new();
+    enc.emit_bool(true);
+    emit_local_def_slice(&mut enc, &submodules);
+    emit_local_def_slice(&mut enc, &free_items);
+    emit_local_def_slice(&mut enc, &trait_items);
+    emit_local_def_slice(&mut enc, &impl_items);
+    emit_local_def_slice(&mut enc, &foreign_items);
+    emit_local_def_slice(&mut enc, &opaques);
+    emit_local_def_slice(&mut enc, &[]); // body_owners (unused in targeted body-only mode)
+    emit_local_def_slice(&mut enc, &nested_bodies);
+    emit_local_def_slice(&mut enc, &[]); // eiis
+    enc.emit_u8(0); // proc_macro_decls = None
+    enc.emit_raw_bytes(rustc_serialize::opaque::MAGIC_END_BYTES);
+    let bytes = enc.finish();
+
+    let mut dec = ShallowModuleItemsDecoder {
+        inner: rustc_serialize::opaque::MemDecoder::new(&bytes, 0)
+            .expect("valid MemDecoder buffer"),
+    };
+    let items = rustc_middle::hir::ModuleItems::decode(&mut dec);
+    assert_eq!(
+        dec.inner.remaining(),
+        0,
+        "ModuleItems decode did not consume all encoded bytes"
+    );
+    items
+}
+
+#[cfg(carnage_rustc_1_103)]
+fn custom_hir_crate_items(tcx: TyCtxt<'_>, key: ()) -> rustc_middle::hir::ModuleItems {
+    if USE_SHALLOW_HIR_CRATE_ITEMS.load(Ordering::SeqCst) {
+        build_shallow_module_items(tcx)
+    } else {
+        let orig = ORIG_HIR_CRATE_ITEMS
+            .get()
+            .expect("ORIG_HIR_CRATE_ITEMS initialized in override_queries");
+        orig(tcx, key)
+    }
+}
+
+#[cfg(carnage_rustc_1_103)]
+fn custom_skippable_lints(
+    tcx: TyCtxt<'_>,
+    key: (),
+) -> rustc_data_structures::unord::UnordSet<rustc_lint_defs::LintId> {
+    if USE_SHALLOW_HIR_CRATE_ITEMS.load(Ordering::SeqCst) {
+        // Soundness: `skippable_lints` is purely an optimization hint of lints that are
+        // `Allow` everywhere in the crate. Returning an empty set is conservatively 100% sound
+        // (no lint is skipped on the targeted fn) and avoids lowering all ~13k crate owners
+        // just to inspect their lint attributes during `mir_borrowck` -> `region_scope_tree`.
+        rustc_data_structures::unord::UnordSet::default()
+    } else {
+        let orig = ORIG_SKIPPABLE_LINTS
+            .get()
+            .expect("ORIG_SKIPPABLE_LINTS initialized in override_queries");
+        orig(tcx, key)
+    }
+}
+
+fn override_driver_queries(
+    _sess: &rustc_session::Session,
+    providers: &mut rustc_middle::util::Providers,
+) {
+    if OVERRIDE_SVH.load(Ordering::SeqCst) != 0 {
+        providers.queries.crate_hash = custom_crate_hash;
+    }
+    #[cfg(carnage_rustc_1_103)]
+    {
+        let _ = ORIG_HIR_CRATE_ITEMS.set(providers.queries.hir_crate_items);
+        providers.queries.hir_crate_items = custom_hir_crate_items;
+        let _ = ORIG_SKIPPABLE_LINTS.set(providers.queries.skippable_lints);
+        providers.queries.skippable_lints = custom_skippable_lints;
     }
 }
 
@@ -302,18 +644,24 @@ fn custom_crate_hash(
 
 impl Callbacks for BodyOnlyCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
+        let need_shallow_hir = !self.target_fns.is_empty() && !self.query_graph;
         if let Some(v) = self.svh_override {
             OVERRIDE_SVH.store(v, Ordering::SeqCst);
+            #[cfg(carnage_rustc_1_103)]
+            {
+                config.opts.unstable_opts.metadata_crate_hash = false;
+            }
             config.opts.unstable_opts.cross_crate_inline_threshold =
                 rustc_session::config::InliningThreshold::Never;
-            config.override_queries = Some(|_sess, providers| {
-                providers.queries.crate_hash = custom_crate_hash;
-            });
+        }
+        if self.svh_override.is_some() || need_shallow_hir {
+            config.override_queries = Some(override_driver_queries);
         }
         if let Some(cache) = self.stub_cache.take() {
             config.file_loader = Some(Box::new(StubbingFileLoader {
                 cwd: self.cwd.clone(),
                 edited_files: self.edited_files.clone(),
+                strip_cfg_test: self.strip_cfg_test,
                 cache,
             }));
         }
@@ -330,19 +678,44 @@ impl Callbacks for BodyOnlyCallbacks {
 
         let mut matched = Vec::new();
         let mut matched_targets = vec![false; self.target_fns.len()];
-        for def_id in tcx.hir_body_owners() {
+        let num_defs = tcx.definitions_untracked().num_definitions();
+        for raw in 0..num_defs {
+            let def_id = LocalDefId {
+                local_def_index: rustc_hir::def_id::DefIndex::from_usize(raw),
+            };
+            let def_kind = tcx.def_kind(def_id);
+            let is_body_candidate = matches!(
+                def_kind,
+                DefKind::Fn
+                    | DefKind::AssocFn
+                    | DefKind::Const { .. }
+                    | DefKind::AssocConst { .. }
+                    | DefKind::Static { .. }
+                    | DefKind::AnonConst
+            );
+            #[cfg(not(carnage_rustc_1_103))]
+            let is_body_candidate =
+                is_body_candidate || matches!(def_kind, DefKind::InlineConst);
+            if !is_body_candidate {
+                continue;
+            }
             if !def_in_edited_files(tcx, def_id, &self.edited_files, &self.cwd, &self.path_cache) {
                 continue;
             }
             let def_path = tcx.def_path_str(def_id.to_def_id());
-            let mut hit_any = false;
+            let mut hit_indices = Vec::new();
             for (idx, target) in self.target_fns.iter().enumerate() {
                 if def_path_matches_target(&def_path, target) {
-                    matched_targets[idx] = true;
-                    hit_any = true;
+                    hit_indices.push(idx);
                 }
             }
-            if hit_any {
+            if !hit_indices.is_empty()
+                && !tcx.is_typeck_child(def_id.to_def_id())
+                && tcx.hir_maybe_body_owned_by(def_id).is_some()
+            {
+                for idx in hit_indices {
+                    matched_targets[idx] = true;
+                }
                 matched.push(def_id);
             }
         }
@@ -351,6 +724,11 @@ impl Callbacks for BodyOnlyCallbacks {
         // (within edited_files when specified), fall back to full compilation.
         if matched.is_empty() || !matched_targets.iter().all(|&hit| hit) {
             return Compilation::Continue;
+        }
+
+        #[cfg(carnage_rustc_1_103)]
+        if !self.query_graph {
+            USE_SHALLOW_HIR_CRATE_ITEMS.store(true, Ordering::SeqCst);
         }
 
         let t0 = Instant::now();
@@ -473,6 +851,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let typeck_us_c = Arc::clone(&typeck_us);
     let graph_out_c = Arc::clone(&graph_out);
     let args = req.args;
+    let strip_cfg_test = !args_enable_cfg_test(&args);
     let target_fns = req.target_fns;
     let query_graph = req.query_graph;
     let path_cache = cache.clone();
@@ -490,6 +869,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 cwd,
                 target_fns,
                 edited_files,
+                strip_cfg_test,
                 path_cache,
                 stub_cache,
                 query_graph,
@@ -501,6 +881,9 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 graph_out: graph_out_c,
             };
             rustc_driver::catch_fatal_errors(|| {
+                #[cfg(carnage_rustc_1_103)]
+                rustc_driver::compiler_entrypoint(&args, &mut callbacks);
+                #[cfg(not(carnage_rustc_1_103))]
                 rustc_driver::run_compiler(&args, &mut callbacks);
             })
             .is_ok()
@@ -1180,6 +1563,535 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             OVERRIDE_SVH.load(Ordering::SeqCst),
             0,
             "SvhRestore drop guard must reset OVERRIDE_SVH to 0 after run_one"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_sibling_async_rc_across_await_fails_e0277() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_async_send_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(&lib_rs, "pub mod sibling;\npub mod edited;\n").unwrap();
+        fs::write(
+            &sibling_rs,
+            r#"
+pub async fn not_send_fut() {
+    let rc = std::rc::Rc::new(());
+    std::future::ready(()).await;
+    drop(rc);
+}
+
+pub async fn send_fut() {
+    let x = 42u64;
+    std::future::ready(()).await;
+    let _ = x;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &edited_rs,
+            r#"
+fn assert_send<T: Send>(_: T) {}
+
+pub fn check_me() {
+    assert_send(crate::sibling::not_send_fut());
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let req_fail = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_me".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_fail = run_one(req_fail, &cache);
+        assert!(
+            !resp_fail.ok && resp_fail.targeted && resp_fail.stubbed,
+            "sibling async fn holding Rc<()> across .await MUST fail E0277: {resp_fail:?}"
+        );
+
+        // Control: calling the Send future succeeds cleanly.
+        fs::write(
+            &edited_rs,
+            r#"
+fn assert_send<T: Send>(_: T) {}
+
+pub fn check_me() {
+    assert_send(crate::sibling::send_fut());
+}
+"#,
+        )
+        .unwrap();
+        let req_ok = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_me".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_ok = run_one(req_ok, &cache);
+        assert!(
+            resp_ok.ok && resp_ok.targeted && resp_ok.stubbed,
+            "control Send future should pass: {resp_ok:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_cfg_macro_stubs_concrete_but_preserves_async_e0277() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_cfg_macro_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(
+            &lib_rs,
+            r#"
+#[macro_export]
+macro_rules! cfg_foo {
+    ($($item:item)*) => { $($item)* };
+}
+pub mod sibling;
+pub mod edited;
+"#,
+        )
+        .unwrap();
+        let sibling_src = r#"
+crate::cfg_foo! {
+    pub fn heavy(x: i64) -> i64 {
+        let a = x + 1;
+        let b = a * 2;
+        b + 3
+    }
+
+    pub async fn not_send() {
+        let rc = std::rc::Rc::new(());
+        std::future::ready(()).await;
+        drop(rc);
+    }
+}
+"#;
+        fs::write(&sibling_rs, sibling_src).unwrap();
+
+        // Verify stubber stubs `heavy` while preserving `not_send`.
+        let stubbed = stub::stub_sibling_source_opts(sibling_src, true);
+        assert!(
+            stubbed.contains("pub fn heavy(x: i64) -> i64 { loop {} }"),
+            "heavy should be stubbed inside cfg_foo!:\n{stubbed}"
+        );
+        assert!(
+            stubbed.contains("std::rc::Rc::new(())"),
+            "not_send must NOT be stubbed inside cfg_foo!:\n{stubbed}"
+        );
+
+        // Edited file calling `assert_send(sibling::not_send())` MUST fail E0277.
+        fs::write(
+            &edited_rs,
+            r#"
+fn assert_send<T: Send>(_: T) {}
+
+pub fn check_me() {
+    let _ = crate::sibling::heavy(10);
+    assert_send(crate::sibling::not_send());
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let req_fail = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_me".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_fail = run_one(req_fail, &cache);
+        assert!(
+            !resp_fail.ok && resp_fail.targeted && resp_fail.stubbed,
+            "async fn inside cfg_foo! holding Rc<()> across .await MUST fail E0277: {resp_fail:?}"
+        );
+
+        // Control: calling only `heavy(10)` passes cleanly.
+        fs::write(
+            &edited_rs,
+            r#"
+pub fn check_me() -> i64 {
+    crate::sibling::heavy(10)
+}
+"#,
+        )
+        .unwrap();
+        let req_ok = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_me".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_ok = run_one(req_ok, &cache);
+        assert!(
+            resp_ok.ok && resp_ok.targeted && resp_ok.stubbed,
+            "calling stubbed concrete fn inside cfg_foo! should pass: {resp_ok:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_deny_missing_docs_passes_with_stubbing_and_comment_stripping() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_missing_docs_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(
+            &lib_rs,
+            "//! Crate docs.\n#![deny(missing_docs)]\n/// Sibling mod.\npub mod sibling;\n/// Edited mod.\npub mod edited;\n",
+        )
+        .unwrap();
+        fs::write(
+            &sibling_rs,
+            r#"//! Sibling inner docs.
+// Non-doc comment that should be stripped.
+/* Block non-doc comment that should be stripped. */
+
+/// Public documented struct.
+pub struct Item {
+    /// Public documented field.
+    pub val: i64,
+}
+
+/// Public documented function.
+pub fn compute(x: i64) -> i64 {
+    // internal comment
+    let a = x + 1;
+    let b = a * 2;
+    b + 3
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &edited_rs,
+            "/// Checked function.\npub fn check_me(x: i64) -> i64 {\n    crate::sibling::compute(x)\n}\n",
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let req = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_me".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp = run_one(req, &cache);
+        assert!(
+            resp.ok && resp.targeted && resp.stubbed,
+            "#![deny(missing_docs)] crate must pass when sibling is stubbed and non-doc comments stripped: {resp:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_cfg_test_preserved_when_test_or_cfg_test_in_args() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(&lib_rs, "pub mod sibling;\npub mod edited;\n").unwrap();
+        fs::write(
+            &sibling_rs,
+            r#"
+#[cfg(test)]
+pub fn test_only_helper() -> i64 {
+    let a = 20;
+    let b = a + 22;
+    b
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &edited_rs,
+            r#"
+#[cfg(test)]
+pub fn check_test_caller() -> i64 {
+    crate::sibling::test_only_helper()
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+
+        // 1. With `--cfg test` in args, sibling's `#[cfg(test)]` fn MUST NOT be stripped.
+        let mut args_cfg_test = base_args(&dir, &lib_rs);
+        args_cfg_test.push("--cfg".to_string());
+        args_cfg_test.push("test".to_string());
+        let req_cfg = DriverRequest {
+            args: args_cfg_test,
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_test_caller".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_cfg = run_one(req_cfg, &cache);
+        assert!(
+            resp_cfg.ok && resp_cfg.targeted && resp_cfg.stubbed,
+            "--cfg test must preserve sibling #[cfg(test)] items: {resp_cfg:?}"
+        );
+
+        // 2. With `--test` in args, sibling's `#[cfg(test)]` fn MUST NOT be stripped.
+        let mut args_test = base_args(&dir, &lib_rs);
+        args_test.push("--test".to_string());
+        let req_test = DriverRequest {
+            args: args_test,
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_test_caller".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_test = run_one(req_test, &cache);
+        assert!(
+            resp_test.ok && resp_test.targeted && resp_test.stubbed,
+            "--test must preserve sibling #[cfg(test)] items: {resp_test:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_shallow_hir_preserves_inherent_trait_variance_closure_and_opaque() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_shallow_hir_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(&lib_rs, "pub mod sibling;\npub mod edited;\n").unwrap();
+        fs::write(
+            &sibling_rs,
+            r#"
+use std::cell::Cell;
+
+pub struct Counter {
+    pub val: i64,
+}
+
+impl Counter {
+    pub fn new(val: i64) -> Self {
+        Self { val }
+    }
+
+    pub fn inc(&mut self, delta: i64) -> i64 {
+        self.val += delta;
+        self.val
+    }
+}
+
+pub trait Transform {
+    fn apply(&self, x: i64) -> i64;
+}
+
+impl Transform for Counter {
+    fn apply(&self, x: i64) -> i64 {
+        self.val + x
+    }
+}
+
+pub struct CovRef<'a, T: 'a>(pub &'a T);
+
+pub struct InvCell<'a, T: 'a>(pub Cell<&'a T>);
+"#,
+        )
+        .unwrap();
+
+        // 1. Positive case: inherent method + sibling trait impl + covariant lifetime coercion
+        //    + closure + opaque `impl Iterator` return type all succeed.
+        fs::write(
+            &edited_rs,
+            r#"
+use crate::sibling::{Counter, CovRef, Transform};
+
+fn shorten<'a>(c: CovRef<'static, i64>) -> CovRef<'a, i64> {
+    c
+}
+
+pub fn check_all(base: i64) -> impl Iterator<Item = i64> {
+    let mut c = Counter::new(base);
+    let step = c.inc(2);
+    let mapped = c.apply(step);
+    let _cov = shorten(CovRef(&1));
+    let closure = move |x: i64| x + mapped;
+    [1, 2, 3].into_iter().map(closure)
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let req_ok = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_all".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_ok = run_one(req_ok, &cache);
+        assert!(
+            resp_ok.ok && resp_ok.targeted && resp_ok.stubbed && resp_ok.checked_defs == 1,
+            "shallow HIR must preserve inherent impls, trait impls, variance, closures, and opaques: {resp_ok:?}"
+        );
+
+        // 2. Negative variance case: trying to shorten an invariant `InvCell<'static, i64>`
+        //    to `InvCell<'a, i64>` MUST fail borrow/variance checking!
+        fs::write(
+            &edited_rs,
+            r#"
+use crate::sibling::InvCell;
+
+pub fn check_all<'a>(c: InvCell<'static, i64>) -> InvCell<'a, i64> {
+    c
+}
+"#,
+        )
+        .unwrap();
+        let req_inv_fail = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_all".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp_inv_fail = run_one(req_inv_fail, &cache);
+        assert!(
+            !resp_inv_fail.ok && resp_inv_fail.targeted && resp_inv_fail.stubbed,
+            "shallow HIR must reject illegal variance coercion on sibling InvCell: {resp_inv_fail:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soundness_nested_const_inside_edited_fn_fails_e0499() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_sound_nested_const_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(&lib_rs, "pub mod edited;\n").unwrap();
+        fs::write(
+            &edited_rs,
+            r#"
+pub fn compute() -> usize {
+    const BAD: usize = {
+        let mut x = 1usize;
+        let a = &mut x;
+        let b = &mut x;
+        *a + *b
+    };
+    BAD
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let req = DriverRequest {
+            args: base_args(&dir, &lib_rs),
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::compute".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp = run_one(req, &cache);
+        assert!(
+            !resp.ok && resp.targeted && resp.checked_defs >= 2,
+            "nested const with E0499 inside edited fn MUST fail loudly: {resp:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

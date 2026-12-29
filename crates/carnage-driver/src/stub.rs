@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Block, Item, ItemFn, ReturnType, Signature, Type, Visibility};
 
@@ -259,22 +260,297 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn is_cfg_macro(mac: &syn::Macro) -> bool {
+    if !matches!(mac.delimiter, syn::MacroDelimiter::Brace(_)) {
+        return false;
+    }
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident.to_string().starts_with("cfg_"))
+}
+
+fn is_cfg_test_attr(attr: &syn::Attribute) -> bool {
+    if !attr.path().is_ident("cfg") {
+        return false;
+    }
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    let Ok(inner) = syn::parse2::<syn::Meta>(list.tokens.clone()) else {
+        return false;
+    };
+    match inner {
+        syn::Meta::Path(p) => p.is_ident("test"),
+        syn::Meta::List(all_list) if all_list.path.is_ident("all") => {
+            use syn::punctuated::Punctuated;
+            let parser = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+            let Ok(preds) = syn::parse::Parser::parse2(parser, all_list.tokens) else {
+                return false;
+            };
+            preds
+                .iter()
+                .any(|m| matches!(m, syn::Meta::Path(p) if p.is_ident("test")))
+        }
+        _ => false,
+    }
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(is_cfg_test_attr)
+}
+
+fn item_attrs(item: &Item) -> &[syn::Attribute] {
+    match item {
+        Item::Const(x) => &x.attrs,
+        Item::Enum(x) => &x.attrs,
+        Item::ExternCrate(x) => &x.attrs,
+        Item::Fn(x) => &x.attrs,
+        Item::ForeignMod(x) => &x.attrs,
+        Item::Impl(x) => &x.attrs,
+        Item::Macro(x) => &x.attrs,
+        Item::Mod(x) => &x.attrs,
+        Item::Static(x) => &x.attrs,
+        Item::Struct(x) => &x.attrs,
+        Item::Trait(x) => &x.attrs,
+        Item::TraitAlias(x) => &x.attrs,
+        Item::Type(x) => &x.attrs,
+        Item::Union(x) => &x.attrs,
+        Item::Use(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+    match item {
+        syn::ImplItem::Const(x) => &x.attrs,
+        syn::ImplItem::Fn(x) => &x.attrs,
+        syn::ImplItem::Type(x) => &x.attrs,
+        syn::ImplItem::Macro(x) => &x.attrs,
+        _ => &[],
+    }
+}
+
+struct ImplItemList(Vec<syn::ImplItem>);
+
+impl syn::parse::Parse for ImplItemList {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            items.push(input.parse()?);
+        }
+        Ok(Self(items))
+    }
+}
+
 fn has_tait(items: &[Item]) -> bool {
     for item in items {
-        if let Item::Type(ty) = item {
-            let mut rpit = ImplTraitFinder { found: false };
-            rpit.visit_type(&ty.ty);
-            if rpit.found {
-                return true;
+        match item {
+            Item::Type(ty) => {
+                let mut rpit = ImplTraitFinder { found: false };
+                rpit.visit_type(&ty.ty);
+                if rpit.found {
+                    return true;
+                }
             }
+            Item::Mod(im) => {
+                if let Some((_, sub)) = &im.content
+                    && has_tait(sub)
+                {
+                    return true;
+                }
+            }
+            Item::Macro(im) if im.ident.is_none() && is_cfg_macro(&im.mac) => {
+                if let Ok(inner) = syn::parse2::<syn::File>(im.mac.tokens.clone())
+                    && has_tait(&inner.items)
+                {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     false
 }
 
+/// Strip non-doc comments (`// ...` and nested `/* ... */`) while strictly preserving
+/// doc comments (`///`, `//!`, `/**`, `/*!`) and all string, raw-string, byte-string,
+/// C-string, char, and byte literals.
+fn strip_non_doc_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+
+        // 1. Raw string literals: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        let prev_is_ident = i > 0 && (is_ident_byte(bytes[i - 1]) || bytes[i - 1] >= 0x80);
+        if matches!(b, b'r' | b'b' | b'c') && !prev_is_ident {
+            let mut j = i;
+            if b == b'b' || b == b'c' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'r' {
+                let mut k = j + 1;
+                let mut hashes = 0usize;
+                while k < len && bytes[k] == b'#' {
+                    hashes += 1;
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'"' {
+                    k += 1;
+                    while k < len {
+                        if bytes[k] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && k + 1 + h < len && bytes[k + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                k += 1 + hashes;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    out.extend_from_slice(&bytes[i..k]);
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Normal / byte / C string literals: "...", b"...", c"..."
+        if b == b'"' || (matches!(b, b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'"' && !prev_is_ident)
+        {
+            let start = i;
+            if b != b'"' {
+                i += 1;
+            }
+            i += 1; // opening '"'
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&bytes[start..i]);
+            continue;
+        }
+
+        // 3. Char / byte literals ('a', '\'', '\\', '\x7f', '\u{1F600}', '"', b'x') vs lifetimes ('a, 'static)
+        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' && !prev_is_ident) {
+            let start = i;
+            let quote_pos = if b == b'b' { i + 1 } else { i };
+            if quote_pos + 1 < len && bytes[quote_pos + 1] == b'\\' {
+                // Skip opening `'`, `\`, and the escaped byte (`'`, `\`, `n`, `x`, `u`, etc.),
+                // then scan to the closing `'`.
+                let mut k = (quote_pos + 3).min(len);
+                while k < len {
+                    if bytes[k] == b'\'' {
+                        k += 1;
+                        break;
+                    }
+                    k += 1;
+                }
+                out.extend_from_slice(&bytes[start..k]);
+                i = k;
+                continue;
+            } else if quote_pos + 1 < len {
+                if let Some(ch) = src[quote_pos + 1..].chars().next() {
+                    let after_ch = quote_pos + 1 + ch.len_utf8();
+                    if after_ch < len && bytes[after_ch] == b'\'' && ch != '\'' && ch != '\n' {
+                        let end = after_ch + 1;
+                        out.extend_from_slice(&bytes[start..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+
+        // 4. Line comments: `// ...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let is_doc = i + 2 < len
+                && (bytes[i + 2] == b'!'
+                    || (bytes[i + 2] == b'/' && bytes.get(i + 3) != Some(&b'/')));
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if is_doc {
+                out.extend_from_slice(&bytes[start..i]);
+            } else {
+                let mut ws_trim = out.len();
+                while ws_trim > 0 && matches!(out[ws_trim - 1], b' ' | b'\t') {
+                    ws_trim -= 1;
+                }
+                if ws_trim == 0 || out[ws_trim - 1] == b'\n' {
+                    out.truncate(ws_trim);
+                    if i < len && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 5. Block comments: `/* ... */` (nested!)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let is_doc = i + 2 < len
+                && (bytes[i + 2] == b'!'
+                    || (bytes[i + 2] == b'*'
+                        && !matches!(bytes.get(i + 3), Some(b'*' | b'/'))));
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if is_doc {
+                out.extend_from_slice(&bytes[start..i]);
+            } else {
+                let prev_non_ws = out
+                    .last()
+                    .is_some_and(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+                let next_non_ws = bytes
+                    .get(i)
+                    .is_some_and(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+                if prev_non_ws && next_non_ws {
+                    out.push(b' ');
+                }
+            }
+            continue;
+        }
+
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("strip_non_doc_comments preserves UTF-8")
+}
+
 struct StubCollector<'a> {
     src: &'a str,
     lines: &'a LineIndex,
+    strip_cfg_test: bool,
     edits: Vec<Edit>,
 }
 
@@ -365,12 +641,69 @@ impl<'a> StubCollector<'a> {
         }
     }
 
+    fn record_span_removal(&mut self, sp: proc_macro2::Span) {
+        let Some(start) = self.lines.offset(sp.start(), self.src) else {
+            return;
+        };
+        let Some(end) = self.lines.offset(sp.end(), self.src) else {
+            return;
+        };
+        if start < end && end <= self.src.len() {
+            self.edits.push(Edit {
+                start,
+                end,
+                replacement: "",
+            });
+        }
+    }
+
+    fn visit_impl_items(&mut self, items: &[syn::ImplItem]) {
+        for sub in items {
+            if self.strip_cfg_test && has_cfg_test_attr(impl_item_attrs(sub)) {
+                self.record_span_removal(sub.span());
+                continue;
+            }
+            match sub {
+                syn::ImplItem::Fn(m) => {
+                    if can_stub_fn(&m.attrs, &m.sig, &m.block) {
+                        self.record_block(&m.block);
+                        if matches!(m.vis, syn::Visibility::Inherited) {
+                            self.record_doc_attrs(&m.attrs);
+                        }
+                    }
+                }
+                syn::ImplItem::Const(c)
+                    if matches!(c.vis, syn::Visibility::Inherited)
+                        && is_ordinary_non_macro_attrs(&c.attrs) =>
+                {
+                    self.record_doc_attrs(&c.attrs);
+                }
+                syn::ImplItem::Type(t)
+                    if matches!(t.vis, syn::Visibility::Inherited)
+                        && is_ordinary_non_macro_attrs(&t.attrs) =>
+                {
+                    self.record_doc_attrs(&t.attrs);
+                }
+                syn::ImplItem::Macro(im) if is_cfg_macro(&im.mac) => {
+                    if let Ok(inner) = syn::parse2::<ImplItemList>(im.mac.tokens.clone()) {
+                        self.visit_impl_items(&inner.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn visit_items(&mut self, items: &[Item]) {
         // Fail closed on modules that declare TAIT (`type Foo = impl Trait`) since sibling bodies may define it.
         if has_tait(items) {
             return;
         }
         for item in items {
+            if self.strip_cfg_test && has_cfg_test_attr(item_attrs(item)) {
+                self.record_span_removal(item.span());
+                continue;
+            }
             match item {
                 Item::Fn(ItemFn {
                     vis,
@@ -392,31 +725,7 @@ impl<'a> StubCollector<'a> {
                         && ii.generics.params.is_empty()
                         && ii.generics.where_clause.is_none()
                     {
-                        for sub in &ii.items {
-                            match sub {
-                                syn::ImplItem::Fn(m) => {
-                                    if can_stub_fn(&m.attrs, &m.sig, &m.block) {
-                                        self.record_block(&m.block);
-                                        if matches!(m.vis, syn::Visibility::Inherited) {
-                                            self.record_doc_attrs(&m.attrs);
-                                        }
-                                    }
-                                }
-                                syn::ImplItem::Const(c)
-                                    if matches!(c.vis, syn::Visibility::Inherited)
-                                        && is_ordinary_non_macro_attrs(&c.attrs) =>
-                                {
-                                    self.record_doc_attrs(&c.attrs);
-                                }
-                                syn::ImplItem::Type(t)
-                                    if matches!(t.vis, syn::Visibility::Inherited)
-                                        && is_ordinary_non_macro_attrs(&t.attrs) =>
-                                {
-                                    self.record_doc_attrs(&t.attrs);
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.visit_impl_items(&ii.items);
                     }
                 }
                 Item::Struct(s)
@@ -503,16 +812,27 @@ impl<'a> StubCollector<'a> {
                         self.visit_items(sub);
                     }
                 }
+                Item::Macro(im) if im.ident.is_none() && is_cfg_macro(&im.mac) => {
+                    if let Ok(inner) = syn::parse2::<syn::File>(im.mac.tokens.clone()) {
+                        self.visit_items(&inner.items);
+                    }
+                }
                 _ => {}
             }
         }
     }
 }
 
-/// Replace eligible concrete function bodies in an unchanged sibling `.rs` file with `{ loop {} }`
-/// and strip non-semantic doc comments on stubbed or ordinary non-macro items, preserving every
-/// signature, type, trait, const, async/RPIT/APIT body, semantic attribute, and macro verbatim.
+/// Replace eligible concrete function bodies in an unchanged sibling `.rs` file with `{ loop {} }`,
+/// strip `#[cfg(test)]` items when `strip_cfg_test` is true, recurse into `cfg_*! { ... }` macros,
+/// and strip non-doc comments (`//`, `/* */`) while strictly preserving doc comments (`///`, `//!`,
+/// `/**`, `/*!`), literals, signatures, types, traits, const, async/RPIT/APIT bodies, and macros.
+#[allow(dead_code)]
 pub fn stub_sibling_source(src: &str) -> String {
+    stub_sibling_source_opts(src, true)
+}
+
+pub fn stub_sibling_source_opts(src: &str, strip_cfg_test: bool) -> String {
     let Ok(file) = syn::parse_file(src) else {
         return src.to_string();
     };
@@ -523,36 +843,40 @@ pub fn stub_sibling_source(src: &str) -> String {
     let mut col = StubCollector {
         src,
         lines: &lines,
+        strip_cfg_test,
         edits: Vec::new(),
     };
     // Preserve crate-level inner docs (`//!`, `#![doc = ...]`) so `#![deny(missing_docs)]`
     // and `-D missing-docs` crates compile cleanly when sibling files are stubbed.
     col.visit_items(&file.items);
-    if col.edits.is_empty() {
-        return src.to_string();
-    }
 
-    col.edits.sort_by_key(|e| e.start);
-    // Filter out any overlapping edits defensively
-    let mut merged: Vec<Edit> = Vec::with_capacity(col.edits.len());
-    for edit in col.edits {
-        if let Some(last) = merged.last()
-            && edit.start < last.end
-        {
-            continue;
+    let after_ast = if col.edits.is_empty() {
+        src.to_string()
+    } else {
+        col.edits.sort_by_key(|e| e.start);
+        // Filter out any overlapping edits defensively
+        let mut merged: Vec<Edit> = Vec::with_capacity(col.edits.len());
+        for edit in col.edits {
+            if let Some(last) = merged.last()
+                && edit.start < last.end
+            {
+                continue;
+            }
+            merged.push(edit);
         }
-        merged.push(edit);
-    }
 
-    let mut out = String::with_capacity(src.len() / 2);
-    let mut cursor = 0usize;
-    for edit in merged {
-        out.push_str(&src[cursor..edit.start]);
-        out.push_str(edit.replacement);
-        cursor = edit.end;
-    }
-    out.push_str(&src[cursor..]);
-    out
+        let mut out = String::with_capacity(src.len() / 2);
+        let mut cursor = 0usize;
+        for edit in merged {
+            out.push_str(&src[cursor..edit.start]);
+            out.push_str(edit.replacement);
+            cursor = edit.end;
+        }
+        out.push_str(&src[cursor..]);
+        out
+    };
+
+    strip_non_doc_comments(&after_ast)
 }
 
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -604,7 +928,7 @@ pub struct StubCacheStats {
 /// before re-parsing.
 #[derive(Default, Clone)]
 pub struct StubCache {
-    inner: Arc<Mutex<HashMap<PathBuf, CachedStub>>>,
+    inner: Arc<Mutex<HashMap<(PathBuf, bool), CachedStub>>>,
     canon_paths: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     counters: Arc<StubCacheCounters>,
 }
@@ -630,7 +954,7 @@ impl StubCache {
         canon
     }
 
-    pub fn get_or_stub(&self, path: &Path) -> std::io::Result<String> {
+    pub fn get_or_stub(&self, path: &Path, strip_cfg_test: bool) -> std::io::Result<String> {
         let meta = fs::metadata(path)?;
         let now = SystemTime::now();
         // Racy-mtime guard: only trust `(mtime, len)` when mtime is strictly older than 2s
@@ -647,9 +971,10 @@ impl StubCache {
             }
         });
 
+        let cache_key = (path.to_path_buf(), strip_cfg_test);
         if stamp.is_some() {
             let guard = self.inner.lock().unwrap();
-            if let Some(entry) = guard.get(path) {
+            if let Some(entry) = guard.get(&cache_key) {
                 if entry.stamp == stamp {
                     self.counters.stat_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(entry.stubbed.clone());
@@ -663,7 +988,7 @@ impl StubCache {
 
         {
             let mut guard = self.inner.lock().unwrap();
-            if let Some(entry) = guard.get_mut(path) {
+            if let Some(entry) = guard.get_mut(&cache_key) {
                 if entry.content_hash == content_hash && entry.len == len {
                     entry.stamp = stamp;
                     self.counters.hash_hits.fetch_add(1, Ordering::Relaxed);
@@ -672,11 +997,11 @@ impl StubCache {
             }
         }
 
-        let stubbed = stub_sibling_source(&raw);
+        let stubbed = stub_sibling_source_opts(&raw, strip_cfg_test);
         self.counters.parses.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.inner.lock().unwrap();
         guard.insert(
-            path.to_path_buf(),
+            cache_key,
             CachedStub {
                 stamp,
                 content_hash,
@@ -814,16 +1139,16 @@ pub fn normal_sibling(x: i64) -> i64 {
         let cache = StubCache::default();
 
         fs::write(&path, v1).unwrap();
-        let out1 = cache.get_or_stub(&path).unwrap();
+        let out1 = cache.get_or_stub(&path, true).unwrap();
         assert_eq!(out1, "pub fn alpha_fn(x: i64) -> i64 { loop {} }\n");
 
         // Cache hit on unchanged content.
-        let out1_cached = cache.get_or_stub(&path).unwrap();
+        let out1_cached = cache.get_or_stub(&path, true).unwrap();
         assert_eq!(out1_cached, out1);
 
         // Same-length overwrite must invalidate the cache even within the same mtime tick.
         fs::write(&path, v2).unwrap();
-        let out2 = cache.get_or_stub(&path).unwrap();
+        let out2 = cache.get_or_stub(&path, true).unwrap();
         assert_eq!(out2, "pub fn bravo_fn(x: i64) -> i64 { loop {} }\n");
 
         let _ = fs::remove_dir_all(&dir);
@@ -846,8 +1171,8 @@ pub fn normal_sibling(x: i64) -> i64 {
         let canon2 = cache.canonicalize_cached(rel, &dir);
         assert_eq!(canon1, canon2);
 
-        let out1 = cache.get_or_stub(&canon1).unwrap();
-        let out2 = cache.get_or_stub(&canon1).unwrap();
+        let out1 = cache.get_or_stub(&canon1, true).unwrap();
+        let out2 = cache.get_or_stub(&canon1, true).unwrap();
         assert_eq!(out1, "pub fn stable_fn(x: i64) -> i64 { loop {} }\n");
         assert_eq!(out2, out1);
 
@@ -866,8 +1191,8 @@ pub fn normal_sibling(x: i64) -> i64 {
             .unwrap()
             .set_modified(old_time)
             .unwrap();
-        let _ = cache.get_or_stub(&canon1).unwrap(); // populates settled stamp (hash hit)
-        let out3 = cache.get_or_stub(&canon1).unwrap(); // hits stat fast path!
+        let _ = cache.get_or_stub(&canon1, true).unwrap(); // populates settled stamp (hash hit)
+        let out3 = cache.get_or_stub(&canon1, true).unwrap(); // hits stat fast path!
         assert_eq!(out3, out1);
 
         let stats = cache.stats();
@@ -891,12 +1216,12 @@ pub fn normal_sibling(x: i64) -> i64 {
         let cache = StubCache::default();
 
         fs::write(&path, v1).unwrap();
-        let out1 = cache.get_or_stub(&path).unwrap();
+        let out1 = cache.get_or_stub(&path, true).unwrap();
         assert_eq!(out1, "pub fn v1_fn(x: i64) -> i64 { loop {} }\n");
         assert_eq!(cache.stats().parses, 1);
 
         fs::write(&path, v2).unwrap();
-        let out2 = cache.get_or_stub(&path).unwrap();
+        let out2 = cache.get_or_stub(&path, true).unwrap();
         assert_eq!(out2, "pub fn v2_fn_longer(x: i64, y: i64) -> i64 { loop {} }\n");
         assert_eq!(cache.stats().parses, 2);
 
@@ -1152,6 +1477,138 @@ const VERSION: &str = "1.0.0";
         assert!(
             pct >= 35.0,
             "expected >=35% byte reduction on private-doc fixture, got {pct:.1}% ({before}B -> {after}B)"
+        );
+    }
+
+    #[test]
+    fn strips_non_doc_comments_and_preserves_doc_comments_and_literals() {
+        let src = r##"//! Inner line doc comment must stay.
+/*! Inner block doc comment must stay. */
+
+// Regular line comment should be stripped.
+/* Regular block /* with nested comment */ should be stripped. */
+/// Outer line doc comment must stay.
+/** Outer block doc comment must stay. */
+pub const URL: &str = "https://example.com /* not a comment */";
+pub const RAW: &str = r#"// not a comment /* also not */"#;
+pub const QUOTE_CH: char = '"';
+pub const SLASH_CH: char = '/';
+pub fn/*inline comment*/with_lifetime<'a>(s: &'a str) -> &'a str {
+    // trailing comment inside generic body
+    s
+}
+"##;
+        let out = stub_sibling_source_opts(src, true);
+        syn::parse_file(&out).expect("comment-stripped output must parse");
+
+        assert!(out.contains("//! Inner line doc comment must stay."), "{out}");
+        assert!(out.contains("/*! Inner block doc comment must stay. */"), "{out}");
+        assert!(out.contains("/// Outer line doc comment must stay."), "{out}");
+        assert!(out.contains("/** Outer block doc comment must stay. */"), "{out}");
+        assert!(out.contains("\"https://example.com /* not a comment */\""), "{out}");
+        assert!(out.contains("r#\"// not a comment /* also not */\"#"), "{out}");
+        assert!(out.contains("pub const QUOTE_CH: char = '\"';"), "{out}");
+        assert!(out.contains("pub fn with_lifetime<'a>"), "{out}");
+        assert!(!out.contains("Regular line comment"), "{out}");
+        assert!(!out.contains("Regular block"), "{out}");
+        assert!(!out.contains("with nested comment"), "{out}");
+        assert!(!out.contains("trailing comment inside generic body"), "{out}");
+    }
+
+    #[test]
+    fn escaped_char_byte_and_string_literals_never_desync_comment_stripper() {
+        let src = r#"
+pub const BACKSLASH_CH: char = '\\';
+pub const APOSTROPHE_CH: char = '\'';
+pub const HEX_CH: char = '\x7f';
+pub const UNICODE_CH: char = '\u{1F600}';
+pub const BACKSLASH_BYTE: u8 = b'\\';
+pub const APOSTROPHE_BYTE: u8 = b'\'';
+pub const KEEP_STR_1: &str = "it's // keep"; // strip me 1
+pub const KEEP_STR_2: &str = "escaped quote \" // keep 2"; // strip me 2
+pub const KEEP_STR_3: &str = "trailing backslash \\"; // strip me 3
+pub const KEEP_BYTES: &[u8] = b"bytes \" // keep 4"; // strip me 4
+pub fn lifetime_ok<'a>(x: &'a str, _y: &'static str) -> &'a str {
+    let _ = ('\\', '\'', b'\\', b'\'');
+    let _s = "it's // keep inside fn"; // strip me 5
+    x
+}
+"#;
+        let out = stub_sibling_source_opts(src, true);
+        syn::parse_file(&out).expect("escaped-literal stripped output must parse");
+
+        assert!(out.contains("pub const BACKSLASH_CH: char = '\\\\';"), "{out}");
+        assert!(out.contains("pub const APOSTROPHE_CH: char = '\\'';"), "{out}");
+        assert!(out.contains("pub const HEX_CH: char = '\\x7f';"), "{out}");
+        assert!(out.contains("pub const UNICODE_CH: char = '\\u{1F600}';"), "{out}");
+        assert!(out.contains("pub const BACKSLASH_BYTE: u8 = b'\\\\';"), "{out}");
+        assert!(out.contains("pub const APOSTROPHE_BYTE: u8 = b'\\'';"), "{out}");
+        assert!(out.contains("pub const KEEP_STR_1: &str = \"it's // keep\";"), "{out}");
+        assert!(out.contains("pub const KEEP_STR_2: &str = \"escaped quote \\\" // keep 2\";"), "{out}");
+        assert!(out.contains("pub const KEEP_STR_3: &str = \"trailing backslash \\\\\";"), "{out}");
+        assert!(out.contains("pub const KEEP_BYTES: &[u8] = b\"bytes \\\" // keep 4\";"), "{out}");
+        assert!(out.contains("\"it's // keep inside fn\""), "{out}");
+
+        assert!(!out.contains("strip me 1"), "{out}");
+        assert!(!out.contains("strip me 2"), "{out}");
+        assert!(!out.contains("strip me 3"), "{out}");
+        assert!(!out.contains("strip me 4"), "{out}");
+        assert!(!out.contains("strip me 5"), "{out}");
+    }
+
+    #[test]
+    fn strips_cfg_test_only_when_flag_enabled_and_recurses_into_cfg_macros() {
+        let src = r#"
+cfg_foo! {
+    pub fn heavy(x: i64) -> i64 {
+        let a = x + 1;
+        let b = a * 2;
+        b + 3
+    }
+
+    pub async fn not_send() {
+        let rc = std::rc::Rc::new(());
+        std::future::ready(()).await;
+        drop(rc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub fn helper_only_in_tests() -> i64 { 42 }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub fn kept_for_any_cfg() -> i64 {
+    let a = 1;
+    let b = a + 2;
+    b + 3
+}
+"#;
+        let stripped = stub_sibling_source_opts(src, true);
+        syn::parse_file(&stripped).expect("stripped output must parse");
+        assert!(
+            stripped.contains("pub fn heavy(x: i64) -> i64 { loop {} }"),
+            "concrete fn inside cfg_foo! should be stubbed:\n{stripped}"
+        );
+        assert!(
+            stripped.contains("std::rc::Rc::new(())"),
+            "async fn inside cfg_foo! must NOT be stubbed:\n{stripped}"
+        );
+        assert!(
+            !stripped.contains("helper_only_in_tests"),
+            "#[cfg(test)] mod should be stripped when strip_cfg_test=true:\n{stripped}"
+        );
+        assert!(
+            stripped.contains("kept_for_any_cfg"),
+            "#[cfg(any(test, ...))] must NOT be stripped:\n{stripped}"
+        );
+
+        let kept_tests = stub_sibling_source_opts(src, false);
+        syn::parse_file(&kept_tests).expect("kept_tests output must parse");
+        assert!(
+            kept_tests.contains("helper_only_in_tests"),
+            "#[cfg(test)] mod MUST be preserved when strip_cfg_test=false:\n{kept_tests}"
         );
     }
 }
