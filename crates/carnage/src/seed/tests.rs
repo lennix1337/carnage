@@ -114,6 +114,8 @@ fn clone_tree_never_shares_inodes_and_isolates_mutations() {
     fs::create_dir_all(src.join("debug/build/serde/abc")).unwrap();
     let src_file = src.join("debug/build/serde/abc/out.rlib");
     fs::write(&src_file, b"original-immutable-bytes").unwrap();
+    set_mtime_secs(&src_file, 1_700_000_000);
+    let expected_mtime = fs::metadata(&src_file).unwrap().modified().unwrap();
 
     let (method, files) = clone_tree(&src, &dst).unwrap();
     assert_eq!(files, 1);
@@ -129,6 +131,11 @@ fn clone_tree_never_shares_inodes_and_isolates_mutations() {
 
     let dst_file = dst.join("debug/build/serde/abc/out.rlib");
     assert_eq!(fs::read(&dst_file).unwrap(), b"original-immutable-bytes");
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().modified().unwrap(),
+        expected_mtime,
+        "clone_tree must preserve file mtime so Cargo fingerprints stay fresh"
+    );
 
     #[cfg(unix)]
     {

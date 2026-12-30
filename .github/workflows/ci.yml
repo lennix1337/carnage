@@ -47,9 +47,9 @@ jobs:
         with:
           path: |
             ~/.cache/carnage/dep-seed
-            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
             ~/.cargo/registry/index
-          key: carnage-seed-ubuntu-24.04-debug0-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          key: carnage-seed-v2-ubuntu-24.04-debug0-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
       - name: Restore immutable dep-seed into target/debug
         if: steps.diff.outputs.docs_only != 'true'
         run: |
@@ -67,10 +67,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build carnage binary
         if: steps.diff.outputs.docs_only != 'true'
-        run: cargo build -p carnage --bin carnage
+        run: cargo build --workspace --bin carnage
       - name: Save immutable dep-seed
         if: steps.diff.outputs.docs_only != 'true' && steps.seed-cache.outputs.cache-hit != 'true'
-        run: target/debug/carnage seed save -w . --profile debug
+        run: |
+          cargo check --workspace
+          target/debug/carnage seed save -w . --profile debug
       - name: Dogfood carnage check and ratchet
         if: steps.diff.outputs.docs_only != 'true'
         run: |
@@ -107,9 +109,9 @@ jobs:
         with:
           path: |
             ~/.cache/carnage/dep-seed
-            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
             ~/.cargo/registry/index
-          key: carnage-seed-ubuntu-24.04-release-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', 'benchmarks/blood/*/Cargo.lock') }}
+          key: carnage-seed-v2-ubuntu-24.04-release-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', 'benchmarks/blood/*/Cargo.lock') }}
       - name: Restore root release dep-seed
         if: steps.diff.outputs.docs_only != 'true'
         run: |
@@ -119,10 +121,11 @@ jobs:
             cp -a --reflink=auto "$seed_dir" target/release
             echo "Restored release dep-seed from $seed_dir"
           fi
-      - name: Build release gate binaries and restore standalone benchmark seeds
+      - name: Build release gate binaries and restore debug seeds
         if: steps.diff.outputs.docs_only != 'true'
         run: |
           cargo build --release --bin carnage --bin blood_examples_bench --bin bench --bin stress
+          target/release/carnage seed restore -w . --profile debug
           for suite in 1brc wasm scheduler-eval rbench; do
             target/release/carnage seed restore -w "benchmarks/blood/$suite" --profile debug
           done
@@ -139,6 +142,7 @@ jobs:
         if: steps.diff.outputs.docs_only != 'true' && steps.release-seed.outputs.cache-hit != 'true'
         run: |
           target/release/carnage seed save -w . --profile release
+          target/release/carnage seed save -w . --profile debug
           for suite in 1brc wasm scheduler-eval rbench; do
             target/release/carnage seed save -w "benchmarks/blood/$suite" --profile debug
           done
