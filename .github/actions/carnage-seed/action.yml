@@ -41,7 +41,7 @@ runs:
           ~/.cache/carnage/ci-bin
           ~/.cargo/registry/src
           ~/.cargo/registry/index
-        key: carnage-seed-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
+        key: carnage-seed-v4-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
     - name: Restore immutable dep-seed via carnage
       if: steps.cache.outputs.cache-hit == 'true'
       shell: bash

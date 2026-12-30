@@ -37,14 +37,14 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace --bin carnage
-      - run: target/debug/carnage check -w .
-      - run: target/debug/carnage ratchet -w . --check
       - name: Save immutable dep-seed
         if: steps.seed.outputs.cache-hit != 'true'
         run: |
           cargo check --workspace
           install -Dm755 target/debug/carnage ~/.cache/carnage/ci-bin/carnage
           target/debug/carnage seed save -w . --profile debug
+      - run: target/debug/carnage check -w .
+      - run: target/debug/carnage ratchet -w . --check
 
   release-gates:
     needs: classify
