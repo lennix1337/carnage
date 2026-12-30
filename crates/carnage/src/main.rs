@@ -175,6 +175,7 @@ fn main() -> ExitCode {
         passthrough_args,
         cargo_extra_args,
         into_target,
+        seed_action,
         seed_profile,
         max_commits,
         seed_test,
@@ -1035,27 +1036,34 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "_seed" => match seed::run_seed(&ws_dir, into_target.as_deref(), &seed_profile) {
-            Ok(report) => {
-                if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                } else {
-                    println!("{}", seed::format_seed_card(&report));
+        "seed" | "_seed" => {
+            let result = match seed_action.as_deref() {
+                Some("restore") => seed::restore_seed(&ws_dir, into_target.as_deref(), &seed_profile),
+                Some("save") => seed::save_seed(&ws_dir, from_profile.as_deref(), &seed_profile),
+                _ => seed::run_seed(&ws_dir, into_target.as_deref(), &seed_profile),
+            };
+            match result {
+                Ok(report) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!("{}", seed::format_seed_card(&report));
+                    }
+                    if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
                 }
-                if report.ok {
-                    ExitCode::SUCCESS
-                } else {
+                Err(e) => {
+                    eprintln!("carnage {cmd} error: {e}");
                     ExitCode::from(1)
                 }
             }
-            Err(e) => {
-                eprintln!("carnage _seed error: {e}");
-                ExitCode::from(1)
-            }
-        },
+        }
         "_backtest" => {
             let cfg = backtest::BacktestConfig {
                 max_commits,
