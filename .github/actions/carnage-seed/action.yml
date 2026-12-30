@@ -45,9 +45,4 @@ runs:
     - name: Restore immutable dep-seed via carnage
       if: steps.cache.outputs.cache-hit == 'true'
       shell: bash
-      run: |
-        if [ -x ~/.cache/carnage/ci-bin/carnage ]; then
-          args=()
-          for ws in ${{ inputs.workspaces }}; do args+=(-w "$ws"); done
-          ~/.cache/carnage/ci-bin/carnage seed restore "${args[@]}" --profile "${{ inputs.profile }}"
-        fi
+      run: .github/scripts/restore-seed.sh "${{ inputs.profile }}" ${{ inputs.workspaces }}

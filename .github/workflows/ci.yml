@@ -18,16 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: diff
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ] && \
-             git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}" >/dev/null 2>&1; then
-            changed=$(git diff --name-only FETCH_HEAD HEAD || true)
-            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
-              echo "docs_only=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "docs_only=false" >> "$GITHUB_OUTPUT"
+        run: .github/scripts/classify-docs-only.sh "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: classify
@@ -45,10 +36,9 @@ jobs:
           key-suffix: debug0
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: |
-          cargo build --workspace --bin carnage
-          target/debug/carnage check -w .
-          target/debug/carnage ratchet -w . --check
+      - run: cargo build --workspace --bin carnage
+      - run: target/debug/carnage check -w .
+      - run: target/debug/carnage ratchet -w . --check
       - name: Save immutable dep-seed
         if: steps.seed.outputs.cache-hit != 'true'
         run: |
@@ -68,13 +58,8 @@ jobs:
           profile: release
           key-suffix: release
           lock-pattern: "**/Cargo.lock"
-      - name: Build release gate binaries and restore debug seeds
-        run: |
-          cargo build --release --bin carnage --bin blood_examples_bench --bin bench --bin stress
-          target/release/carnage seed restore -w . \
-            -w benchmarks/blood/1brc -w benchmarks/blood/wasm \
-            -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench \
-            --profile debug
+      - run: cargo build --release --bin carnage --bin blood_examples_bench --bin bench --bin stress
+      - run: target/release/carnage seed restore -w . -w benchmarks/blood/1brc -w benchmarks/blood/wasm -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench --profile debug
       - run: target/release/blood_examples_bench --check
       - run: target/release/bench check
       - run: target/release/stress --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
@@ -83,7 +68,4 @@ jobs:
         run: |
           install -Dm755 target/release/carnage ~/.cache/carnage/ci-bin/carnage
           target/release/carnage seed save -w . --profile release
-          target/release/carnage seed save -w . \
-            -w benchmarks/blood/1brc -w benchmarks/blood/wasm \
-            -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench \
-            --profile debug
+          target/release/carnage seed save -w . -w benchmarks/blood/1brc -w benchmarks/blood/wasm -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench --profile debug
