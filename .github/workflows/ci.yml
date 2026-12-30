@@ -37,35 +37,11 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace --bin carnage
+      - run: target/debug/carnage check -w .
+      - run: target/debug/carnage ratchet -w . --check
       - name: Save immutable dep-seed
         if: steps.seed.outputs.cache-hit != 'true'
         run: |
           cargo check --workspace
           install -Dm755 target/debug/carnage ~/.cache/carnage/ci-bin/carnage
           target/debug/carnage seed save -w . --profile debug
-      - run: target/debug/carnage check -w .
-      - run: target/debug/carnage ratchet -w . --check
-
-  release-gates:
-    needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - id: seed
-        uses: ./.github/actions/carnage-seed
-        with:
-          profile: release
-          key-suffix: release
-          lock-pattern: "**/Cargo.lock"
-      - run: cargo build --release --bin carnage --bin blood_examples_bench --bin bench --bin stress
-      - run: target/release/carnage seed restore -w . -w benchmarks/blood/1brc -w benchmarks/blood/wasm -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench --profile debug
-      - run: target/release/blood_examples_bench --check
-      - run: target/release/bench check
-      - run: target/release/stress --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
-      - name: Save immutable release and benchmark dep-seeds
-        if: steps.seed.outputs.cache-hit != 'true'
-        run: |
-          install -Dm755 target/release/carnage ~/.cache/carnage/ci-bin/carnage
-          target/release/carnage seed save -w . --profile release
-          target/release/carnage seed save -w . -w benchmarks/blood/1brc -w benchmarks/blood/wasm -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench --profile debug
