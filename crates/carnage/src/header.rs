@@ -1230,6 +1230,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)] // runs /bin/sh as the compiler
     #[test]
     fn header_supports_rules_rust_process_wrapper_double_dash_forwarding() {
         let base = std::env::temp_dir().join(format!(
@@ -1284,6 +1285,7 @@ mod tests {
         assert!(!is_metadata_only_emit(&[]));
     }
 
+    #[cfg(unix)] // runs /bin/sh as the compiler
     #[test]
     fn header_allows_rules_rust_quit_on_rmeta_with_emit_link() {
         let pw_args = vec![
@@ -1381,6 +1383,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)] // runs /bin/sh as the compiler
     #[test]
     fn header_handles_rules_rust_quit_on_rmeta_with_paramfile() {
         let base = std::env::temp_dir().join(format!(
@@ -1581,6 +1584,7 @@ mod with_pub_item {
         assert!(s_unsafe.contains("with_pub_item"), "mod with non-private item must NOT be dropped");
     }
 
+    #[cfg(unix)] // runs /bin/sh as the compiler
     #[test]
     fn compute_tree_interface_svh_hex_and_header_wrapper_wiring() {
         let base = std::env::temp_dir().join(format!(
@@ -1721,6 +1725,7 @@ pub fn api() -> S { S }
         assert!(out.contains("sneaky_attr"), "proc-macro mod must not be dropped: {out}");
     }
 
+    #[cfg(unix)] // runs /bin/sh as the compiler
     #[test]
     fn action_a_and_action_b_paramfiles_compute_identical_carnage_svh_hex() {
         let base = std::env::temp_dir().join(format!(

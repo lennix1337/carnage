@@ -16,6 +16,7 @@ use syn::{
     ItemUse, Signature, UseTree, Visibility,
 };
 
+use crate::platform::report_path;
 use crate::gate::check_sig_and_body_eligibility;
 use crate::rules_tiered::{
     EffectiveToggles, HotFinding, TieredOptions, audit_tiered_file, parse_crate_meta,
@@ -1557,12 +1558,11 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         if info.rs_files.binary_search(&info.src_root).is_err() {
             return Err(format!("missing crate root: {}", root.display()));
         }
-        let root_rel = root
-            .strip_prefix(&ws_canon)
-            .or_else(|_| root.strip_prefix(workspace))
-            .unwrap_or(root)
-            .display()
-            .to_string();
+        let root_rel = report_path(
+            root.strip_prefix(&ws_canon)
+                .or_else(|_| root.strip_prefix(workspace))
+                .unwrap_or(root),
+        );
         if ws_tiers.safe || meta.tcb {
             if info.manifest_dir.join("build.rs").is_file() {
                 workspace_keys.insert(format!("build_script {crate_name}"));
@@ -1572,12 +1572,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     .rs_files
                     .iter()
                     .filter(|file| {
-                        !is_test_source_path(
-                            &file
-                                .strip_prefix(&info.manifest_dir)
-                                .unwrap_or(file)
-                                .to_string_lossy(),
-                        )
+                        !is_test_source_path(&report_path(
+                            file.strip_prefix(&info.manifest_dir).unwrap_or(file),
+                        ))
                     })
                     .nth(40)
                     .is_some()
@@ -1709,16 +1706,17 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                     let ctx = &ctxs_ref[cidx];
                     let src = fs::read_to_string(file_path)
                         .map_err(|e| format!("read {}: {e}", file_path.display()))?;
-                    let rel = file_path
-                        .strip_prefix(ws_canon_ref)
-                        .or_else(|_| file_path.strip_prefix(workspace))
-                        .unwrap_or(file_path)
-                        .display()
-                        .to_string();
-                    let crate_rel = file_path
-                        .strip_prefix(ctx.manifest_dir)
-                        .map_err(|e| format!("crate path {}: {e}", file_path.display()))?
-                        .to_string_lossy();
+                    let rel = report_path(
+                        file_path
+                            .strip_prefix(ws_canon_ref)
+                            .or_else(|_| file_path.strip_prefix(workspace))
+                            .unwrap_or(file_path),
+                    );
+                    let crate_rel = report_path(
+                        file_path
+                            .strip_prefix(ctx.manifest_dir)
+                            .map_err(|e| format!("crate path {}: {e}", file_path.display()))?,
+                    );
                     let content_hash = cache::hash_bytes(src.as_bytes());
                     let context_hash = cache::file_context_hash(
                         &ctx.ctx_hash,

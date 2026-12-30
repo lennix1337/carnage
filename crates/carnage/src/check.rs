@@ -74,9 +74,13 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
             let is_build_script = crate_name == "build_script_build";
             let is_test = rustc_args.iter().any(|a| a == "--test");
             if !is_build_script && !is_test {
+                // Cargo hands rustc the variables a build script sets (`cargo:rustc-env=`) under any name: keep each one
+                // the process that started Cargo did not have.
+                let inherited = env::var(PARENT_ENV_KEYS).unwrap_or_default();
+                let inherited: std::collections::HashSet<&str> = inherited.lines().collect();
                 let mut captured_env = BTreeMap::new();
                 for (k, v) in env::vars() {
-                    if is_captured_rustc_env_key(&k) {
+                    if is_captured_rustc_env_key(&k) || (k != PARENT_ENV_KEYS && !inherited.contains(k.as_str())) {
                         captured_env.insert(k, v);
                     }
                 }
@@ -86,7 +90,12 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
                     env: captured_env,
                     cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 };
-                let cap_path = PathBuf::from(&capture_dir).join(format!("{crate_name}.json"));
+                let cap_path = PathBuf::from(&capture_dir).join(if extract_flag_value(rustc_args, "--crate-type").as_deref() == Some("bin") {
+                    // A package's default binary has its library's crate name; both captures are needed (#3).
+                    format!("{crate_name}.bin.json")
+                } else {
+                    format!("{crate_name}.json")
+                });
                 let _ = fs::create_dir_all(&capture_dir);
                 if let Ok(bytes) = serde_json::to_vec(&cap) {
                     let _ = fs::write(cap_path, bytes);
@@ -107,8 +116,11 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
     }
 }
 
+/// Names of the variables Cargo was started with, one per line, so the wrapper can tell the ones Cargo added.
+const PARENT_ENV_KEYS: &str = "CARNAGE_PARENT_ENV_KEYS";
+
 fn is_captured_rustc_env_key(k: &str) -> bool {
-    if k == "CARGO_MAKEFLAGS" {
+    if matches!(k, "CARGO_MAKEFLAGS" | "CARNAGE_CAPTURE_DIR") {
         return false;
     }
     k.starts_with("CARGO_")
@@ -249,6 +261,7 @@ pub fn run_cargo_check_with_capture_opts(
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", &exe)
         .env("CARNAGE_CAPTURE_DIR", &cap_dir)
+        .env(PARENT_ENV_KEYS, env::vars().map(|(k, _)| k).chain(["CARNAGE_CAPTURE_DIR".into(), "RUSTC_WORKSPACE_WRAPPER".into()]).collect::<Vec<String>>().join("\n"))
         .output()
         .map_err(|e| format!("run cargo check: {e}"))?;
     if out.status.success() {

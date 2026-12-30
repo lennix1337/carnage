@@ -87,6 +87,7 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
     let stderr_stdio = std::fs::File::create(&log_path)
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
+    carnage::platform::keep_output_from_children();
     let mut child = Command::new(exe)
         .arg("daemon")
         .arg("-w")
@@ -932,12 +933,11 @@ fn main() -> ExitCode {
                             ..Default::default()
                         };
                         for fp in &info.rs_files {
-                            let rel = fp
-                                .strip_prefix(&ws_canon)
-                                .or_else(|_| fp.strip_prefix(&ws_dir))
-                                .unwrap_or(fp)
-                                .display()
-                                .to_string();
+                            let rel = carnage::platform::report_path(
+                                fp.strip_prefix(&ws_canon)
+                                    .or_else(|_| fp.strip_prefix(&ws_dir))
+                                    .unwrap_or(fp),
+                            );
                             if !scope_meta.file_is_hot(&rel) {
                                 continue;
                             }

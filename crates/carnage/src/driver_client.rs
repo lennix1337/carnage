@@ -336,7 +336,8 @@ pub fn resolve_local_driver_dir(
 pub fn install_driver_rustflags(sysroot: &Path) -> String {
     let lib_dir = sysroot.join("lib");
     let lib = lib_dir.display();
-    format!("-L {lib} -C link-arg=-Wl,-rpath,{lib}")
+    // MSVC has no rpath: Windows finds the compiler's DLLs through PATH.
+    if cfg!(windows) { format!("-L {lib}") } else { format!("-L {lib} -C link-arg=-Wl,-rpath,{lib}") }
 }
 
 /// Install the optional nightly `carnage-driver` binary and verify it runs.
@@ -741,6 +742,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn install_driver_rustflags_sets_lib_and_rpath() {
         let flags = install_driver_rustflags(Path::new("/opt/rust/nightly"));

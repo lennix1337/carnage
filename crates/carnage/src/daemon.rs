@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -10,6 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::{UnixListener, UnixStream};
 use crate::build_inputs::diff_build_inputs;
 use crate::callgraph::{
     CallGraph, SymbolIndex, TestId, TestTarget, collect_unresolved_test_macro_crates,
@@ -469,20 +469,6 @@ pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<Stri
             }
     }
     (run, passed, failed)
-}
-
-fn current_rss_mb() -> f64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return 0.0;
-    }
-    // On macOS ru_maxrss is in bytes; on Linux it's in kilobytes.
-    if cfg!(target_os = "macos") {
-        (usage.ru_maxrss as f64) / (1024.0 * 1024.0)
-    } else {
-        (usage.ru_maxrss as f64) / 1024.0
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -3701,7 +3687,7 @@ impl ResidentWorker {
                 .driver
                 .as_ref()
                 .map(|d| d.binary_path().display().to_string()),
-            rss_mb: current_rss_mb(),
+            rss_mb: crate::platform::peak_rss_mb(),
             crates: self.state.crates.len(),
             tracked_files: self.state.fingerprints.len(),
             binary_id: current_binary_id(),
@@ -3756,9 +3742,8 @@ fn collect_stamps(
 pub fn serve(workspace_dir: &Path) -> Result<(), String> {
     let mut worker = ResidentWorker::new(workspace_dir)?;
     let sock = socket_path(workspace_dir);
-    if sock.exists() {
-        let _ = fs::remove_file(&sock);
-    }
+    // A stale socket is not a regular file on Windows, so `exists` cannot tell: remove it either way.
+    let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
     eprintln!(
         "carnage daemon listening on {} (pid={}, hot_runner=lazy)",

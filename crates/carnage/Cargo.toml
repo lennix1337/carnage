@@ -25,12 +25,17 @@ cranelift-frontend = "0.116"
 cranelift-jit = "0.116"
 cranelift-module = "0.116"
 cranelift-native = "0.116"
-libc = "0.2"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syn = { version = "2", features = ["full", "visit"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
 
 [package.metadata.carnage]
 allow_io = [
@@ -47,9 +52,10 @@ allow_io = [
     "hot_runner",
     "init",
     "main",
+    "platform",
     "seed",
     "seed::os",
     "workspace",
 ]
-allow_ffi = ["daemon", "hot_runner", "main", "seed::os"]
+allow_ffi = ["daemon", "hot_runner", "main", "platform", "seed::os"]
 allow_native = ["libc", "mach2"]
