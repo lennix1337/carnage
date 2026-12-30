@@ -26,14 +26,16 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
       with:
         components: ${{ inputs.components }}
     - name: Compute rustc version hash
       id: rustc
       shell: bash
       run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@v6
+    - name: Restore seed and registry cache
+      uses: actions/cache@v6
       id: cache
       with:
         path: |
@@ -41,8 +43,8 @@ runs:
           ~/.cache/carnage/ci-bin
           ~/.cargo/registry/src
           ~/.cargo/registry/index
-        key: carnage-seed-v4-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
-    - name: Restore immutable dep-seed via carnage
+        key: carnage-seed-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
+    - name: Restore CoW seed via carnage
       if: steps.cache.outputs.cache-hit == 'true'
       shell: bash
       run: .github/scripts/restore-seed.sh "${{ inputs.profile }}" ${{ inputs.workspaces }}

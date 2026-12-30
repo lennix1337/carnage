@@ -11,37 +11,28 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  classify:
-    runs-on: ubuntu-24.04
-    outputs:
-      docs_only: ${{ steps.diff.outputs.docs_only }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: diff
-        run: .github/scripts/classify-docs-only.sh "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
-
   verify:
-    needs: classify
-    if: needs.classify.outputs.docs_only != 'true'
+    name: Verify
     runs-on: ubuntu-24.04
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
-      - id: seed
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Classify diff
+        id: diff
+        run: .github/scripts/classify-docs-only.sh "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}"
+      - name: Setup Rust & restore CoW seed
+        id: seed
+        if: steps.diff.outputs.docs_only != 'true'
         uses: ./.github/actions/carnage-seed
         with:
           profile: debug
           components: clippy
           key-suffix: debug0
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo build --workspace --bin carnage
-      - run: target/debug/carnage check -w .
-      - run: target/debug/carnage ratchet -w . --check
-      - name: Save immutable dep-seed
-        if: steps.seed.outputs.cache-hit != 'true'
-        run: |
-          cargo check --workspace
-          install -Dm755 target/debug/carnage ~/.cache/carnage/ci-bin/carnage
-          target/debug/carnage seed save -w . --profile debug
+      - name: Run workspace verification
+        if: steps.diff.outputs.docs_only != 'true'
+        env:
+          CARNAGE_SEED_CACHE_HIT: ${{ steps.seed.outputs.cache-hit }}
+        run: .github/scripts/verify.sh
