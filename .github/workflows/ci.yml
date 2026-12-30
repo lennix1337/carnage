@@ -16,19 +16,20 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - uses: actions/checkout@v7
       - name: Verify zero Python scripts in repo
         run: test -z "$(git ls-files '*.py')"
       - name: Classify diff (docs-only fast path)
         id: diff
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}..HEAD")
-            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
-              echo "docs_only=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            base="${{ github.event.pull_request.base.sha }}"
+            if git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
+              changed=$(git diff --name-only FETCH_HEAD HEAD || true)
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
+                echo "docs_only=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
           fi
           echo "docs_only=false" >> "$GITHUB_OUTPUT"
@@ -40,7 +41,7 @@ jobs:
         id: rustc
         if: steps.diff.outputs.docs_only != 'true'
         run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: seed-cache
         if: steps.diff.outputs.docs_only != 'true'
         with:
@@ -79,17 +80,18 @@ jobs:
   release-gates:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - uses: actions/checkout@v7
       - name: Classify diff (docs-only fast path)
         id: diff
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}..HEAD")
-            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
-              echo "docs_only=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            base="${{ github.event.pull_request.base.sha }}"
+            if git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
+              changed=$(git diff --name-only FETCH_HEAD HEAD || true)
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
+                echo "docs_only=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
           fi
           echo "docs_only=false" >> "$GITHUB_OUTPUT"
@@ -99,7 +101,7 @@ jobs:
         id: rustc
         if: steps.diff.outputs.docs_only != 'true'
         run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: release-seed
         if: steps.diff.outputs.docs_only != 'true'
         with:
