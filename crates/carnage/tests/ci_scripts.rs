@@ -89,7 +89,7 @@ fn classify_docs_only_script_handles_docs_code_non_pr_empty_and_missing_base() {
         .expect("run classify with GITHUB_OUTPUT");
     assert!(st.status.success());
     assert_eq!(fs::read_to_string(&gh_out).unwrap().trim(), "docs_only=true");
-    assert!(fs::read_to_string(&gh_sum).unwrap().contains("docs-only (2 files)"));
+    assert!(fs::read_to_string(&gh_sum).unwrap().contains("Docs-only diff"));
 
     // 3. Non-PR event always returns docs_only=false even on a docs-only diff.
     assert_eq!(run_classify("push", &base_sha, &dir), "docs_only=false");
@@ -100,7 +100,13 @@ fn classify_docs_only_script_handles_docs_code_non_pr_empty_and_missing_base() {
         "docs_only=false"
     );
 
-    // 5. Mixed docs + Rust code diff returns docs_only=false.
+    // 5. Markdown outside README.md and docs/ returns docs_only=false.
+    fs::write(dir.join("src/notes.md"), "note\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "md-outside-docs"]);
+    assert_eq!(run_classify("pull_request", &base_sha, &dir), "docs_only=false");
+
+    // 6. Mixed docs + Rust code diff returns docs_only=false.
     fs::write(dir.join("src/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
     git(&dir, &["add", "."]);
     git(&dir, &["commit", "-q", "-m", "code"]);
