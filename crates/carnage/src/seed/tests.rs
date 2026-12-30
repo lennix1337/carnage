@@ -153,6 +153,8 @@ fn sanitize_seed_strips_workspace_and_incremental_keeps_registry() {
     fs::create_dir_all(t.join("debug/build/serde/0123456789abcdef")).unwrap();
     fs::create_dir_all(t.join("debug/build/my-app/fedcba9876543210")).unwrap();
     fs::create_dir_all(t.join("debug/incremental/my-app-123")).unwrap();
+    fs::create_dir_all(t.join("tmp/ws-scratch")).unwrap();
+    fs::write(t.join("tmp/ws-scratch/stale.txt"), b"stale").unwrap();
     fs::write(t.join("debug/build/serde/0123456789abcdef/lib.rlib"), b"ok").unwrap();
     fs::write(t.join("debug/build/my-app/fedcba9876543210/lib.rlib"), b"ws").unwrap();
     fs::write(t.join("debug/incremental/my-app-123/s.bin"), b"inc").unwrap();
@@ -172,6 +174,7 @@ fn sanitize_seed_strips_workspace_and_incremental_keeps_registry() {
     assert!(!t.join("debug/incremental").exists());
     assert!(!t.join("debug/.cargo-lock").exists());
     assert!(!t.join("debug/my-app").exists());
+    assert!(!t.join("tmp").exists());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -250,5 +253,132 @@ fn seed_nemesis_catches_older_broken_worktree_and_vendored_path_dep() {
         assert!(!st.status.success(), "SOUNDNESS FAILURE: {label} returned rc=0!");
     }
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn auto_populate_skips_workspaces_below_immutable_crate_threshold() {
+    let base = env::temp_dir().join(format!("carnage_seed_thresh_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("target/debug")).unwrap();
+    fs::write(
+        base.join("Cargo.toml"),
+        "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"tiny\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    assert!(try_populate_seed_from_target(&base, &base.join("target"), "debug").is_none());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn normalized_allowlist_excludes_hyphen_underscore_mutable_collision() {
+    let sets = LockPackageSets {
+        immutable: BTreeSet::from(["foo-bar".to_string(), "serde".to_string()]),
+        mutable: BTreeSet::from(["foo_bar".to_string()]),
+    };
+    let allow = normalized_allowlist(&sets);
+    assert!(allow.contains("serde"));
+    assert!(!allow.contains("foo_bar"));
+}
+
+#[test]
+fn auto_populate_succeeds_at_15_immutable_crate_boundary() {
+    let base = env::temp_dir().join(format!("carnage_seed_15_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("target/debug/deps")).unwrap();
+    fs::write(
+        base.join("target/debug/deps/libdep_0-0123456789abcdef.rlib"),
+        b"ok",
+    )
+    .unwrap();
+    fs::write(
+        base.join("Cargo.toml"),
+        "[package]\nname = \"app15\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let mut lock = format!(
+        "version = 4\n\n[[package]]\nname = \"app15-{}\"\nversion = \"0.1.0\"\n",
+        std::process::id()
+    );
+    for i in 0..MIN_AUTO_SEED_IMMUTABLE_CRATES {
+        lock.push_str(&format!(
+            "\n[[package]]\nname = \"dep-{i}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ));
+    }
+    fs::write(base.join("Cargo.lock"), &lock).unwrap();
+
+    let report = try_populate_seed_from_target(&base, &base.join("target"), "debug")
+        .expect("15 immutable crates must meet auto-populate threshold");
+    assert!(report.ok);
+    assert!(report.seed_dir.is_dir());
+    let _ = fs::remove_dir_all(&report.seed_dir);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn save_and_restore_seed_roundtrip_preserves_other_profiles_and_strips_workspace() {
+    let base = env::temp_dir().join(format!("carnage_seed_sr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("target/debug/deps")).unwrap();
+    fs::write(
+        base.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
+        b"registry-dep",
+    )
+    .unwrap();
+    fs::write(
+        base.join("target/debug/deps/libapp_sr-fedcba9876543210.rlib"),
+        b"workspace-crate",
+    )
+    .unwrap();
+    fs::write(
+        base.join("Cargo.toml"),
+        "[package]\nname = \"app-sr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lock = format!(
+        "version = 4\n\n[[package]]\nname = \"app-sr-{}\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        std::process::id()
+    );
+    fs::write(base.join("Cargo.lock"), &lock).unwrap();
+
+    // 1. Restore before save is a clean miss (ok=true, seed_hit=false).
+    let fresh_target = base.join("fresh-target");
+    let miss = restore_seed(&base, Some(&fresh_target), "debug").unwrap();
+    assert!(miss.ok);
+    assert!(!miss.seed_hit);
+    assert!(!fresh_target.exists());
+
+    // 2. Save sanitizes target/debug into dep-seed/<key>/.
+    let saved = save_seed(&base, None, "debug").unwrap();
+    assert!(saved.ok);
+    assert!(saved.seed_dir.is_dir());
+
+    // 3. Restore into a target dir that already has another profile preserves that profile.
+    fs::create_dir_all(fresh_target.join("release")).unwrap();
+    fs::write(fresh_target.join("release/keep.txt"), b"keep-release").unwrap();
+    let hit = restore_seed(&base, Some(&fresh_target), "debug").unwrap();
+    assert!(hit.ok);
+    assert!(hit.seed_hit);
+    assert_eq!(
+        fs::read(fresh_target.join("release/keep.txt")).unwrap(),
+        b"keep-release"
+    );
+    assert!(
+        fresh_target
+            .join("debug/deps/libserde-0123456789abcdef.rlib")
+            .exists()
+    );
+    assert!(
+        !fresh_target
+            .join("debug/deps/libapp_sr-fedcba9876543210.rlib")
+            .exists()
+    );
+
+    let _ = fs::remove_dir_all(&saved.seed_dir);
     let _ = fs::remove_dir_all(&base);
 }
