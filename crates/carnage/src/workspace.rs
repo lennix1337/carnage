@@ -940,6 +940,15 @@ impl WorkspaceState {
                 }
             }
         }
+        // A binary's capture is kept as `<name>.bin`; without a library of that name it is the crate's own.
+        let bins: Vec<String> = rustc_invocations.keys().filter_map(|k| k.strip_suffix(".bin").map(str::to_string)).collect();
+        for name in bins {
+            if !rustc_invocations.contains_key(&name)
+                && let Some(cap) = rustc_invocations.remove(&format!("{name}.bin"))
+            {
+                rustc_invocations.insert(name, cap);
+            }
+        }
         rustc_invocations
     }
 
