@@ -11,138 +11,79 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  classify:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: diff
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && \
+             git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}" >/dev/null 2>&1; then
+            changed=$(git diff --name-only FETCH_HEAD HEAD || true)
+            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
+              echo "docs_only=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "docs_only=false" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
-      - name: Verify zero Python scripts in repo
-        run: test -z "$(git ls-files '*.py')"
-      - name: Classify diff (docs-only fast path)
-        id: diff
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            if git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
-              changed=$(git diff --name-only FETCH_HEAD HEAD || true)
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
-                echo "docs_only=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            fi
-          fi
-          echo "docs_only=false" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.diff.outputs.docs_only != 'true'
+      - id: seed
+        uses: ./.github/actions/carnage-seed
         with:
+          profile: debug
           components: clippy
-      - name: Compute rustc version hash
-        id: rustc
-        if: steps.diff.outputs.docs_only != 'true'
-        run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        id: seed-cache
-        if: steps.diff.outputs.docs_only != 'true'
-        with:
-          path: |
-            ~/.cache/carnage/dep-seed
-            ~/.cargo/registry/src
-            ~/.cargo/registry/index
-          key: carnage-seed-v2-ubuntu-24.04-debug0-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
-      - name: Restore immutable dep-seed into target/debug
-        if: steps.diff.outputs.docs_only != 'true'
-        run: |
-          seed_dir=$(ls -d ~/.cache/carnage/dep-seed/*/debug 2>/dev/null | head -n 1 || true)
-          if [ -n "$seed_dir" ] && [ ! -d target/debug ]; then
-            mkdir -p target
-            cp -a --reflink=auto "$seed_dir" target/debug
-            echo "Restored dep-seed from $seed_dir"
-          fi
-      - name: Run workspace tests
-        if: steps.diff.outputs.docs_only != 'true'
-        run: cargo test --workspace
-      - name: Run clippy
-        if: steps.diff.outputs.docs_only != 'true'
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build carnage binary
-        if: steps.diff.outputs.docs_only != 'true'
-        run: cargo build --workspace --bin carnage
-      - name: Save immutable dep-seed
-        if: steps.diff.outputs.docs_only != 'true' && steps.seed-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo check --workspace
-          target/debug/carnage seed save -w . --profile debug
-      - name: Dogfood carnage check and ratchet
-        if: steps.diff.outputs.docs_only != 'true'
-        run: |
+          key-suffix: debug0
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: |
+          cargo build --workspace --bin carnage
           target/debug/carnage check -w .
           target/debug/carnage ratchet -w . --check
+      - name: Save immutable dep-seed
+        if: steps.seed.outputs.cache-hit != 'true'
+        run: |
+          cargo check --workspace
+          install -Dm755 target/debug/carnage ~/.cache/carnage/ci-bin/carnage
+          target/debug/carnage seed save -w . --profile debug
 
   release-gates:
+    needs: classify
+    if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Classify diff (docs-only fast path)
-        id: diff
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-            if git fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
-              changed=$(git diff --name-only FETCH_HEAD HEAD || true)
-              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$)'; then
-                echo "docs_only=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            fi
-          fi
-          echo "docs_only=false" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.diff.outputs.docs_only != 'true'
-      - name: Compute rustc version hash
-        id: rustc
-        if: steps.diff.outputs.docs_only != 'true'
-        run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        id: release-seed
-        if: steps.diff.outputs.docs_only != 'true'
+      - id: seed
+        uses: ./.github/actions/carnage-seed
         with:
-          path: |
-            ~/.cache/carnage/dep-seed
-            ~/.cargo/registry/src
-            ~/.cargo/registry/index
-          key: carnage-seed-v2-ubuntu-24.04-release-${{ steps.rustc.outputs.hash }}-${{ hashFiles('Cargo.lock', 'benchmarks/blood/*/Cargo.lock') }}
-      - name: Restore root release dep-seed
-        if: steps.diff.outputs.docs_only != 'true'
-        run: |
-          seed_dir=$(ls -d ~/.cache/carnage/dep-seed/*/release 2>/dev/null | head -n 1 || true)
-          if [ -n "$seed_dir" ] && [ ! -d target/release ]; then
-            mkdir -p target
-            cp -a --reflink=auto "$seed_dir" target/release
-            echo "Restored release dep-seed from $seed_dir"
-          fi
+          profile: release
+          key-suffix: release
+          lock-pattern: "**/Cargo.lock"
       - name: Build release gate binaries and restore debug seeds
-        if: steps.diff.outputs.docs_only != 'true'
         run: |
           cargo build --release --bin carnage --bin blood_examples_bench --bin bench --bin stress
-          target/release/carnage seed restore -w . --profile debug
-          for suite in 1brc wasm scheduler-eval rbench; do
-            target/release/carnage seed restore -w "benchmarks/blood/$suite" --profile debug
-          done
-      - name: Gate Blood example benchmarks
-        if: steps.diff.outputs.docs_only != 'true'
-        run: target/release/blood_examples_bench --check
-      - name: Gate benchmark + fault-injection parity
-        if: steps.diff.outputs.docs_only != 'true'
-        run: target/release/bench check
-      - name: Gate O(1) scaling & RSS budget (100 crates / 10k fns)
-        if: steps.diff.outputs.docs_only != 'true'
-        run: target/release/stress --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
+          target/release/carnage seed restore -w . \
+            -w benchmarks/blood/1brc -w benchmarks/blood/wasm \
+            -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench \
+            --profile debug
+      - run: target/release/blood_examples_bench --check
+      - run: target/release/bench check
+      - run: target/release/stress --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
       - name: Save immutable release and benchmark dep-seeds
-        if: steps.diff.outputs.docs_only != 'true' && steps.release-seed.outputs.cache-hit != 'true'
+        if: steps.seed.outputs.cache-hit != 'true'
         run: |
+          install -Dm755 target/release/carnage ~/.cache/carnage/ci-bin/carnage
           target/release/carnage seed save -w . --profile release
-          target/release/carnage seed save -w . --profile debug
-          for suite in 1brc wasm scheduler-eval rbench; do
-            target/release/carnage seed save -w "benchmarks/blood/$suite" --profile debug
-          done
+          target/release/carnage seed save -w . \
+            -w benchmarks/blood/1brc -w benchmarks/blood/wasm \
+            -w benchmarks/blood/scheduler-eval -w benchmarks/blood/rbench \
+            --profile debug

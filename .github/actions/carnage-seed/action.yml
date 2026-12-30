@@ -1,0 +1,53 @@
+name: Carnage Seed Setup
+description: Install Rust, restore cached Registry-Only CoW Seeds via carnage, and expose cache-hit output.
+
+inputs:
+  profile:
+    description: Cargo profile to restore (debug or release)
+    default: debug
+  components:
+    description: Optional rustup components (e.g. clippy)
+    default: ""
+  key-suffix:
+    description: Cache key suffix differentiating jobs/env
+    default: debug
+  lock-pattern:
+    description: Glob passed to hashFiles() for cache keying
+    default: Cargo.lock
+  workspaces:
+    description: Whitespace-separated workspaces to restore on cache hit
+    default: "."
+
+outputs:
+  cache-hit:
+    description: Whether the seed cache hit
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: ${{ inputs.components }}
+    - name: Compute rustc version hash
+      id: rustc
+      shell: bash
+      run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v6
+      id: cache
+      with:
+        path: |
+          ~/.cache/carnage/dep-seed
+          ~/.cache/carnage/ci-bin
+          ~/.cargo/registry/src
+          ~/.cargo/registry/index
+        key: carnage-seed-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
+    - name: Restore immutable dep-seed via carnage
+      if: steps.cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        if [ -x ~/.cache/carnage/ci-bin/carnage ]; then
+          args=()
+          for ws in ${{ inputs.workspaces }}; do args+=(-w "$ws"); done
+          ~/.cache/carnage/ci-bin/carnage seed restore "${args[@]}" --profile "${{ inputs.profile }}"
+        fi

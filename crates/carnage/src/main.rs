@@ -152,6 +152,7 @@ fn main() -> ExitCode {
     let CliOptions {
         cmd,
         ws_dir,
+        ws_dirs,
         package,
         json_out,
         card_out,
@@ -1037,31 +1038,48 @@ fn main() -> ExitCode {
             }
         }
         "seed" | "_seed" => {
-            let result = match seed_action.as_deref() {
-                Some("restore") => seed::restore_seed(&ws_dir, into_target.as_deref(), &seed_profile),
-                Some("save") => seed::save_seed(&ws_dir, from_profile.as_deref(), &seed_profile),
-                _ => seed::run_seed(&ws_dir, into_target.as_deref(), &seed_profile),
+            let targets = if ws_dirs.is_empty() {
+                vec![ws_dir]
+            } else {
+                ws_dirs
             };
-            match result {
-                Ok(report) => {
-                    if json_out {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&report).unwrap_or_default()
-                        );
-                    } else {
-                        println!("{}", seed::format_seed_card(&report));
+            if targets.len() > 1 && (into_target.is_some() || from_profile.is_some()) {
+                eprintln!("carnage {cmd} error: --into/--from cannot be combined with multiple -w paths");
+                return ExitCode::from(2);
+            }
+            let mut reports = Vec::with_capacity(targets.len());
+            for target in &targets {
+                let result = match seed_action.as_deref() {
+                    Some("restore") => {
+                        seed::restore_seed(target, into_target.as_deref(), &seed_profile)
                     }
-                    if report.ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
+                    Some("save") => seed::save_seed(target, from_profile.as_deref(), &seed_profile),
+                    _ => seed::run_seed(target, into_target.as_deref(), &seed_profile),
+                };
+                match result {
+                    Ok(report) => reports.push(report),
+                    Err(e) => {
+                        eprintln!("carnage {cmd} error ({}): {e}", target.display());
+                        return ExitCode::from(1);
                     }
                 }
-                Err(e) => {
-                    eprintln!("carnage {cmd} error: {e}");
-                    ExitCode::from(1)
+            }
+            if json_out {
+                let out = if reports.len() == 1 {
+                    serde_json::to_string_pretty(&reports[0]).unwrap_or_default()
+                } else {
+                    serde_json::to_string_pretty(&reports).unwrap_or_default()
+                };
+                println!("{out}");
+            } else {
+                for report in &reports {
+                    println!("{}", seed::format_seed_card(report));
                 }
+            }
+            if reports.iter().all(|r| r.ok) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         "_backtest" => {

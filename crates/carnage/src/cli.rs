@@ -191,6 +191,7 @@ pub enum ParsedCli {
 pub struct CliOptions {
     pub cmd: String,
     pub ws_dir: PathBuf,
+    pub ws_dirs: Vec<PathBuf>,
     pub package: Option<String>,
     pub json_out: bool,
     pub card_out: bool,
@@ -247,6 +248,7 @@ pub fn parse_cli_args(
     let mut opts = CliOptions {
         cmd: cmd.clone(),
         ws_dir: default_ws_dir,
+        ws_dirs: Vec::new(),
         package: None,
         json_out: false,
         card_out: false,
@@ -327,7 +329,9 @@ pub fn parse_cli_args(
             }
             "--workspace" | "-w" => {
                 if let Some(p) = args.get(i + 1) {
-                    opts.ws_dir = PathBuf::from(p);
+                    let path = PathBuf::from(p);
+                    opts.ws_dir = path.clone();
+                    opts.ws_dirs.push(path);
                     i += 2;
                 } else {
                     return Err("missing path for --workspace".into());
@@ -873,12 +877,32 @@ mod tests {
             "--json",
         ]
         .map(String::from);
-        let ParsedCli::Command(opts) = parse_cli_args(&save, ws, false).unwrap() else {
+        let ParsedCli::Command(opts) = parse_cli_args(&save, ws.clone(), false).unwrap() else {
             panic!("expected seed save command");
         };
         assert_eq!(opts.cmd, "seed");
         assert_eq!(opts.seed_action.as_deref(), Some("save"));
         assert_eq!(opts.from_profile, Some(PathBuf::from("custom-target")));
         assert!(opts.json_out);
+
+        let multi = [
+            "carnage",
+            "seed",
+            "restore",
+            "-w",
+            ".",
+            "-w",
+            "benchmarks/blood/1brc",
+            "--profile",
+            "debug",
+        ]
+        .map(String::from);
+        let ParsedCli::Command(opts) = parse_cli_args(&multi, ws, false).unwrap() else {
+            panic!("expected multi-workspace seed restore command");
+        };
+        assert_eq!(
+            opts.ws_dirs,
+            vec![PathBuf::from("."), PathBuf::from("benchmarks/blood/1brc")]
+        );
     }
 }

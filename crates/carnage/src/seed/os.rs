@@ -148,13 +148,12 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
     Ok((method, files))
 }
 
-#[allow(clippy::disallowed_types)]
 fn preserve_mtime(dst: &Path, meta: &fs::Metadata) {
     if let Ok(mtime) = meta.modified() {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(dst)
-            .or_else(|_| fs::File::open(dst));
+            .or_else(|_| fs::OpenOptions::new().read(true).open(dst));
         if let Ok(f) = file {
             let _ = f.set_modified(mtime);
         }
